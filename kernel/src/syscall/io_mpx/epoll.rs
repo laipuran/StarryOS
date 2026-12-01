@@ -44,6 +44,9 @@ pub fn sys_epoll_ctl(
 ) -> AxResult<isize> {
     let epoll = Epoll::from_fd(epfd)?;
     debug!("sys_epoll_ctl <= epfd: {epfd}, op: {op}, fd: {fd}");
+    if epfd == fd {
+        return Err(AxError::InvalidInput);
+    }
 
     let parse_event = || -> AxResult<(EpollEvent, EpollFlags)> {
         let event = event.get_as_ref()?;

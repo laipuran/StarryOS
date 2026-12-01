@@ -6,7 +6,7 @@ use core::{
 
 use axerrno::{AxError, AxResult};
 use axfs::{FS_CONTEXT, FileFlags, OpenOptions};
-use axio::{Seek, SeekFrom};
+use axio::SeekFrom;
 use axpoll::{IoEvents, Pollable};
 use axtask::current;
 use linux_raw_sys::general::__kernel_off_t;
@@ -80,7 +80,7 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> AxResult<i
         2 => SeekFrom::End(offset as _),
         _ => return Err(AxError::InvalidInput),
     };
-    let off = File::from_fd(fd)?.inner().seek(pos)?;
+    let off = File::from_fd(fd)?.seek(pos)?;
     Ok(off as _)
 }
 

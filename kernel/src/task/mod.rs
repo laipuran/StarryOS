@@ -205,6 +205,12 @@ pub struct ProcessData {
 
     /// The child exit wait event
     pub child_exit_event: Arc<PollSet>,
+    /// Pending child stop/continue status for waitid.
+    wait_status: AtomicU32,
+    /// Whether the process is stopped by a job-control signal.
+    stopped: AtomicBool,
+    /// Wakes threads stopped while handling a job-control signal.
+    resume_event: Arc<PollSet>,
     /// Self exit event
     pub exit_event: Arc<PollSet>,
     /// The exit signal of the thread
@@ -218,6 +224,29 @@ pub struct ProcessData {
 
     /// The default mask for file permissions.
     umask: AtomicU32,
+    credentials: SpinNoIrq<CredentialIds>,
+    supplementary_groups: SpinNoIrq<Vec<u32>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CredentialIds {
+    pub real_uid: u32,
+    pub effective_uid: u32,
+    pub saved_uid: u32,
+    pub real_gid: u32,
+    pub effective_gid: u32,
+    pub saved_gid: u32,
+}
+
+impl CredentialIds {
+    const ROOT: Self = Self {
+        real_uid: 0,
+        effective_uid: 0,
+        saved_uid: 0,
+        real_gid: 0,
+        effective_gid: 0,
+        saved_gid: 0,
+    };
 }
 
 impl ProcessData {
@@ -241,6 +270,9 @@ impl ProcessData {
             rlim: RwLock::default(),
 
             child_exit_event: Arc::default(),
+            wait_status: AtomicU32::new(0),
+            stopped: AtomicBool::new(false),
+            resume_event: Arc::default(),
             exit_event: Arc::default(),
             exit_signal,
 
@@ -252,7 +284,61 @@ impl ProcessData {
             futex_table: Arc::new(FutexTable::new()),
 
             umask: AtomicU32::new(0o022),
+            credentials: SpinNoIrq::new(CredentialIds::ROOT),
+            supplementary_groups: SpinNoIrq::new(alloc::vec![0]),
         })
+    }
+
+    pub fn credentials(&self) -> CredentialIds {
+        *self.credentials.lock()
+    }
+
+    pub fn set_credentials(&self, credentials: CredentialIds) {
+        *self.credentials.lock() = credentials;
+    }
+
+    pub fn supplementary_groups(&self) -> Vec<u32> {
+        self.supplementary_groups.lock().clone()
+    }
+
+    pub fn set_supplementary_groups(&self, groups: Vec<u32>) {
+        *self.supplementary_groups.lock() = groups;
+    }
+
+    pub fn set_uid_ids(
+        &self,
+        real_uid: Option<u32>,
+        effective_uid: Option<u32>,
+        saved_uid: Option<u32>,
+    ) {
+        let mut credentials = self.credentials.lock();
+        if let Some(uid) = real_uid {
+            credentials.real_uid = uid;
+        }
+        if let Some(uid) = effective_uid {
+            credentials.effective_uid = uid;
+        }
+        if let Some(uid) = saved_uid {
+            credentials.saved_uid = uid;
+        }
+    }
+
+    pub fn set_gid_ids(
+        &self,
+        real_gid: Option<u32>,
+        effective_gid: Option<u32>,
+        saved_gid: Option<u32>,
+    ) {
+        let mut credentials = self.credentials.lock();
+        if let Some(gid) = real_gid {
+            credentials.real_gid = gid;
+        }
+        if let Some(gid) = effective_gid {
+            credentials.effective_gid = gid;
+        }
+        if let Some(gid) = saved_gid {
+            credentials.saved_gid = gid;
+        }
     }
 
     /// Get the top address of the user heap.
@@ -279,6 +365,70 @@ impl ProcessData {
     /// Set the umask.
     pub fn set_umask(&self, umask: u32) {
         self.umask.store(umask, Ordering::SeqCst);
+    }
+
+    /// Records a child stop or continue event. The high bits store the event
+    /// kind (1 = stopped, 2 = continued) and the low byte stores the signal.
+    pub fn set_wait_status(&self, kind: u32, signal: Signo) {
+        self.wait_status
+            .store((kind << 8) | signal as u32, Ordering::Release);
+    }
+
+    /// Returns a pending child stop/continue status, if any.
+    pub fn wait_status(&self) -> u32 {
+        self.wait_status.load(Ordering::Acquire)
+    }
+
+    /// Consumes a child stop/continue status if it has not changed.
+    pub fn consume_wait_status(&self, status: u32) {
+        let _ = self
+            .wait_status
+            .compare_exchange(status, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Marks the process stopped and wakes its parent so waitid can report it.
+    pub fn stop(&self, signal: Signo) {
+        self.stopped.store(true, Ordering::Release);
+        self.set_wait_status(1, signal);
+        if let Some(parent) = self.proc.parent()
+            && let Ok(parent_data) = crate::task::get_process_data(parent.pid())
+        {
+            parent_data.child_exit_event.wake();
+        }
+    }
+
+    /// Resumes a stopped process and reports the transition to waitid.
+    pub fn continue_process(&self) {
+        if self.stopped.swap(false, Ordering::AcqRel) {
+            self.set_wait_status(2, Signo::SIGCONT);
+            self.resume_event.wake();
+            if let Some(parent) = self.proc.parent()
+                && let Ok(parent_data) = crate::task::get_process_data(parent.pid())
+            {
+                parent_data.child_exit_event.wake();
+            }
+        }
+    }
+
+    /// Whether the process is currently stopped.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Waits until a SIGCONT resumes the process.
+    pub fn wait_until_resumed(&self) {
+        let _ =
+            axtask::future::block_on(axtask::future::interruptible(core::future::poll_fn(|cx| {
+                if !self.is_stopped() {
+                    return core::task::Poll::Ready(());
+                }
+                self.resume_event.register(cx.waker());
+                if !self.is_stopped() {
+                    core::task::Poll::Ready(())
+                } else {
+                    core::task::Poll::Pending
+                }
+            })));
     }
 
     /// Set the umask and return the old value.

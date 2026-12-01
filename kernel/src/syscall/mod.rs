@@ -20,6 +20,36 @@ pub use self::{
 };
 
 pub fn handle_syscall(uctx: &mut UserContext) {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    match uctx.sysno() {
+        143 => {
+            let result = sys_setregid(uctx.arg0() as _, uctx.arg1() as _);
+            uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
+            return;
+        }
+        148 => {
+            let result = sys_getresuid(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _);
+            uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
+            return;
+        }
+        437 => {
+            let result = sys_openat2(
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3() as _,
+            );
+            uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
+            return;
+        }
+        150 => {
+            let result = sys_getresgid(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _);
+            uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
+            return;
+        }
+        _ => {}
+    }
+
     let Some(sysno) = Sysno::new(uctx.sysno()) else {
         warn!("Invalid syscall number: {}", uctx.sysno());
         uctx.set_retval(-LinuxError::ENOSYS.code() as _);
@@ -439,6 +469,13 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         Sysno::exit => sys_exit(uctx.arg0() as _),
         Sysno::exit_group => sys_exit_group(uctx.arg0() as _),
         Sysno::wait4 => sys_waitpid(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::waitid => sys_waitid(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+        ),
         Sysno::getsid => sys_getsid(uctx.arg0() as _),
         Sysno::setsid => sys_setsid(),
         Sysno::getpgid => sys_getpgid(uctx.arg0() as _),
@@ -504,7 +541,7 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         Sysno::getegid => sys_getegid(),
         Sysno::setuid => sys_setuid(uctx.arg0() as _),
         Sysno::setgid => sys_setgid(uctx.arg0() as _),
-        Sysno::getgroups => sys_getgroups(uctx.arg0() as _, uctx.arg1() as _),
+        Sysno::getgroups => sys_getgroups(uctx.arg0() as i32, uctx.arg1() as _),
         Sysno::setgroups => sys_setgroups(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::uname => sys_uname(uctx.arg0() as _),
         Sysno::sysinfo => sys_sysinfo(uctx.arg0() as _),
@@ -636,5 +673,20 @@ pub fn handle_syscall(uctx: &mut UserContext) {
     };
     debug!("Syscall {sysno} return {result:?}");
 
+    let restart_wait = matches!(sysno, Sysno::wait4 | Sysno::waitid)
+        && matches!(&result, Err(AxError::Interrupted))
+        && crate::task::should_restart_syscall();
+    let wait_pid = uctx.arg0();
     uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
+    if restart_wait {
+        // Restore arg0 (also the return register) and rewind so sigreturn
+        // re-executes the wait syscall when the handler requested SA_RESTART.
+        uctx.set_arg0(wait_pid);
+        #[cfg(target_arch = "x86_64")]
+        let syscall_instruction_len = 2;
+        #[cfg(not(target_arch = "x86_64"))]
+        let syscall_instruction_len = 4;
+        let restart_ip = uctx.ip() - syscall_instruction_len;
+        uctx.set_ip(restart_ip);
+    }
 }

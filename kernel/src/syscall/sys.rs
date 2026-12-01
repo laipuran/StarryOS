@@ -1,53 +1,126 @@
 use alloc::vec;
-use core::ffi::c_char;
+use core::{ffi::c_char, mem::MaybeUninit};
 
 use axconfig::ARCH;
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
+use axtask::current;
 use linux_raw_sys::{
     general::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
     system::{new_utsname, sysinfo},
 };
-use starry_vm::{VmMutPtr, vm_write_slice};
+use starry_vm::{VmMutPtr, vm_read_slice, vm_write_slice};
 
-use crate::task::processes;
+use crate::task::{AsThread, processes};
 
 pub fn sys_getuid() -> AxResult<isize> {
-    Ok(0)
+    Ok(current().as_thread().proc_data.credentials().real_uid as isize)
 }
 
 pub fn sys_geteuid() -> AxResult<isize> {
-    Ok(0)
+    Ok(current().as_thread().proc_data.credentials().effective_uid as isize)
 }
 
 pub fn sys_getgid() -> AxResult<isize> {
-    Ok(0)
+    Ok(current().as_thread().proc_data.credentials().real_gid as isize)
 }
 
 pub fn sys_getegid() -> AxResult<isize> {
+    Ok(current().as_thread().proc_data.credentials().effective_gid as isize)
+}
+
+pub fn sys_getresuid(real: *mut u32, effective: *mut u32, saved: *mut u32) -> AxResult<isize> {
+    let ids = current().as_thread().proc_data.credentials();
+    real.vm_write(ids.real_uid)?;
+    effective.vm_write(ids.effective_uid)?;
+    saved.vm_write(ids.saved_uid)?;
     Ok(0)
 }
 
-pub fn sys_setuid(_uid: u32) -> AxResult<isize> {
-    debug!("sys_setuid <= uid: {_uid}");
+pub fn sys_getresgid(real: *mut u32, effective: *mut u32, saved: *mut u32) -> AxResult<isize> {
+    let ids = current().as_thread().proc_data.credentials();
+    real.vm_write(ids.real_gid)?;
+    effective.vm_write(ids.effective_gid)?;
+    saved.vm_write(ids.saved_gid)?;
     Ok(0)
 }
 
-pub fn sys_setgid(_gid: u32) -> AxResult<isize> {
-    debug!("sys_setgid <= gid: {_gid}");
-    Ok(0)
-}
-
-pub fn sys_getgroups(size: usize, list: *mut u32) -> AxResult<isize> {
-    debug!("sys_getgroups <= size: {size}");
-    if size < 1 {
+pub fn sys_setuid(uid: u32) -> AxResult<isize> {
+    debug!("sys_setuid <= uid: {uid}");
+    if uid == u32::MAX {
         return Err(AxError::InvalidInput);
     }
-    vm_write_slice(list, &[0])?;
-    Ok(1)
+    let curr = current();
+    let data = curr.as_thread().proc_data.clone();
+    let mut credentials = data.credentials();
+    if credentials.effective_uid == 0 {
+        credentials.real_uid = uid;
+        credentials.effective_uid = uid;
+        credentials.saved_uid = uid;
+    } else if [credentials.real_uid, credentials.saved_uid].contains(&uid) {
+        credentials.effective_uid = uid;
+    } else {
+        return Err(AxError::from(axerrno::LinuxError::EPERM));
+    }
+    data.set_credentials(credentials);
+    Ok(0)
 }
 
-pub fn sys_setgroups(_size: usize, _list: *const u32) -> AxResult<isize> {
+pub fn sys_setgid(gid: u32) -> AxResult<isize> {
+    debug!("sys_setgid <= gid: {gid}");
+    if gid == u32::MAX {
+        return Err(AxError::InvalidInput);
+    }
+    let curr = current();
+    let data = curr.as_thread().proc_data.clone();
+    let mut credentials = data.credentials();
+    if credentials.effective_uid == 0 {
+        credentials.real_gid = gid;
+        credentials.effective_gid = gid;
+        credentials.saved_gid = gid;
+    } else if [credentials.real_gid, credentials.saved_gid].contains(&gid) {
+        credentials.effective_gid = gid;
+    } else {
+        return Err(AxError::from(axerrno::LinuxError::EPERM));
+    }
+    data.set_credentials(credentials);
+    Ok(0)
+}
+
+pub fn sys_getgroups(size: i32, list: *mut u32) -> AxResult<isize> {
+    debug!("sys_getgroups <= size: {size}");
+    if size < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let groups = current().as_thread().proc_data.supplementary_groups();
+    if size == 0 {
+        return Ok(groups.len() as isize);
+    }
+    if size < groups.len() as i32 {
+        return Err(AxError::InvalidInput);
+    }
+    vm_write_slice(list, &groups)?;
+    Ok(groups.len() as isize)
+}
+
+pub fn sys_setgroups(size: usize, list: *const u32) -> AxResult<isize> {
+    let data = current().as_thread().proc_data.clone();
+    if data.credentials().effective_uid != 0 {
+        return Err(AxError::from(axerrno::LinuxError::EPERM));
+    }
+    if size > 65_536 {
+        return Err(AxError::InvalidInput);
+    }
+
+    let mut groups = vec![MaybeUninit::<u32>::uninit(); size];
+    if size != 0 {
+        vm_read_slice(list, &mut groups)?;
+    }
+    let groups = groups
+        .into_iter()
+        .map(|group| unsafe { group.assume_init() })
+        .collect();
+    data.set_supplementary_groups(groups);
     Ok(0)
 }
 

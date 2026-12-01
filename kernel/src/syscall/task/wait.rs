@@ -8,7 +8,8 @@ use axtask::{
 };
 use bitflags::bitflags;
 use linux_raw_sys::general::{
-    __WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
+    __WALL, __WCLONE, __WNOTHREAD, CLD_CONTINUED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, P_ALL,
+    P_PGID, P_PID, P_PIDFD, SIGCHLD, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED, siginfo,
 };
 use starry_process::{Pid, Process};
 use starry_vm::{VmMutPtr, VmPtr};
@@ -61,7 +62,11 @@ impl WaitPid {
 }
 
 pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isize> {
-    let options = WaitOptions::from_bits_truncate(options);
+    const WAITPID_OPTIONS: u32 = WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE;
+    if options & !WAITPID_OPTIONS != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let options = WaitOptions::from_bits(options).ok_or(AxError::InvalidInput)?;
     info!("sys_waitpid <= pid: {pid:?}, options: {options:?}");
 
     let curr = current();
@@ -75,7 +80,9 @@ pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isiz
     } else if pid > 0 {
         WaitPid::Pid(pid as _)
     } else {
-        WaitPid::Pgid(-pid as _)
+        let pgid = pid.checked_neg().ok_or(AxError::NoSuchProcess)? as _;
+        crate::task::get_process_group(pgid)?;
+        WaitPid::Pgid(pgid)
     };
 
     // FIXME: add back support for WALL & WCLONE, since ProcessData may drop before
@@ -98,16 +105,169 @@ pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isiz
                 exit_code.vm_write(child.exit_code())?;
             }
             Ok(Some(child.pid() as _))
-        } else if options.contains(WaitOptions::WNOHANG) {
+        } else {
+            let status_event = children.iter().find_map(|child| {
+                let data = crate::task::get_process_data(child.pid()).ok()?;
+                let status = data.wait_status();
+                let kind = status >> 8;
+                let requested = match kind {
+                    1 => options.contains(WaitOptions::WUNTRACED),
+                    2 => options.contains(WaitOptions::WCONTINUED),
+                    _ => false,
+                };
+                requested.then_some((child, data, status))
+            });
+            if let Some((child, data, status)) = status_event {
+                let wait_status = match status >> 8 {
+                    1 => (((status & 0xff) as i32) << 8) | 0x7f,
+                    2 => 0xffff,
+                    _ => unreachable!(),
+                };
+                if let Some(exit_code) = exit_code.nullable() {
+                    exit_code.vm_write(wait_status)?;
+                }
+                data.consume_wait_status(status);
+                Ok(Some(child.pid() as _))
+            } else if options.contains(WaitOptions::WNOHANG) {
+                Ok(Some(0))
+            } else {
+                Ok(None)
+            }
+        }
+    };
+
+    let result = block_on(interruptible(poll_fn(|cx| {
+        match check_children().transpose() {
+            Some(res) => Poll::Ready(res),
+            None => {
+                proc_data.child_exit_event.register(cx.waker());
+                Poll::Pending
+            }
+        }
+    })));
+
+    match result {
+        Ok(result) => result,
+        Err(_) => match check_children().transpose() {
+            Some(result) => result,
+            None => Err(AxError::Interrupted),
+        },
+    }
+}
+
+pub fn sys_waitid(
+    idtype: u32,
+    id: u32,
+    infop: *mut siginfo,
+    options: u32,
+    _rusage: *mut (),
+) -> AxResult<isize> {
+    const WAITID_OPTIONS: u32 = WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT;
+    if options & !WAITID_OPTIONS != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let options = WaitOptions::from_bits(options).ok_or(AxError::InvalidInput)?;
+    if !options.intersects(WaitOptions::WEXITED | WaitOptions::WUNTRACED | WaitOptions::WCONTINUED)
+    {
+        return Err(AxError::InvalidInput);
+    }
+    let infop = infop.nullable().ok_or(AxError::BadAddress)?;
+
+    let curr = current();
+    let proc_data = &curr.as_thread().proc_data;
+    let proc = &proc_data.proc;
+    let pid = match idtype {
+        P_ALL => WaitPid::Any,
+        P_PID if id != 0 => WaitPid::Pid(id as _),
+        P_PGID => WaitPid::Pgid(if id == 0 {
+            proc.group().pgid()
+        } else {
+            id as _
+        }),
+        P_PID | P_PIDFD => return Err(AxError::InvalidInput),
+        _ => return Err(AxError::InvalidInput),
+    };
+
+    let children = proc
+        .children()
+        .into_iter()
+        .filter(|child| pid.apply(child))
+        .collect::<Vec<_>>();
+    if children.is_empty() {
+        return Err(AxError::from(LinuxError::ECHILD));
+    }
+
+    let write_info = |pid: Pid, code: i32, status: i32| -> AxResult<()> {
+        let mut info: siginfo = unsafe { core::mem::zeroed() };
+        unsafe {
+            let fields = &mut info.__bindgen_anon_1.__bindgen_anon_1;
+            fields.si_signo = SIGCHLD as i32;
+            fields.si_errno = 0;
+            fields.si_code = code;
+            fields._sifields._sigchld = linux_raw_sys::general::__sifields__bindgen_ty_4 {
+                _pid: pid as _,
+                _uid: 0,
+                _status: status,
+                _utime: 0,
+                _stime: 0,
+            };
+        }
+        infop.vm_write(info)?;
+        Ok(())
+    };
+
+    let check_children = || {
+        if options.contains(WaitOptions::WEXITED)
+            && let Some(child) = children.iter().find(|child| child.is_zombie())
+        {
+            let wait_status = child.exit_code();
+            let (code, status) = if wait_status & 0x7f == 0 {
+                (CLD_EXITED as i32, (wait_status >> 8) & 0xff)
+            } else {
+                (CLD_KILLED as i32, wait_status & 0x7f)
+            };
+            write_info(child.pid(), code, status)?;
+            if !options.contains(WaitOptions::WNOWAIT) {
+                child.free();
+            }
             Ok(Some(0))
         } else {
-            Ok(None)
+            let status_event = children.iter().find_map(|child| {
+                let data = crate::task::get_process_data(child.pid()).ok()?;
+                let status = data.wait_status();
+                let kind = status >> 8;
+                let requested = match kind {
+                    1 => options.contains(WaitOptions::WUNTRACED),
+                    2 => options.contains(WaitOptions::WCONTINUED),
+                    _ => false,
+                };
+                requested.then_some((child.pid(), data, status))
+            });
+            if let Some((pid, data, status)) = status_event {
+                let kind = status >> 8;
+                let signal = (status & 0xff) as i32;
+                let code = if kind == 1 {
+                    CLD_STOPPED as i32
+                } else {
+                    CLD_CONTINUED as i32
+                };
+                write_info(pid, code, signal)?;
+                if !options.contains(WaitOptions::WNOWAIT) {
+                    data.consume_wait_status(status);
+                }
+                Ok(Some(0))
+            } else if options.contains(WaitOptions::WNOHANG) {
+                write_info(0, 0, 0)?;
+                Ok(Some(0))
+            } else {
+                Ok(None)
+            }
         }
     };
 
     block_on(interruptible(poll_fn(|cx| {
         match check_children().transpose() {
-            Some(res) => Poll::Ready(res),
+            Some(result) => Poll::Ready(result),
             None => {
                 proc_data.child_exit_event.register(cx.waker());
                 Poll::Pending

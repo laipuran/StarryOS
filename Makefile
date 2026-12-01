@@ -23,6 +23,29 @@ endif
 
 default: build
 
+# Competition artifacts: keep each architecture's generated configuration
+# separate so building one target does not invalidate the other.
+.PHONY: all kernel-rv kernel-la test-rv test-la
+all: kernel-rv kernel-la
+
+kernel-rv:
+	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-rv.toml build
+	@cp $(CURDIR)/starryos_riscv64-qemu-virt.elf $@
+
+kernel-la:
+	@$(MAKE) -C make ARCH=loongarch64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-la.toml build
+	@cp $(CURDIR)/starryos_loongarch64-qemu-virt.elf $@
+
+TEST_IMAGE ?= sdcard-rv.img
+TEST_IMAGE_LA ?= sdcard-la.img
+TEST_ONLY ?=
+
+test-rv: kernel-rv
+	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-rv.toml DISK_IMG=$(TEST_IMAGE) TEST_ONLY=$(TEST_ONLY) BLK=y NET=y MEM=1G justrun
+
+test-la: kernel-la
+	@$(MAKE) -C make ARCH=loongarch64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-la.toml DISK_IMG=$(TEST_IMAGE_LA) TEST_ONLY=$(TEST_ONLY) BLK=y NET=y MEM=1G justrun
+
 ROOTFS_URL = https://github.com/Starry-OS/rootfs/releases/download/20260214
 ROOTFS_IMG = rootfs-$(ARCH).img
 

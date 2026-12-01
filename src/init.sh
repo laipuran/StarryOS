@@ -2,14 +2,176 @@
 
 export HOME=/root
 
-echo -e "Welcome to \e[96m\e[1mStarry OS\e[0m!"
-env
-echo
+prepare_libc() {
+	prepared_libc="$1"
+	libc_busybox="$prepared_libc/busybox"
 
-echo -e "Use \e[1m\e[3mapk\e[0m to install packages."
-echo
+	if [ ! -x "$libc_busybox" ]; then
+		echo "Missing test BusyBox: $libc_busybox"
+		return 1
+	fi
 
-# Do your initialization here!
+	for applet in $("$libc_busybox" --list); do
+		[ -e "$prepared_libc/$applet" ] || "$libc_busybox" ln -s "$libc_busybox" "$prepared_libc/$applet"
+	done
+	if [ "$prepared_libc" = /musl ]; then
+		case $("$libc_busybox" uname -m) in
+			riscv64) musl_loaders='ld-musl-riscv64.so.1 ld-musl-riscv64-sf.so.1' ;;
+			loongarch64) musl_loaders='ld-musl-loongarch64.so.1' ;;
+			*) musl_loaders= ;;
+		esac
+		for musl_loader in $musl_loaders; do
+			if [ ! -e "$prepared_libc/lib/$musl_loader" ]; then
+				"$libc_busybox" ln -s libc.so "$prepared_libc/lib/$musl_loader"
+			fi
+		done
+	fi
+}
 
-cd ~
-sh --login
+activate_libc() {
+	activated_libc="$1"
+	libc_busybox="$activated_libc/busybox"
+	if [ ! -f /etc/passwd ]; then
+		printf '%s\n' \
+			'root:x:0:0:root:/root:/bin/sh' \
+			'nobody:x:65534:65534:nobody:/nonexistent:/bin/false' \
+			> /etc/passwd
+	fi
+	if [ ! -f /etc/group ]; then
+		printf '%s\n' \
+			'root:x:0:' \
+			'nobody:x:65534:' \
+			> /etc/group
+	fi
+	"$libc_busybox" ln -sf "$libc_busybox" /bin/busybox
+	"$libc_busybox" ln -sf "$libc_busybox" /bin/sh
+	"$libc_busybox" ln -sf "$libc_busybox" /busybox
+	"$libc_busybox" ln -sf "$libc_busybox" /usr/bin/env
+	"$libc_busybox" ln -sfn "$activated_libc/lib" /lib
+	if [ -x "$activated_libc/lmbench_all" ]; then
+		compat_dirs_ready=1
+		for compat_dir in /code /code/lmbench_src /code/lmbench_src/bin /code/lmbench_src/bin/build; do
+			if [ ! -d "$compat_dir" ] && ! "$libc_busybox" mkdir "$compat_dir"; then
+				compat_dirs_ready=0
+				break
+			fi
+		done
+		if [ "$compat_dirs_ready" -eq 1 ]; then
+			"$libc_busybox" ln -sf "$activated_libc/lmbench_all" /code/lmbench_src/bin/build/lmbench_all
+		fi
+	fi
+	printf '#!/bin/sh\nexec /bin/sh "$@"\n' > /bin/bash
+	"$libc_busybox" chmod +x /bin/bash
+	PATH="$activated_libc/ltp/testcases/bin:$activated_libc:/bin:/usr/bin"
+	export PATH
+}
+
+if [ -n "$TEST_ONLY" ]; then
+	if [ "$TEST_ONLY" = hackbench ]; then
+		status=0
+		for libc_dir in /musl /glibc; do
+			prepare_libc "$libc_dir"
+			activate_libc "$libc_dir"
+			cd "$libc_dir" || continue
+			echo "#### Running filtered hackbench $libc_dir ####"
+			./hackbench -l 1 || status=$?
+		done
+		exit "$status"
+	fi
+	case "$TEST_ONLY" in
+		ltp:*)
+			ltp_case=${TEST_ONLY#ltp:}
+			ltp_libcs='/musl /glibc'
+			case "$ltp_case" in
+				musl:*) ltp_libcs=/musl; ltp_case=${ltp_case#musl:} ;;
+				glibc:*) ltp_libcs=/glibc; ltp_case=${ltp_case#glibc:} ;;
+			esac
+			case "$ltp_case" in
+				''|*/*)
+					echo "Use TEST_ONLY=ltp:<case-basename>"
+					exit 2
+					;;
+			esac
+			found_case=0
+			status=0
+			for libc_dir in $ltp_libcs; do
+				ltp_binary="$libc_dir/ltp/testcases/bin/$ltp_case"
+				[ -x "$ltp_binary" ] || continue
+				found_case=1
+				prepare_libc "$libc_dir"
+				activate_libc "$libc_dir"
+				cd "$libc_dir" || continue
+				echo "#### Running filtered LTP case $libc_dir/$ltp_case ####"
+				"ltp/testcases/bin/$ltp_case"
+				case_status=$?
+				if [ "$case_status" -ne 0 ]; then
+					echo "#### $libc_dir/$ltp_case exited with status $case_status ####"
+					status=$case_status
+				fi
+			done
+			if [ "$found_case" -eq 0 ]; then
+				echo "No LTP case named $ltp_case found under /musl or /glibc"
+				exit 2
+			fi
+			exit "$status"
+			;;
+	esac
+
+	found_test=0
+	status=0
+	for libc_dir in /musl /glibc; do
+		prepare_libc "$libc_dir"
+		[ -f "$libc_dir/$TEST_ONLY" ] || continue
+		found_test=1
+		runtime_libc="$libc_dir"
+		[ "$TEST_ONLY" = basic_testcode.sh ] && runtime_libc=/glibc
+		activate_libc "$runtime_libc"
+		cd "$libc_dir" || continue
+		echo "#### Running filtered test $libc_dir/$TEST_ONLY ####"
+		sh "$TEST_ONLY"
+		test_status=$?
+		if [ "$test_status" -ne 0 ]; then
+			echo "#### $libc_dir/$TEST_ONLY exited with status $test_status ####"
+			status=$test_status
+		fi
+	done
+	if [ "$found_test" -eq 0 ]; then
+		echo "No test script named $TEST_ONLY found under /musl or /glibc"
+		exit 2
+	fi
+	exit "$status"
+fi
+
+for libc_dir in /musl /glibc; do
+	prepare_libc "$libc_dir"
+	echo "#### OS COMP TEST LIBC START $libc_dir ####"
+done
+
+for test_path in /musl/*_testcode.sh; do
+	test_script="${test_path##*/}"
+	[ "$test_script" = ltp_testcode.sh ] && continue
+	for libc_dir in /musl /glibc; do
+		[ -f "$libc_dir/$test_script" ] || continue
+		runtime_libc="$libc_dir"
+		# The basic test binaries use glibc even under /musl/basic.
+		[ "$test_script" = basic_testcode.sh ] && runtime_libc=/glibc
+		activate_libc "$runtime_libc"
+		cd "$libc_dir" || continue
+		echo "#### Running $libc_dir/$test_script ####"
+		sh "$test_script"
+		status=$?
+		if [ "$status" -ne 0 ]; then
+			echo "#### $libc_dir/$test_script exited with status $status ####"
+		fi
+	done
+done
+
+for libc_dir in /musl /glibc; do
+	activate_libc "$libc_dir"
+	cd "$libc_dir" || continue
+	echo "#### Running $libc_dir/ltp_testcode.sh ####"
+	sh ltp_testcode.sh
+	echo "#### OS COMP TEST LIBC END $libc_dir ####"
+done
+
+echo "All compatibility test scripts have finished."

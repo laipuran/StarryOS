@@ -228,6 +228,8 @@ impl CloneArgs {
             );
             proc_data.set_umask(old_proc_data.umask());
             proc_data.set_heap_top(old_proc_data.get_heap_top());
+            proc_data.set_credentials(old_proc_data.credentials());
+            proc_data.set_supplementary_groups(old_proc_data.supplementary_groups());
 
             {
                 let mut scope = proc_data.scope.write();

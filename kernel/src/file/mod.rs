@@ -1,6 +1,7 @@
 pub mod epoll;
 pub mod event;
 mod fs;
+pub(crate) mod locks;
 mod net;
 mod pidfd;
 mod pipe;
@@ -21,7 +22,7 @@ use linux_raw_sys::general::{RLIMIT_NOFILE, stat, statx, statx_timestamp};
 use spin::RwLock;
 
 pub use self::{
-    fs::{Directory, File, resolve_at, with_fs},
+    fs::{Directory, File, resolve_at, with_fs, with_fs_at},
     net::Socket,
     pidfd::PidFd,
     pipe::Pipe,

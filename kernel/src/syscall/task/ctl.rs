@@ -53,15 +53,119 @@ pub fn sys_umask(mask: u32) -> AxResult<isize> {
     Ok(old as isize)
 }
 
-pub fn sys_setreuid(_ruid: u32, _euid: u32) -> AxResult<isize> {
+pub fn sys_setreuid(ruid: u32, euid: u32) -> AxResult<isize> {
+    let data = current().as_thread().proc_data.clone();
+    let mut ids = data.credentials();
+    let old_real = ids.real_uid;
+    let old_effective = ids.effective_uid;
+    let old_saved = ids.saved_uid;
+    let has_root = old_effective == 0;
+    let new_real = (ruid != u32::MAX).then_some(ruid);
+    let new_effective = (euid != u32::MAX).then_some(euid);
+
+    if !has_root
+        && (new_real.is_some_and(|uid| uid != old_real && uid != old_effective)
+            || new_effective
+                .is_some_and(|uid| uid != old_real && uid != old_effective && uid != old_saved))
+    {
+        return Err(AxError::from(axerrno::LinuxError::EPERM));
+    }
+
+    if let Some(uid) = new_real {
+        ids.real_uid = uid;
+    }
+    if let Some(uid) = new_effective {
+        ids.effective_uid = uid;
+    }
+    if new_real.is_some() || new_effective.is_some_and(|uid| uid != old_real) {
+        ids.saved_uid = ids.effective_uid;
+    }
+    data.set_credentials(ids);
     Ok(0)
 }
 
-pub fn sys_setresuid(_ruid: u32, _euid: u32, _suid: u32) -> AxResult<isize> {
+pub fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> AxResult<isize> {
+    let data = current().as_thread().proc_data.clone();
+    let mut ids = data.credentials();
+    let has_root = ids.effective_uid == 0;
+    let requested = [ruid, euid, suid]
+        .into_iter()
+        .filter(|uid| *uid != u32::MAX);
+    if !has_root
+        && requested
+            .clone()
+            .any(|uid| uid != ids.real_uid && uid != ids.effective_uid && uid != ids.saved_uid)
+    {
+        return Err(AxError::from(axerrno::LinuxError::EPERM));
+    }
+    if ruid != u32::MAX {
+        ids.real_uid = ruid;
+    }
+    if euid != u32::MAX {
+        ids.effective_uid = euid;
+    }
+    if suid != u32::MAX {
+        ids.saved_uid = suid;
+    }
+    data.set_credentials(ids);
     Ok(0)
 }
 
-pub fn sys_setresgid(_rgid: u32, _egid: u32, _sgid: u32) -> AxResult<isize> {
+pub fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> AxResult<isize> {
+    let data = current().as_thread().proc_data.clone();
+    let mut ids = data.credentials();
+    let has_root = ids.effective_uid == 0;
+    let requested = [rgid, egid, sgid]
+        .into_iter()
+        .filter(|gid| *gid != u32::MAX);
+    if !has_root
+        && requested
+            .clone()
+            .any(|gid| gid != ids.real_gid && gid != ids.effective_gid && gid != ids.saved_gid)
+    {
+        return Err(AxError::from(axerrno::LinuxError::EPERM));
+    }
+    if rgid != u32::MAX {
+        ids.real_gid = rgid;
+    }
+    if egid != u32::MAX {
+        ids.effective_gid = egid;
+    }
+    if sgid != u32::MAX {
+        ids.saved_gid = sgid;
+    }
+    data.set_credentials(ids);
+    Ok(0)
+}
+
+pub fn sys_setregid(rgid: u32, egid: u32) -> AxResult<isize> {
+    let data = current().as_thread().proc_data.clone();
+    let mut ids = data.credentials();
+    let old_real = ids.real_gid;
+    let old_effective = ids.effective_gid;
+    let old_saved = ids.saved_gid;
+    let has_root = ids.effective_uid == 0;
+    let new_real = (rgid != u32::MAX).then_some(rgid);
+    let new_effective = (egid != u32::MAX).then_some(egid);
+
+    if !has_root
+        && (new_real.is_some_and(|gid| gid != old_real && gid != old_effective)
+            || new_effective
+                .is_some_and(|gid| gid != old_real && gid != old_effective && gid != old_saved))
+    {
+        return Err(AxError::from(axerrno::LinuxError::EPERM));
+    }
+
+    if let Some(gid) = new_real {
+        ids.real_gid = gid;
+    }
+    if let Some(gid) = new_effective {
+        ids.effective_gid = gid;
+    }
+    if new_real.is_some() || new_effective.is_some_and(|gid| gid != old_real) {
+        ids.saved_gid = ids.effective_gid;
+    }
+    data.set_credentials(ids);
     Ok(0)
 }
 

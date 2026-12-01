@@ -359,6 +359,10 @@ impl SimpleDirOps for ProcFsHandler {
 fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     let mut root = DirMapping::new();
     root.add(
+        "version",
+        SimpleFile::new_regular(fs.clone(), || Ok("Linux version 0.1.0 (StarryOS) #1\n")),
+    );
+    root.add(
         "mounts",
         SimpleFile::new_regular(fs.clone(), || {
             Ok("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
@@ -367,6 +371,17 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     root.add(
         "meminfo",
         SimpleFile::new_regular(fs.clone(), || Ok(DUMMY_MEMINFO)),
+    );
+    root.add(
+        "cpuinfo",
+        SimpleFile::new_regular(fs.clone(), || {
+            #[cfg(target_arch = "riscv64")]
+            return Ok("processor : 0\nhart : 0\n");
+            #[cfg(target_arch = "loongarch64")]
+            return Ok("processor : 0\npackage : 0\ncore : 0\n");
+            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+            Ok("processor : 0\n")
+        }),
     );
     root.add(
         "meminfo2",
@@ -412,6 +427,10 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             kernel.add(
                 "pid_max",
                 SimpleFile::new_regular(fs.clone(), || Ok("32768\n")),
+            );
+            kernel.add(
+                "core_pattern",
+                SimpleFile::new_regular(fs.clone(), || Ok("core\n")),
             );
 
             SimpleDir::new_maker(fs.clone(), Arc::new(kernel))

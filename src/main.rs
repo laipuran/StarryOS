@@ -4,9 +4,9 @@
 
 extern crate alloc;
 
-use alloc::{borrow::ToOwned, vec::Vec};
+use alloc::{borrow::ToOwned, format, vec::Vec};
 
-pub const CMDLINE: &[&str] = &["/bin/sh", "-c", include_str!("init.sh")];
+pub const CMDLINE: &[&str] = &["/musl/busybox", "sh", "-c", include_str!("init.sh")];
 
 #[unsafe(no_mangle)]
 fn main() {
@@ -15,7 +15,10 @@ fn main() {
         .copied()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let envs = [];
+    let envs = option_env!("TEST_ONLY")
+        .map(|test| format!("TEST_ONLY={test}"))
+        .into_iter()
+        .collect::<Vec<_>>();
 
     starry_kernel::entry::init(&args, &envs);
 }

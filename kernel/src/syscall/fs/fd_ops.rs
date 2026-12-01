@@ -1,21 +1,22 @@
-use alloc::{format, string::ToString, sync::Arc};
+use alloc::{format, string::ToString, sync::Arc, vec};
 use core::{
     ffi::{c_char, c_int},
-    mem,
+    mem::{self, MaybeUninit},
     ops::{Deref, DerefMut},
 };
 
-use axerrno::{AxError, AxResult};
+use axerrno::{AxError, AxResult, LinuxError};
 use axfs::{FS_CONTEXT, FileBackend, OpenOptions, OpenResult};
 use axfs_ng_vfs::{DirEntry, FileNode, Location, NodePermission, NodeType, Reference};
 use axtask::current;
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
+use starry_vm::{VmPtr, vm_read_slice};
 
 use crate::{
     file::{
         Directory, FD_TABLE, File, FileLike, Pipe, add_file_like, close_file_like, get_file_like,
-        with_fs,
+        locks, with_fs_at,
     },
     mm::{UserPtr, vm_load_string},
     pseudofs::{Device, dev::tty},
@@ -60,6 +61,51 @@ fn flags_to_options(flags: c_int, mode: __kernel_mode_t, (uid, gid): (u32, u32))
     options
 }
 
+fn check_open_permissions(
+    metadata: &axfs_ng_vfs::Metadata,
+    uid: u32,
+    gid: u32,
+    read: bool,
+    write: bool,
+) -> AxResult {
+    if uid == 0 {
+        return Ok(());
+    }
+
+    let required = if uid == metadata.uid {
+        [NodePermission::OWNER_READ, NodePermission::OWNER_WRITE]
+    } else if gid == metadata.gid {
+        [NodePermission::GROUP_READ, NodePermission::GROUP_WRITE]
+    } else {
+        [NodePermission::OTHER_READ, NodePermission::OTHER_WRITE]
+    };
+    if (read && !metadata.mode.contains(required[0]))
+        || (write && !metadata.mode.contains(required[1]))
+    {
+        return Err(AxError::PermissionDenied);
+    }
+    Ok(())
+}
+
+fn check_create_file_parent(parent: &Location, uid: u32, gid: u32) -> AxResult {
+    let metadata = parent.metadata()?;
+    if uid == 0 {
+        return Ok(());
+    }
+
+    let required = if uid == metadata.uid {
+        [NodePermission::OWNER_WRITE, NodePermission::OWNER_EXEC]
+    } else if gid == metadata.gid {
+        [NodePermission::GROUP_WRITE, NodePermission::GROUP_EXEC]
+    } else {
+        [NodePermission::OTHER_WRITE, NodePermission::OTHER_EXEC]
+    };
+    if !metadata.mode.contains(required[0]) || !metadata.mode.contains(required[1]) {
+        return Err(AxError::PermissionDenied);
+    }
+    Ok(())
+}
+
 fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
     let f: Arc<dyn FileLike> = match result {
         OpenResult::File(mut file) => {
@@ -98,7 +144,7 @@ fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
                     file = axfs::File::new(FileBackend::Direct(loc), file.flags());
                 }
             }
-            Arc::new(File::new(file))
+            Arc::new(File::new_with_noatime(file, flags & O_NOATIME != 0))
         }
         OpenResult::Dir(dir) => Arc::new(Directory::new(dir)),
     };
@@ -125,10 +171,192 @@ pub fn sys_openat(
 
     let mode = mode & !current().as_thread().proc_data.umask();
 
-    let options = flags_to_options(flags, mode, (sys_geteuid()? as _, sys_getegid()? as _));
-    with_fs(dirfd, |fs| options.open(fs, path))
-        .and_then(|it| add_to_fd(it, flags as _))
-        .map(|fd| fd as isize)
+    let uid = sys_geteuid()? as u32;
+    let gid = sys_getegid()? as u32;
+    with_fs_at(dirfd, &path, |fs| {
+        let existing = if flags as u32 & O_CREAT != 0 {
+            match fs.resolve(path.as_str()) {
+                Ok(existing) => Some(existing),
+                Err(AxError::NotFound) => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let gid = if flags as u32 & O_CREAT != 0 {
+            let (parent, _) = fs.resolve_parent(axfs_ng_vfs::path::Path::new(path.as_str()))?;
+            let metadata = parent.metadata()?;
+            if existing.is_none() {
+                check_create_file_parent(&parent, uid, gid)?;
+            }
+            if metadata.mode.contains(NodePermission::SET_GID) {
+                metadata.gid
+            } else {
+                gid
+            }
+        } else {
+            gid
+        };
+        let effective_flags = if existing.is_some() {
+            flags & !(O_CREAT as c_int)
+        } else {
+            flags
+        };
+        let options = flags_to_options(effective_flags, mode, (uid, gid));
+        if flags as u32 & O_NOFOLLOW != 0
+            && flags as u32 & O_PATH == 0
+            && let Ok(loc) = fs.resolve_no_follow(path.as_str())
+            && loc.metadata()?.node_type == NodeType::Symlink
+        {
+            return Err(AxError::FilesystemLoop);
+        }
+        if flags as u32 & O_PATH == 0
+            && let Some(loc) = existing.or_else(|| fs.resolve(path.as_str()).ok())
+        {
+            let access_mode = flags as u32 & O_ACCMODE;
+            check_open_permissions(
+                &loc.metadata()?,
+                uid,
+                sys_getegid()? as u32,
+                access_mode != O_WRONLY,
+                access_mode != O_RDONLY,
+            )?;
+        }
+        if flags as u32 & O_CREAT != 0
+            && flags as u32 & O_ACCMODE == O_RDONLY
+            && effective_flags as u32 & O_CREAT != 0
+        {
+            // axfs-ng disallows read-only creation. Create with write access,
+            // then reopen read-only so the returned descriptor has Linux
+            // O_RDONLY semantics.
+            flags_to_options(effective_flags | O_WRONLY as c_int, mode, (uid, gid))
+                .open(fs, path.as_str())?;
+            let read_flags =
+                effective_flags & !(O_CREAT as c_int | O_EXCL as c_int | O_TRUNC as c_int);
+            flags_to_options(read_flags, mode, (uid, gid)).open(fs, path.as_str())
+        } else {
+            options.open(fs, path.as_str())
+        }
+    })
+    .and_then(|it| add_to_fd(it, flags as _))
+    .map(|fd| fd as isize)
+}
+
+pub fn sys_openat2(
+    dirfd: c_int,
+    path: *const c_char,
+    how: *const open_how,
+    size: usize,
+) -> AxResult<isize> {
+    let how_size = mem::size_of::<open_how>();
+    if size < how_size {
+        return Err(AxError::InvalidInput);
+    }
+
+    let how_ptr = how;
+    let how = unsafe { how.vm_read_uninit()?.assume_init() };
+    if size > how_size {
+        let extra_size = size - how_size;
+        if extra_size > 4096 {
+            return Err(AxError::from(LinuxError::E2BIG));
+        }
+        let mut extra = vec![MaybeUninit::<u8>::uninit(); extra_size];
+        vm_read_slice(how_ptr.cast::<u8>().wrapping_add(how_size), &mut extra)?;
+        if extra
+            .iter()
+            .any(|byte| unsafe { byte.assume_init_read() != 0 })
+        {
+            return Err(AxError::from(LinuxError::E2BIG));
+        }
+    }
+
+    let path_string = vm_load_string(path)?;
+    const RESOLVE_NO_XDEV: u64 = 0x01;
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    const RESOLVE_IN_ROOT: u64 = 0x10;
+    const RESOLVE_VALID: u64 = RESOLVE_NO_XDEV
+        | RESOLVE_NO_MAGICLINKS
+        | RESOLVE_NO_SYMLINKS
+        | RESOLVE_BENEATH
+        | RESOLVE_IN_ROOT;
+    const OPEN_FLAGS_VALID: u32 = O_ACCMODE
+        | O_APPEND
+        | O_CREAT
+        | O_EXCL
+        | O_NOCTTY
+        | O_TRUNC
+        | O_NONBLOCK
+        | O_DSYNC
+        | FASYNC
+        | O_DIRECT
+        | O_LARGEFILE
+        | O_DIRECTORY
+        | O_NOFOLLOW
+        | O_NOATIME
+        | O_CLOEXEC
+        | O_SYNC
+        | O_PATH
+        | O_TMPFILE;
+
+    if how.flags > u32::MAX as u64
+        || how.flags as u32 & !OPEN_FLAGS_VALID != 0
+        || how.mode > 0o7777
+        || (how.mode != 0 && how.flags as u32 & (O_CREAT | O_TMPFILE) == 0)
+        || how.resolve & !RESOLVE_VALID != 0
+        || how.resolve & RESOLVE_BENEATH != 0 && how.resolve & RESOLVE_IN_ROOT != 0
+    {
+        return Err(AxError::InvalidInput);
+    }
+
+    if how.resolve & RESOLVE_BENEATH != 0
+        && (path_string.starts_with('/') || path_string.split('/').any(|part| part == ".."))
+    {
+        return Err(AxError::from(LinuxError::EXDEV));
+    }
+    if how.resolve & RESOLVE_IN_ROOT != 0 && path_string.starts_with('/') {
+        return Err(AxError::NotFound);
+    }
+
+    if how.resolve & (RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS) != 0 {
+        with_fs_at(dirfd, &path_string, |fs| {
+            if how.resolve & RESOLVE_NO_XDEV != 0 {
+                let start_device = fs.current_dir().metadata()?.device;
+                let target = match fs.resolve(&path_string) {
+                    Ok(target) => target,
+                    Err(AxError::NotFound) => {
+                        fs.resolve_parent(axfs_ng_vfs::path::Path::new(&path_string))?
+                            .0
+                    }
+                    Err(error) => return Err(error),
+                };
+                if target.metadata()?.device != start_device {
+                    return Err(AxError::from(LinuxError::EXDEV));
+                }
+            }
+
+            if how.resolve & RESOLVE_NO_SYMLINKS != 0
+                && fs
+                    .resolve_no_follow(&path_string)
+                    .is_ok_and(|target| target.node_type() == NodeType::Symlink)
+            {
+                return Err(AxError::FilesystemLoop);
+            }
+
+            if how.resolve & RESOLVE_NO_MAGICLINKS != 0
+                && path_string.starts_with("/proc/")
+                && fs
+                    .resolve_no_follow(&path_string)
+                    .is_ok_and(|target| target.node_type() == NodeType::Symlink)
+            {
+                return Err(AxError::FilesystemLoop);
+            }
+            Ok(())
+        })?;
+    }
+
+    sys_openat(dirfd, path, how.flags as c_int, how.mode as __kernel_mode_t)
 }
 
 /// Open a file by `filename` and insert it into the file descriptor table.
@@ -242,11 +470,23 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> AxResult<isize> {
     match cmd as u32 {
         F_DUPFD => dup_fd(fd, false),
         F_DUPFD_CLOEXEC => dup_fd(fd, true),
-        F_SETLK | F_SETLKW => Ok(0),
-        F_OFD_SETLK | F_OFD_SETLKW => Ok(0),
-        F_GETLK | F_OFD_GETLK => {
+        F_SETLK | F_SETLKW | F_GETLK => {
+            let file = get_file_like(fd)?;
             let arg = UserPtr::<flock64>::from(arg);
-            arg.get_as_mut()?.l_type = F_UNLCK as _;
+            let mut lock = *arg.get_as_mut()?;
+            locks::fcntl_record_lock(
+                file.as_ref(),
+                current().as_thread().proc_data.proc.pid(),
+                cmd as u32,
+                &mut lock,
+            )?;
+            if cmd as u32 == F_GETLK {
+                *arg.get_as_mut()? = lock;
+            }
+            Ok(0)
+        }
+        F_OFD_SETLK | F_OFD_SETLKW | F_OFD_GETLK => {
+            get_file_like(fd)?;
             Ok(0)
         }
         F_SETFL => {

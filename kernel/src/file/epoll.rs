@@ -11,6 +11,7 @@ use alloc::{
     collections::vec_deque::VecDeque,
     sync::{Arc, Weak},
     task::Wake,
+    vec::Vec,
 };
 use core::{
     hash::{Hash, Hasher},
@@ -25,7 +26,9 @@ use hashbrown::HashMap;
 use kspin::SpinNoPreempt;
 use linux_raw_sys::general::{EPOLLET, EPOLLONESHOT, epoll_event};
 
-use crate::file::{FileLike, get_file_like};
+use crate::file::{Directory, File, FileLike, get_file_like};
+
+const MAX_EPOLL_NESTING: usize = 5;
 
 pub struct EpollEvent {
     pub events: IoEvents,
@@ -108,6 +111,9 @@ struct EntryKey {
 impl EntryKey {
     fn new(fd: i32) -> AxResult<Self> {
         let file = get_file_like(fd)?;
+        if file.downcast_ref::<Directory>().is_some() {
+            return Err(AxError::OperationNotPermitted);
+        }
         Ok(Self {
             fd,
             file: Arc::downgrade(&file),
@@ -315,8 +321,43 @@ impl Epoll {
         }
     }
 
+    fn max_nesting_depth(&self, ancestors: &mut Vec<usize>, owner: usize) -> AxResult<usize> {
+        let identity = Arc::as_ptr(&self.inner) as usize;
+        if identity == owner || ancestors.contains(&identity) {
+            return Err(AxError::FilesystemLoop);
+        }
+
+        ancestors.push(identity);
+        let files = self
+            .inner
+            .interests
+            .lock()
+            .values()
+            .filter_map(|interest| interest.key.get_file())
+            .collect::<Vec<_>>();
+
+        let mut depth = 1;
+        for file in files {
+            if let Some(epoll) = file.downcast_ref::<Epoll>() {
+                depth = depth.max(1 + epoll.max_nesting_depth(ancestors, owner)?);
+            }
+        }
+        ancestors.pop();
+        Ok(depth)
+    }
+
     pub fn add(&self, fd: i32, event: EpollEvent, flags: EpollFlags) -> AxResult<()> {
         let key = EntryKey::new(fd)?;
+        let target = key.get_file().ok_or(AxError::BadFileDescriptor)?;
+        if target.downcast_ref::<Directory>().is_some() || target.downcast_ref::<File>().is_some() {
+            return Err(AxError::OperationNotPermitted);
+        }
+        if let Some(epoll) = target.downcast_ref::<Epoll>() {
+            let owner = Arc::as_ptr(&self.inner) as usize;
+            if epoll.max_nesting_depth(&mut Vec::new(), owner)? >= MAX_EPOLL_NESTING {
+                return Err(AxError::InvalidInput);
+            }
+        }
         let interest = Arc::new(EpollInterest::new(key.clone(), event, flags));
         let mut guard = self.inner.interests.lock();
         if guard.contains_key(&key) {
@@ -365,6 +406,7 @@ impl Epoll {
     pub fn poll_events(&self, out: &mut [epoll_event]) -> AxResult<usize> {
         trace!("Epoll: poll_events called, out.len()={}", out.len());
         let mut count = 0;
+        let mut level_ready = VecDeque::new();
         loop {
             let weak_interest = {
                 let mut queue = self.inner.ready_queue.lock();
@@ -403,10 +445,7 @@ impl Epoll {
                         data: event.user_data,
                     };
                     count += 1;
-                    self.inner
-                        .ready_queue
-                        .lock()
-                        .push_back(Arc::downgrade(&interest));
+                    level_ready.push_back(Arc::downgrade(&interest));
                 }
                 ConsumeResult::EventAndRemove(event) => {
                     out[count] = epoll_event {
@@ -422,6 +461,10 @@ impl Epoll {
                     self.register_waker_only(&interest);
                 }
             }
+        }
+
+        if !level_ready.is_empty() {
+            self.inner.ready_queue.lock().extend(level_ready);
         }
 
         if count == 0 {

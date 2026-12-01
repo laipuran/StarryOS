@@ -7,7 +7,7 @@ use core::{
 
 use axerrno::{AxError, AxResult};
 use axfs::{FS_CONTEXT, FsContext};
-use axfs_ng_vfs::{MetadataUpdate, NodePermission, NodeType, path::Path};
+use axfs_ng_vfs::{Location, MetadataUpdate, NodePermission, NodeType, path::Path};
 use axhal::time::wall_time;
 use axtask::current;
 use linux_raw_sys::{
@@ -17,8 +17,9 @@ use linux_raw_sys::{
 use starry_vm::{VmPtr, vm_write_slice};
 
 use crate::{
-    file::{Directory, FileLike, get_file_like, resolve_at, with_fs},
+    file::{Directory, FileLike, get_file_like, resolve_at, with_fs, with_fs_at},
     mm::vm_load_string,
+    syscall::sys::sys_geteuid,
     task::AsThread,
     time::TimeValueLike,
 };
@@ -86,15 +87,49 @@ pub fn sys_chroot(path: *const c_char) -> AxResult<isize> {
     Ok(0)
 }
 
+fn check_create_directory_access(parent: &Location, uid: u32, gid: u32) -> AxResult {
+    let metadata = parent.metadata()?;
+    if uid == 0 {
+        return Ok(());
+    }
+
+    let required = if uid == metadata.uid {
+        [NodePermission::OWNER_WRITE, NodePermission::OWNER_EXEC]
+    } else if gid == metadata.gid {
+        [NodePermission::GROUP_WRITE, NodePermission::GROUP_EXEC]
+    } else {
+        [NodePermission::OTHER_WRITE, NodePermission::OTHER_EXEC]
+    };
+    if !metadata.mode.contains(required[0]) || !metadata.mode.contains(required[1]) {
+        return Err(AxError::PermissionDenied);
+    }
+    Ok(())
+}
+
 pub fn sys_mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> AxResult<isize> {
     let path = vm_load_string(path)?;
     debug!("sys_mkdirat <= dirfd: {dirfd}, path: {path}, mode: {mode}");
 
     let mode = mode & !current().as_thread().proc_data.umask();
-    let mode = NodePermission::from_bits_truncate(mode as u16);
+    let mut mode = NodePermission::from_bits_truncate(mode as u16);
+    let uid = crate::syscall::sys::sys_geteuid()? as u32;
+    let gid = crate::syscall::sys::sys_getegid()? as u32;
 
-    with_fs(dirfd, |fs| {
-        fs.create_dir(path, mode)?;
+    with_fs_at(dirfd, &path, |fs| {
+        let (parent, _) = fs.resolve_parent(Path::new(path.as_str()))?;
+        let metadata = parent.metadata()?;
+        check_create_directory_access(&parent, uid, gid)?;
+        let gid = if metadata.mode.contains(NodePermission::SET_GID) {
+            mode.insert(NodePermission::SET_GID);
+            metadata.gid
+        } else {
+            gid
+        };
+        let created = fs.create_dir(&path, mode)?;
+        created.update_metadata(MetadataUpdate {
+            owner: Some((uid, gid)),
+            ..Default::default()
+        })?;
         Ok(0)
     })
 }
@@ -250,9 +285,6 @@ pub fn sys_unlink(path: *const c_char) -> AxResult<isize> {
 
 pub fn sys_getcwd(buf: *mut u8, size: isize) -> AxResult<isize> {
     let size: usize = size.try_into().map_err(|_| AxError::BadAddress)?;
-    if buf.is_null() {
-        return Ok(0);
-    }
 
     let cwd = FS_CONTEXT.lock().current_dir().absolute_path()?;
     debug!("sys_getcwd => cwd: {cwd}");
@@ -262,8 +294,7 @@ pub fn sys_getcwd(buf: *mut u8, size: isize) -> AxResult<isize> {
 
     if cwd.len() <= size {
         vm_write_slice(buf, cwd)?;
-        // FIXME: it is said that this should return 0
-        Ok(buf.as_ptr() as _)
+        Ok(cwd.len() as _)
     } else {
         Err(AxError::OutOfRange)
     }
@@ -342,11 +373,12 @@ pub fn sys_fchownat(
     let meta = loc.metadata()?;
 
     let mut mode = meta.mode;
-    // chown always clears the setuid bits
-    mode.remove(NodePermission::SET_UID);
-    // chown also removes the setgid bits if group-executable
-    if mode.contains(NodePermission::GROUP_EXEC) {
-        mode.remove(NodePermission::SET_GID);
+    if sys_geteuid()? != 0 {
+        // Without CAP_FSETID, ownership changes clear privilege bits.
+        mode.remove(NodePermission::SET_UID);
+        if mode.contains(NodePermission::GROUP_EXEC) {
+            mode.remove(NodePermission::SET_GID);
+        }
     }
 
     let uid = if uid == -1 { meta.uid } else { uid as _ };

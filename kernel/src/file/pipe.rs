@@ -12,7 +12,10 @@ use axtask::{
     current,
     future::{block_on, poll_io},
 };
-use linux_raw_sys::{general::S_IFIFO, ioctl::FIONREAD};
+use linux_raw_sys::{
+    general::{PIPE_BUF, S_IFIFO},
+    ioctl::FIONREAD,
+};
 use memory_addr::PAGE_SIZE_4K;
 use ringbuf::{
     HeapRb,
@@ -219,7 +222,7 @@ impl Pollable for Pipe {
             events.set(IoEvents::IN, buf.occupied_len() > 0);
             events.set(IoEvents::HUP, self.closed());
         } else {
-            events.set(IoEvents::OUT, buf.vacant_len() > 0);
+            events.set(IoEvents::OUT, buf.vacant_len() >= PIPE_BUF as usize);
         }
         events
     }

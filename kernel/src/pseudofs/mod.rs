@@ -62,6 +62,14 @@ pub fn mount_all() -> LinuxResult<()> {
     info!("Initialize pseudofs...");
 
     let fs = FS_CONTEXT.lock();
+    for path in [
+        "/bin", "/usr", "/usr/bin", "/root", "/etc", "/var", "/var/tmp",
+    ] {
+        if fs.resolve(path).is_err() {
+            fs.create_dir(path, DIR_PERMISSION)?;
+        }
+    }
+
     mount_at(&fs, "/dev", dev::new_devfs())?;
     mount_at(&fs, "/dev/shm", tmp::MemoryFs::new())?;
     mount_at(&fs, "/tmp", tmp::MemoryFs::new())?;

@@ -9,6 +9,7 @@ use core::{
 use axerrno::{AxError, AxResult};
 use axfs::{FS_CONTEXT, FsContext};
 use axfs_ng_vfs::{Location, Metadata, NodeFlags};
+use axio::{Seek, SeekFrom};
 use axpoll::{IoEvents, Pollable};
 use axsync::Mutex;
 use axtask::future::{block_on, poll_io};
@@ -25,6 +26,21 @@ pub fn with_fs<R>(dirfd: c_int, f: impl FnOnce(&mut FsContext) -> AxResult<R>) -
         let dir = Directory::from_fd(dirfd)?.inner.clone();
         f(&mut fs.with_current_dir(dir)?)
     }
+}
+
+pub fn with_fs_at<R>(
+    dirfd: c_int,
+    path: &str,
+    f: impl FnOnce(&mut FsContext) -> AxResult<R>,
+) -> AxResult<R> {
+    with_fs(
+        if path.starts_with('/') {
+            AT_FDCWD
+        } else {
+            dirfd
+        },
+        f,
+    )
 }
 
 pub enum ResolveAtResult {
@@ -64,7 +80,7 @@ pub fn resolve_at(dirfd: c_int, path: Option<&str>, flags: u32) -> AxResult<Reso
                 ResolveAtResult::Other(file_like)
             })
         }
-        Some(path) => with_fs(dirfd, |fs| {
+        Some(path) => with_fs_at(dirfd, path, |fs| {
             if flags & AT_SYMLINK_NOFOLLOW != 0 {
                 fs.resolve_no_follow(path)
             } else {
@@ -100,13 +116,21 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
 pub struct File {
     inner: axfs::File,
     nonblock: AtomicBool,
+    no_atime: bool,
+    offset_lock: Mutex<()>,
 }
 
 impl File {
     pub fn new(inner: axfs::File) -> Self {
+        Self::new_with_noatime(inner, false)
+    }
+
+    pub fn new_with_noatime(inner: axfs::File, no_atime: bool) -> Self {
         Self {
             inner,
             nonblock: AtomicBool::new(false),
+            no_atime,
+            offset_lock: Mutex::new(()),
         }
     }
 
@@ -117,6 +141,38 @@ impl File {
     fn is_blocking(&self) -> bool {
         self.inner.location().flags().contains(NodeFlags::BLOCKING)
     }
+
+    fn read_inner(&self, dst: &mut IoDst) -> AxResult<usize> {
+        if !self.no_atime {
+            return Ok(self.inner.read(dst)?);
+        }
+
+        // axfs-ng marks the file's access time for update on `read`. Use
+        // positional I/O for O_NOATIME and advance the shared cursor ourselves.
+        let _offset = self.offset_lock.lock();
+        let offset = (&self.inner).seek(SeekFrom::Current(0))?;
+        let read = self.inner.read_at(&mut *dst, offset)?;
+        (&self.inner).seek(SeekFrom::Start(offset.saturating_add(read as u64)))?;
+        Ok(read)
+    }
+
+    fn write_inner(&self, src: &mut IoSrc) -> AxResult<usize> {
+        if self.no_atime {
+            let _offset = self.offset_lock.lock();
+            Ok(self.inner.write(src)?)
+        } else {
+            Ok(self.inner.write(src)?)
+        }
+    }
+
+    pub fn seek(&self, pos: SeekFrom) -> AxResult<u64> {
+        if self.no_atime {
+            let _offset = self.offset_lock.lock();
+            Ok((&self.inner).seek(pos)?)
+        } else {
+            Ok((&self.inner).seek(pos)?)
+        }
+    }
 }
 
 fn path_for(loc: &Location) -> Cow<'static, str> {
@@ -126,23 +182,21 @@ fn path_for(loc: &Location) -> Cow<'static, str> {
 
 impl FileLike for File {
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
-        let inner = self.inner();
         if likely(self.is_blocking()) {
-            inner.read(dst)
+            self.read_inner(dst)
         } else {
             block_on(poll_io(self, IoEvents::IN, self.nonblocking(), || {
-                inner.read(&mut *dst)
+                self.read_inner(&mut *dst)
             }))
         }
     }
 
     fn write(&self, src: &mut IoSrc) -> AxResult<usize> {
-        let inner = self.inner();
         if likely(self.is_blocking()) {
-            inner.write(src)
+            self.write_inner(src)
         } else {
             block_on(poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-                inner.write(&mut *src)
+                self.write_inner(&mut *src)
             }))
         }
     }

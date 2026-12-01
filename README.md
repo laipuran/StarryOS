@@ -127,6 +127,17 @@ You can check out the [GUI guide](./docs/x11.md) to set up a graphical environme
 
 If you're interested in contributing to the project, please see our [Contributing Guide](./CONTRIBUTING.md).
 
+## Competition build and test
+
+Build ELF kernels for both competition architectures with `make all`; the outputs are `kernel-rv` and `kernel-la`. To boot a matching EXT4 test image and run its `/musl` and `/glibc` test scripts:
+
+```bash
+make TEST_IMAGE=/path/to/sdcard-rv.img test-rv
+make TEST_IMAGE_LA=/path/to/sdcard-la.img test-la
+```
+
+For a faster focused run, set `TEST_ONLY` to a script basename (for example, `cyclictest_testcode.sh`), `hackbench` for a bounded fork stress test, or `ltp:<case-basename>` for one LTP binary (for example, `ltp:brk01`). Prefix an LTP case with `musl:` or `glibc:` to run only that libc variant.
+
 See more build options in the [Makefile](./Makefile).
 
 ## License

@@ -4,7 +4,7 @@ use axerrno::{AxError, AxResult};
 use axhal::uspace::UserContext;
 use axtask::{TaskInner, current};
 use starry_process::Pid;
-use starry_signal::{SignalInfo, SignalOSAction, SignalSet};
+use starry_signal::{SignalInfo, SignalOSAction, SignalSet, Signo};
 
 use super::{AsThread, Thread, do_exit, get_process_data, get_process_group, get_task};
 
@@ -27,8 +27,12 @@ pub fn check_signals(
             do_exit(128 + signo as i32, true);
         }
         SignalOSAction::Stop => {
-            // TODO: implement stop
-            do_exit(1, true);
+            let proc_data = &thr.proc_data;
+            proc_data.stop(signo);
+            // The stop signal itself interrupted the task. Clear that stale
+            // wakeup before sleeping so it does not immediately undo the stop.
+            current().clear_interrupt();
+            proc_data.wait_until_resumed();
         }
         SignalOSAction::Continue => {
             // TODO: implement continue
@@ -38,6 +42,26 @@ pub fn check_signals(
         }
     }
     true
+}
+
+/// Returns whether the next deliverable signal requests restarting syscalls.
+pub fn should_restart_syscall() -> bool {
+    let curr = current();
+    let thr = curr.as_thread();
+    let pending = thr.signal.pending() & !thr.signal.blocked();
+    let process = thr.signal.process();
+
+    // Signal delivery dequeues the lowest-numbered pending signal first.
+    for number in 1..=64 {
+        let Some(signo) = Signo::from_repr(number) else {
+            continue;
+        };
+        if pending.has(signo) && !process.signal_ignored(signo) {
+            return process.can_restart(signo);
+        }
+    }
+
+    false
 }
 
 static BLOCK_NEXT_SIGNAL_CHECK: AtomicBool = AtomicBool::new(false);
@@ -94,6 +118,9 @@ pub fn send_signal_to_process(pid: Pid, sig: Option<SignalInfo>) -> AxResult<()>
     if let Some(sig) = sig {
         let signo = sig.signo();
         info!("Send signal {signo:?} to process {pid}");
+        if signo == Signo::SIGCONT {
+            proc_data.continue_process();
+        }
         if let Some(tid) = proc_data.signal.send_signal(sig)
             && let Ok(task) = get_task(tid)
         {
