@@ -21,7 +21,7 @@ ifeq ($(MEMTRACK), y)
 	APP_FEATURES += starry-api/memtrack
 endif
 
-default: build
+.DEFAULT_GOAL := all
 
 # Competition artifacts: keep each architecture's generated configuration
 # separate so building one target does not invalidate the other.

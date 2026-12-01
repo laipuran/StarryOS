@@ -129,7 +129,7 @@ If you're interested in contributing to the project, please see our [Contributin
 
 ## Competition build and test
 
-Build ELF kernels for both competition architectures with `make all`; the outputs are `kernel-rv` and `kernel-la`. To boot a matching EXT4 test image and run its `/musl` and `/glibc` test scripts:
+Build ELF kernels for both competition architectures with `make` (or `make all`); the outputs are `kernel-rv` and `kernel-la`. To boot a matching EXT4 test image and run its `/musl` and `/glibc` test scripts:
 
 ```bash
 make TEST_IMAGE=/path/to/sdcard-rv.img test-rv
