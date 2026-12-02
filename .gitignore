@@ -9,8 +9,8 @@
 /kernel-rv
 /kernel-la
 /.cargo
+/vendor/*/.cargo-checksum.json
 /.crates*
 /mnt
 *.swp
 *.swo
-

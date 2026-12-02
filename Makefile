@@ -12,10 +12,11 @@ export MEM := 1G
 export ICOUNT := n
 
 # Generated Options
-export A := $(PWD)
+export A := $(CURDIR)
 export NO_AXSTD := y
 export AX_LIB := axfeat
 export APP_FEATURES := qemu
+export AXCONFIG_GEN := $(CURDIR)/target/build-tools/bin/axconfig-gen
 
 ifeq ($(MEMTRACK), y)
 	APP_FEATURES += starry-api/memtrack
@@ -25,8 +26,17 @@ endif
 
 # Competition artifacts: keep each architecture's generated configuration
 # separate so building one target does not invalidate the other.
-.PHONY: all kernel-rv kernel-la test-rv test-la
+.PHONY: all kernel-rv kernel-la test-rv test-la prepare-vendor
 all: kernel-rv kernel-la
+
+prepare-vendor:
+	@sh scripts/prepare-vendor.sh
+
+$(AXCONFIG_GEN): Cargo.lock vendor/axconfig-gen-0.2.1/Cargo.lock cargo/config.toml | prepare-vendor
+	@cargo --config cargo/config.toml install --force --locked --offline \
+		--root "$(CURDIR)/target/build-tools" --version '=0.2.1' axconfig-gen
+
+kernel-rv kernel-la defconfig justrun: $(AXCONFIG_GEN)
 
 kernel-rv:
 	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-rv.toml build

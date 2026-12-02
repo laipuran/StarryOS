@@ -12,6 +12,7 @@ build_args-release := --release
 
 build_args := \
   --locked \
+  --offline \
   -Z unstable-options \
   --target $(TARGET) \
   --target-dir $(TARGET_DIR) \
@@ -26,5 +27,5 @@ ifeq ($(MAKECMDGOALS), doc_check_missing)
 endif
 
 define cargo_build
-  $(call run_cmd,TEST_ONLY="$(TEST_ONLY)" cargo -C $(1) build,$(build_args) --features "$(strip $(2))")
+  $(call run_cmd,TEST_ONLY="$(TEST_ONLY)" cargo -C $(1) --config "$(CARGO_CONFIG)" build,$(build_args) --features "$(strip $(2))")
 endef

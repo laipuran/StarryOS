@@ -27,3 +27,5 @@
 # Script files (keep executable)
 *.sh text eol=lf
 
+# Cargo's vendored checksums cover the exact contents of dependency files.
+/vendor/** -text !eol

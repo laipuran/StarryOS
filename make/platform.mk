@@ -1,19 +1,14 @@
 # Architecture and platform resolving
 
-ifeq ($(APP_TYPE), rust)
-  cargo_manifest_dir := $(APP)
-else
-  cargo_manifest_dir := $(CURDIR)
-endif
-
 define resolve_config
   $(if $(wildcard $(PLAT_CONFIG)),\
     $(PLAT_CONFIG),\
-    $(shell cargo axplat info -C $(cargo_manifest_dir) -c $(PLAT_PACKAGE)))
+    $(wildcard $(VENDOR_DIR)/$(PLAT_PACKAGE)-[0-9]*/axconfig.toml))
 endef
 
 define validate_config
-  $(eval package := $(shell axconfig-gen $(PLAT_CONFIG) -r package 2>/dev/null)) \
+  $(if $(filter 1,$(words $(PLAT_CONFIG))),,$(error expected one platform config for $(PLAT_PACKAGE), found: $(PLAT_CONFIG))) \
+  $(eval package := $(shell "$(AXCONFIG_GEN)" $(PLAT_CONFIG) -r package 2>/dev/null)) \
   $(if $(strip $(package)),,$(error PLAT_CONFIG=$(PLAT_CONFIG) is not a valid platform configuration file)) \
   $(if $(filter "$(PLAT_PACKAGE)",$(package)),,\
     $(error `PLAT_PACKAGE` field mismatch: expected $(PLAT_PACKAGE), got $(package)))
@@ -47,7 +42,7 @@ else
   $(call validate_config)
 
   # Read the architecture name from the configuration file
-  _arch := $(patsubst "%",%,$(shell axconfig-gen $(PLAT_CONFIG) -r arch))
+  _arch := $(patsubst "%",%,$(shell "$(AXCONFIG_GEN)" $(PLAT_CONFIG) -r arch))
   ifeq ($(origin ARCH),command line)
     ifneq ($(ARCH),$(_arch))
       $(error "ARCH=$(ARCH)" is not compatible with "MYPLAT=$(MYPLAT)")
@@ -56,4 +51,4 @@ else
   ARCH := $(_arch)
 endif
 
-PLAT_NAME := $(patsubst "%",%,$(shell axconfig-gen $(PLAT_CONFIG) -r platform))
+PLAT_NAME := $(patsubst "%",%,$(shell "$(AXCONFIG_GEN)" $(PLAT_CONFIG) -r platform))

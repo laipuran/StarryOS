@@ -1,19 +1,8 @@
-# Necessary dependencies for the build system
+# The repository root Makefile builds the configuration generator offline.
+AXCONFIG_GEN ?= $(abspath $(CURDIR)/../target/build-tools/bin/axconfig-gen)
+VENDOR_DIR := $(abspath $(CURDIR)/../vendor)
+CARGO_CONFIG := $(abspath $(CURDIR)/../cargo/config.toml)
 
-# Tool to parse information about the target package
-ifeq ($(shell cargo axplat --version 2>/dev/null),)
-  $(info Installing cargo-axplat...)
-  $(shell cargo install cargo-axplat)
-endif
-
-# Tool to generate platform configuration files
-ifeq ($(shell axconfig-gen --version 2>/dev/null),)
-  $(info Installing axconfig-gen...)
-  $(shell cargo install axconfig-gen)
-endif
-
-# Cargo binutils
-ifeq ($(shell cargo install --list | grep cargo-binutils),)
-  $(info Installing cargo-binutils...)
-  $(shell cargo install cargo-binutils)
+ifeq ($(wildcard $(AXCONFIG_GEN)),)
+  $(error Missing axconfig-gen; build from the repository root)
 endif
