@@ -39,7 +39,7 @@ $(AXCONFIG_GEN): Cargo.lock vendor/axconfig-gen-0.2.1/Cargo.lock cargo/config.to
 kernel-rv kernel-la defconfig justrun: $(AXCONFIG_GEN)
 
 kernel-rv:
-	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-rv.toml RUN_MODE= TEST_ONLY= build
+	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-rv.toml BUS=mmio RUN_MODE= TEST_ONLY= build
 	@cp $(CURDIR)/starryos_riscv64-qemu-virt.elf $@
 
 kernel-la:
@@ -72,9 +72,7 @@ test-la: contest-run-la
 # never replace the evaluator artifacts produced by make all.
 contest-run-rv: $(AXCONFIG_GEN)
 	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(RUN_DIR)/rv/axconfig.toml OUT_DIR=$(RUN_DIR)/rv/app TARGET_DIR=$(RUN_DIR)/rv/cargo-target MEM=$(MEM) SMP=$(SMP) BUS=mmio RUN_MODE="$(RUN_MODE)" TEST_ONLY="$(TEST_ONLY)" build
-	# QEMU loads this flat image at the configured physical address; the ELF PT_LOAD addresses are high virtual addresses.
-	@cp $(RUN_DIR)/rv/app/starryos_riscv64-qemu-virt.bin $(RUN_DIR)/rv/kernel-rv.bin
-	@MEM="$(MEM)" SMP="$(SMP)" CI_TEST="$(CI_TEST)" QEMU_ARGS="$(QEMU_ARGS)" bash scripts/run-contest.sh rv "$(RUN_DIR)/rv/kernel-rv.bin" "$(TEST_IMAGE)" "$(SNAPSHOT)"
+	@MEM="$(MEM)" SMP="$(SMP)" CI_TEST="$(CI_TEST)" QEMU_ARGS="$(QEMU_ARGS)" bash scripts/run-contest.sh rv "$(RUN_DIR)/rv/app/starryos_riscv64-qemu-virt.elf" "$(TEST_IMAGE)" "$(SNAPSHOT)"
 
 contest-run-la: $(AXCONFIG_GEN)
 	@$(MAKE) -C make ARCH=loongarch64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(RUN_DIR)/la/axconfig.toml OUT_DIR=$(RUN_DIR)/la/app TARGET_DIR=$(RUN_DIR)/la/cargo-target MEM=$(MEM) SMP=$(SMP) RUN_MODE="$(RUN_MODE)" TEST_ONLY="$(TEST_ONLY)" build
