@@ -15,10 +15,13 @@ fn main() {
         .copied()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let envs = option_env!("TEST_ONLY")
-        .map(|test| format!("TEST_ONLY={test}"))
-        .into_iter()
-        .collect::<Vec<_>>();
+    let mut envs = Vec::new();
+    if let Some(mode) = option_env!("RUN_MODE") {
+        envs.push(format!("RUN_MODE={mode}"));
+    }
+    if let Some(test) = option_env!("TEST_ONLY") {
+        envs.push(format!("TEST_ONLY={test}"));
+    }
 
     starry_kernel::entry::init(&args, &envs);
 }

@@ -74,7 +74,7 @@ impl BackendOps for SharedBackend {
     }
 
     fn map(&self, range: VirtAddrRange, flags: MappingFlags, pt: &mut PageTableCursor) -> AxResult {
-        debug!("Shared::map: {:?} {:?}", range, flags);
+        debug!("Shared::map: {range:?} {flags:?}");
         for (vaddr, paddr) in
             pages_in(range, self.pages.size)?.zip(self.pages_starting_from(range.start))
         {
@@ -84,7 +84,7 @@ impl BackendOps for SharedBackend {
     }
 
     fn unmap(&self, range: VirtAddrRange, pt: &mut PageTableCursor) -> AxResult {
-        debug!("Shared::unmap: {:?}", range);
+        debug!("Shared::unmap: {range:?}");
         for vaddr in pages_in(range, self.pages.size)? {
             pt.unmap(vaddr)?;
         }

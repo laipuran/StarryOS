@@ -63,7 +63,7 @@ fn lock_range(file: &dyn FileLike, lock: &flock64) -> AxResult<(u64, Option<u64>
 }
 
 fn overlaps(a_start: u64, a_end: Option<u64>, b_start: u64, b_end: Option<u64>) -> bool {
-    !a_end.is_some_and(|end| end <= b_start) && !b_end.is_some_and(|end| end <= a_start)
+    a_end.is_none_or(|end| end > b_start) && b_end.is_none_or(|end| end > a_start)
 }
 
 fn has_path(table: &LockTable, from: Pid, target: Pid, visited: &mut Vec<Pid>) -> bool {

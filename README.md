@@ -127,18 +127,21 @@ You can check out the [GUI guide](./docs/x11.md) to set up a graphical environme
 
 If you're interested in contributing to the project, please see our [Contributing Guide](./CONTRIBUTING.md).
 
-## Competition build and test
+## Competition build and run
 
-Build ELF kernels for both competition architectures with `make` (or `make all`); the outputs are `kernel-rv` and `kernel-la`. To boot a matching EXT4 test image and run its `/musl` and `/glibc` test scripts:
+Build ELF kernels for both competition architectures with `make all`; the outputs are `kernel-rv` and `kernel-la`. For local use, `just run` boots a matching kernel image into an interactive BusyBox shell, while `just test` runs the test disk's suite. The local RV path uses a flat binary and VirtIO MMIO driver to match QEMU's physical load address and device bus; `make all` still produces the competition ELF:
 
 ```bash
-make TEST_IMAGE=/path/to/sdcard-rv.img test-rv
-make TEST_IMAGE_LA=/path/to/sdcard-la.img test-la
+just images all
+just run rv
+just run la
+just test rv
+just test la
 ```
 
-For a faster focused run, set `TEST_ONLY` to a script basename (for example, `cyclictest_testcode.sh`), `hackbench` for a bounded fork stress test, or `ltp:<case-basename>` for one LTP binary (for example, `ltp:brk01`). Prefix an LTP case with `musl:` or `glibc:` to run only that libc variant.
+Pass one or more filters to `just test` to run selected cases serially, for example `just test rv ltp:open10 ltp:openat01`. Local QEMU runs use snapshot mode by default so test disks remain unchanged; use `SNAPSHOT=n` only when direct disk writes are intended. The pinned public test images are for local regression and do not represent the online evaluation image.
 
-See more build options in the [Makefile](./Makefile).
+See the [Chinese development workflow](./docs_cn/development/workflow.md), [test image notes](./docs_cn/testing/README.md), and [Makefile](./Makefile).
 
 ## License
 

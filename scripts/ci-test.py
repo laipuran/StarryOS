@@ -2,6 +2,7 @@
 
 import argparse
 import datetime
+import os
 import socket
 import subprocess
 import sys
@@ -13,13 +14,25 @@ parser.add_argument("arch")
 args = parser.parse_args()
 arch = args.arch
 
+if arch == "riscv64":
+    target = "run-rv"
+    test_image = "testdata/sdcard-rv.img"
+elif arch == "loongarch64":
+    target = "run-la"
+    test_image = "testdata/sdcard-la.img"
+else:
+    parser.error("arch must be riscv64 or loongarch64")
+
+if not os.path.isfile(test_image):
+    parser.error(f"missing {test_image}; prepare it with just images")
+
 p = subprocess.Popen(
     [
         "make",
         "ARCH=" + arch,
         "ACCEL=n",
-        "justrun",
-        "QEMU_ARGS=-monitor none -serial tcp::4444,server=on",
+        "CI_TEST=y",
+        target,
     ],
     stderr=subprocess.PIPE,
     text=True,
@@ -41,39 +54,45 @@ thread.daemon = True
 thread.start()
 
 try:
-    if not ready.wait(timeout=5):
-        raise Exception("QEMU did not start in time")
+    if not ready.wait(timeout=300):
+        raise Exception("QEMU did not start within 300 seconds")
     if p.poll() is not None:
         raise Exception("QEMU exited prematurely")
 
     PROMPT = "starry:~#"
+    EXIT_MARKER = "Shell exited; the guest kernel is idle."
 
     s = socket.create_connection(("localhost", 4444), timeout=5)
+    s.settimeout(1)
     buffer = ""
     sent = False
     start = datetime.datetime.now()
 
-    while True:
+    while datetime.datetime.now() - start <= datetime.timedelta(seconds=60):
         try:
             b = s.recv(1024).decode("utf-8", errors="ignore")
+        except socket.timeout:
+            continue
         except ConnectionError as e:
             print(e)
             break
         if not b:
             break
 
-        print(b, end="")
+        print(b, end="", flush=True)
         buffer += b
 
         if PROMPT in buffer and not sent:
             s.sendall(b"exit\r\n")
             sent = True
 
-        if datetime.datetime.now() - start > datetime.timedelta(seconds=10):
-            raise Exception("Timeout waiting for exit")
+        if sent and EXIT_MARKER in buffer:
+            break
 
-    if PROMPT not in buffer:
-        raise Exception("Did not reach BusyBox shell prompt")
+    if PROMPT not in buffer or not sent:
+        raise Exception("Did not reach BusyBox shell prompt within 60 seconds")
+    if EXIT_MARKER not in buffer:
+        raise Exception("BusyBox shell did not exit cleanly within 60 seconds")
 
     print()
     print("\x1b[32m✔ Boot into BusyBox shell\x1b[0m")
@@ -81,6 +100,8 @@ except Exception:
     print("\x1b[31m❌ Boot failed or timed out\x1b[0m")
     raise
 finally:
+    if "s" in locals():
+        s.close()
     try:
         p.wait(1)
     except subprocess.TimeoutExpired:
