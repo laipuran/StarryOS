@@ -13,6 +13,7 @@
   "workspaceFolder": "/workspace/starryos",
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspace/starryos,type=bind,consistency=cached",
   "remoteUser": "dev",
+  "updateRemoteUserUID": false,
   "postCreateCommand": "just doctor",
   "customizations": {
     "vscode": {
