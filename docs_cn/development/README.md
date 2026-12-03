@@ -1,5 +1,7 @@
 # 开发维护
 
+- [日常开发工作流](workflow.md)：使用 `just` 管理环境、构建、检查、比赛参数运行与离线评测构建验证。
+
 ## 离线依赖
 
 希冀评测会过滤隐藏文件，且依赖下载可能占用评测时间。`make all` 显式读取 `cargo/config.toml`，用 `vendor/` 的源码在 `--locked --offline` 模式下构建。配置生成工具 `axconfig-gen` 按其发布锁文件从同一份源码树编译，平台配置也取自 vendored crate。

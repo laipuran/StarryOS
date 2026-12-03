@@ -31,5 +31,5 @@ rustc_compat = $(if $(findstring 60dabef95,$(shell rustc --version)),\
   RUSTC_WRAPPER="$(abspath $(CURDIR)/../scripts/rustc-compat.sh)")
 
 define cargo_build
-  $(call run_cmd,$(rustc_compat) TEST_ONLY="$(TEST_ONLY)" cargo -C $(1) --config "$(CARGO_CONFIG)" build,$(build_args) --features "$(strip $(2))")
+  $(call run_cmd,$(rustc_compat) RUN_MODE="$(RUN_MODE)" TEST_ONLY="$(TEST_ONLY)" cargo -C $(1) --config "$(CARGO_CONFIG)" build,$(build_args) --features "$(strip $(2))")
 endef

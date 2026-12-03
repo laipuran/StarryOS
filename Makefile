@@ -19,14 +19,14 @@ export APP_FEATURES := qemu
 export AXCONFIG_GEN := $(CURDIR)/target/build-tools/bin/axconfig-gen
 
 ifeq ($(MEMTRACK), y)
-	APP_FEATURES += starry-api/memtrack
+	APP_FEATURES += starry-kernel/memtrack
 endif
 
 .DEFAULT_GOAL := all
 
 # Competition artifacts: keep each architecture's generated configuration
 # separate so building one target does not invalidate the other.
-.PHONY: all kernel-rv kernel-la test-rv test-la prepare-vendor
+.PHONY: all kernel-rv kernel-la run-rv run-la test-rv test-la contest-run-rv contest-run-la prepare-vendor
 all: kernel-rv kernel-la
 
 prepare-vendor:
@@ -39,22 +39,47 @@ $(AXCONFIG_GEN): Cargo.lock vendor/axconfig-gen-0.2.1/Cargo.lock cargo/config.to
 kernel-rv kernel-la defconfig justrun: $(AXCONFIG_GEN)
 
 kernel-rv:
-	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-rv.toml build
+	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-rv.toml RUN_MODE= TEST_ONLY= build
 	@cp $(CURDIR)/starryos_riscv64-qemu-virt.elf $@
 
 kernel-la:
-	@$(MAKE) -C make ARCH=loongarch64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-la.toml build
+	@$(MAKE) -C make ARCH=loongarch64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-la.toml RUN_MODE= TEST_ONLY= build
 	@cp $(CURDIR)/starryos_loongarch64-qemu-virt.elf $@
 
-TEST_IMAGE ?= sdcard-rv.img
-TEST_IMAGE_LA ?= sdcard-la.img
+TEST_IMAGE ?= testdata/sdcard-rv.img
+TEST_IMAGE_LA ?= testdata/sdcard-la.img
 TEST_ONLY ?=
+# Compile-time mode: `shell` starts interactive BusyBox; `test` runs init's suite.
+RUN_MODE ?=
+SNAPSHOT ?= y
+SMP ?= 1
+RUN_KEY = $(shell printf '%s\n' '$(RUN_MODE)|$(TEST_ONLY)|$(MEM)|$(SMP)|$(MODE)|$(FEATURES)|$(APP_FEATURES)|$(MEMTRACK)|$(DWARF)|$(LOG)' | sha256sum | cut -c1-16)
+RUN_DIR = $(CURDIR)/target/contest-run/$(RUN_KEY)
 
-test-rv: kernel-rv
-	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-rv.toml DISK_IMG=$(TEST_IMAGE) TEST_ONLY=$(TEST_ONLY) BLK=y NET=y MEM=1G justrun
+run-rv: RUN_MODE = shell
+run-la: RUN_MODE = shell
+run-rv: TEST_ONLY =
+run-la: TEST_ONLY =
+test-rv: RUN_MODE = test
+test-la: RUN_MODE = test
 
-test-la: kernel-la
-	@$(MAKE) -C make ARCH=loongarch64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(CURDIR)/.axconfig-la.toml DISK_IMG=$(TEST_IMAGE_LA) TEST_ONLY=$(TEST_ONLY) BLK=y NET=y MEM=1G justrun
+run-rv: contest-run-rv
+run-la: contest-run-la
+test-rv: contest-run-rv
+test-la: contest-run-la
+
+# Build into isolated per-mode/per-filter directories so local runs and tests
+# never replace the evaluator artifacts produced by make all.
+contest-run-rv: $(AXCONFIG_GEN)
+	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(RUN_DIR)/rv/axconfig.toml OUT_DIR=$(RUN_DIR)/rv/app TARGET_DIR=$(RUN_DIR)/rv/cargo-target MEM=$(MEM) SMP=$(SMP) BUS=mmio RUN_MODE="$(RUN_MODE)" TEST_ONLY="$(TEST_ONLY)" build
+	# QEMU loads this flat image at the configured physical address; the ELF PT_LOAD addresses are high virtual addresses.
+	@cp $(RUN_DIR)/rv/app/starryos_riscv64-qemu-virt.bin $(RUN_DIR)/rv/kernel-rv.bin
+	@MEM="$(MEM)" SMP="$(SMP)" CI_TEST="$(CI_TEST)" QEMU_ARGS="$(QEMU_ARGS)" bash scripts/run-contest.sh rv "$(RUN_DIR)/rv/kernel-rv.bin" "$(TEST_IMAGE)" "$(SNAPSHOT)"
+
+contest-run-la: $(AXCONFIG_GEN)
+	@$(MAKE) -C make ARCH=loongarch64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(RUN_DIR)/la/axconfig.toml OUT_DIR=$(RUN_DIR)/la/app TARGET_DIR=$(RUN_DIR)/la/cargo-target MEM=$(MEM) SMP=$(SMP) RUN_MODE="$(RUN_MODE)" TEST_ONLY="$(TEST_ONLY)" build
+	@cp $(RUN_DIR)/la/app/starryos_loongarch64-qemu-virt.bin $(RUN_DIR)/la/kernel-la.bin
+	@MEM="$(MEM)" SMP="$(SMP)" CI_TEST="$(CI_TEST)" QEMU_ARGS="$(QEMU_ARGS)" bash scripts/run-contest.sh la "$(RUN_DIR)/la/kernel-la.bin" "$(TEST_IMAGE_LA)" "$(SNAPSHOT)"
 
 ROOTFS_URL = https://github.com/Starry-OS/rootfs/releases/download/20260214
 ROOTFS_IMG = rootfs-$(ARCH).img
@@ -71,11 +96,26 @@ img:
 	@echo -e "\033[33mWARN: The 'img' target is deprecated. Please use 'rootfs' instead.\033[0m"
 	@$(MAKE) --no-print-directory rootfs
 
-defconfig justrun clean:
+defconfig justrun:
 	@$(MAKE) -C make $@
 
-build run debug disasm: defconfig
+clean:
+	@$(MAKE) -C make clean
+	@rm -f $(CURDIR)/kernel-rv $(CURDIR)/kernel-la
+	@rm -rf $(CURDIR)/target/contest-run
+
+build debug disasm: defconfig
 	@$(MAKE) -C make $@
+
+ifeq ($(ARCH), riscv64)
+run: run-rv
+else ifeq ($(ARCH), loongarch64)
+run: run-la
+else
+run:
+	@echo "Competition run supports ARCH=riscv64 or ARCH=loongarch64" >&2
+	@exit 2
+endif
 
 ci-test:
 	./scripts/ci-test.py $(ARCH)

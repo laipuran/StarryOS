@@ -1,0 +1,15 @@
+.git
+target
+testdata
+*.img
+*.elf
+*.bin
+vendor
+arceos
+kernel
+src
+docs
+docs_cn
+teach
+make
+scripts

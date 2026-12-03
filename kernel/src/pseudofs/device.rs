@@ -19,6 +19,7 @@ pub enum DeviceMmap {
     /// Maps to a physical address range.
     Physical(PhysAddrRange),
     /// The device is read-only and will be mapped as CoW.
+    #[allow(dead_code)] // Retained as a supported mapping mode for device drivers.
     ReadOnly,
     /// Maps to a cached file.
     Cache(CachedFile),

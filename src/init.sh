@@ -66,6 +66,19 @@ activate_libc() {
 	export PATH
 }
 
+# Local shell use bypasses the default competition test scheduler.
+if [ "${RUN_MODE:-test}" = shell ]; then
+	prepare_libc /musl
+	activate_libc /musl
+	cd /root 2>/dev/null || cd /
+	PS1='starry:~# '
+	export PS1
+	echo "Interactive BusyBox shell. Type 'exit' to leave the shell."
+	/musl/busybox sh -i
+	echo "Shell exited; the guest kernel is idle. Press Ctrl-A X to close QEMU."
+	exit 0
+fi
+
 if [ -n "$TEST_ONLY" ]; then
 	if [ "$TEST_ONLY" = hackbench ]; then
 		status=0

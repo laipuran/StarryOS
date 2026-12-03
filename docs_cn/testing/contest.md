@@ -52,12 +52,14 @@ qemu-system-riscv64 -machine virt -kernel {os_file} -m {mem} -nographic -smp {sm
 
 ```sh
 qemu-system-loongarch64 -kernel {os_file} -m {mem} -nographic -smp {smp} -drive file={fs},if=none,format=raw,id=x0 \
-  -device virtio-blk-pci,drive=x0,bus=virtio-mmio-bus.0 -no-reboot \
+  -device virtio-blk-pci,drive=x0 -no-reboot \
   -device virtio-net-pci,netdev=net0 \
   -netdev user,id=net0,hostfwd=tcp::5555-:5555,hostfwd=udp::5555-:5555 \
   -rtc base=utc \
-  -drive file=disk-la.img,if=none,format=raw,id=x1 -device virtio-blk-pci,drive=x1,bus=virtio-mmio-bus.1
+  -drive file=disk-la.img,if=none,format=raw,id=x1 -device virtio-blk-pci,drive=x1
 ```
+
+`virtio-blk-pci` 使用 PCI 总线，不指定 `virtio-mmio-bus.0`。赛题原命令中的该 bus 参数在本地 QEMU 10.0.2 上报 `Bus 'virtio-mmio-bus.0' not found`，因此本仓库的运行入口省略它；评测 QEMU 版本仍以赛题方环境为准。
 
 评测环境中的 QEMU 版本：
 

@@ -54,6 +54,10 @@ else ifeq ($(APP_TYPE), c)
 	$(call cargo_build,ulib/axlibc,$(AX_FEAT) $(LIB_FEAT))
 endif
 
+# `_cargo_build` materializes OUT_ELF as a side effect; declare that output so
+# callers can safely use a fresh, isolated OUT_DIR.
+$(OUT_ELF): _cargo_build
+
 $(OUT_DIR):
 	$(call run_cmd,mkdir,-p $@)
 

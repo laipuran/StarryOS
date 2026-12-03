@@ -121,7 +121,7 @@ impl MappingBackend for Backend {
     fn map(&self, start: VirtAddr, size: usize, flags: MappingFlags, pt: &mut PageTable) -> bool {
         let range = VirtAddrRange::from_start_size(start, size);
         if let Err(err) = BackendOps::map(self, range, flags, &mut pt.cursor()) {
-            warn!("Failed to map area: {:?}", err);
+            warn!("Failed to map area: {err:?}");
             false
         } else {
             true
@@ -131,7 +131,7 @@ impl MappingBackend for Backend {
     fn unmap(&self, start: VirtAddr, size: usize, pt: &mut PageTable) -> bool {
         let range = VirtAddrRange::from_start_size(start, size);
         if let Err(err) = BackendOps::unmap(self, range, &mut pt.cursor()) {
-            warn!("Failed to unmap area: {:?}", err);
+            warn!("Failed to unmap area: {err:?}");
             false
         } else {
             true
@@ -148,7 +148,7 @@ impl MappingBackend for Backend {
         let range = VirtAddrRange::from_start_size(start, size);
         let mut cursor = pt.cursor();
         if let Err(err) = BackendOps::on_protect(self, range, new_flags, &mut cursor) {
-            warn!("Failed to protect area: {:?}", err);
+            warn!("Failed to protect area: {err:?}");
             return false;
         }
         cursor.protect_region(start, size, new_flags).is_ok()

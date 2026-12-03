@@ -1,0 +1,22 @@
+{
+  "name": "StarryOS Competition Development",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "..",
+    "options": ["--platform=linux/amd64", "--network=host"],
+    "args": {
+      "DEV_UID": "${localEnv:UID:1000}",
+      "DEV_GID": "${localEnv:GID:1000}"
+    }
+  },
+  "runArgs": ["--platform=linux/amd64", "--network=host"],
+  "workspaceFolder": "/workspace/starryos",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspace/starryos,type=bind,consistency=cached",
+  "remoteUser": "dev",
+  "postCreateCommand": "just doctor",
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer"]
+    }
+  }
+}

@@ -144,7 +144,7 @@ impl File {
 
     fn read_inner(&self, dst: &mut IoDst) -> AxResult<usize> {
         if !self.no_atime {
-            return Ok(self.inner.read(dst)?);
+            return self.inner.read(dst);
         }
 
         // axfs-ng marks the file's access time for update on `read`. Use

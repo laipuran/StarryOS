@@ -76,7 +76,7 @@ impl FileBackendInner {
         match pt.cursor().unmap(vaddr) {
             Ok(_) | Err(PagingError::NotMapped) => {}
             Err(err) => {
-                warn!("Failed to unmap page {:?}: {:?}", vaddr, err);
+                warn!("Failed to unmap page {vaddr:?}: {err:?}");
             }
         }
     }
@@ -125,7 +125,7 @@ impl BackendOps for FileBackend {
             match pt.unmap(addr) {
                 Ok(_) | Err(PagingError::NotMapped) => {}
                 Err(err) => {
-                    warn!("Failed to unmap page {:?}: {:?}", addr, err);
+                    warn!("Failed to unmap page {addr:?}: {err:?}");
                     return Err(err.into());
                 }
             }
