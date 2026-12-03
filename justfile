@@ -174,12 +174,51 @@ container *command:
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ "$#" -eq 0 ]]; then set -- bash; fi
+    container_name="starryos-dev-$$-$RANDOM"
+    interrupted=0
+    docker_pid=
+    stop_container() {
+        docker stop --timeout 5 "$container_name" >/dev/null 2>&1 \
+            || docker rm --force "$container_name" >/dev/null 2>&1 \
+            || true
+    }
+    cleanup() {
+        local status=$?
+        trap - EXIT
+        trap '' INT TERM HUP
+        if [[ "$interrupted" -eq 1 ]]; then
+            stop_container
+            if [[ -n "$docker_pid" ]]; then
+                kill -TERM "$docker_pid" 2>/dev/null || true
+            fi
+            sleep 1
+            if [[ -n "$docker_pid" ]]; then
+                kill -KILL "$docker_pid" 2>/dev/null || true
+            fi
+            # The container may be created while the Docker client is exiting.
+            stop_container
+        fi
+        exit "$status"
+    }
+    trap cleanup EXIT
+    trap 'interrupted=1; exit 143' TERM
+    trap 'interrupted=1; exit 130' INT
+    trap 'interrupted=1; exit 129' HUP
     set -- "{{dev_image}}" "$@"
     if [[ -t 0 && -t 1 ]]; then set -- -it "$@"; fi
-    exec docker run --rm --pull=never --platform linux/amd64 --network=host \
+    # Keep the shell alive to stop the container when this recipe is interrupted.
+    docker run --name "$container_name" --rm --pull=never --platform linux/amd64 \
+        --network=host \
         --env PWD=/workspace/starryos \
         --mount "type=bind,source={{justfile_directory()}},target=/workspace/starryos" \
-        --workdir /workspace/starryos "$@"
+        --workdir /workspace/starryos "$@" <&0 &
+    docker_pid=$!
+    set +e
+    wait "$docker_pid"
+    status=$?
+    docker_pid=
+    set -e
+    exit "$status"
 
 # Host command: build in the pinned image, offline, without touching workspace outputs.
 judge-build:
