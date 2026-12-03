@@ -378,22 +378,20 @@ impl SocketOps for TcpSocket {
         if self.rx_closed.load(Ordering::Acquire) {
             return Err(AxError::NotConnected);
         }
+        let connected = self.state() == State::Connected;
         self.general.recv_poller(self, || {
             poll_interfaces();
             self.with_smol_socket(|socket| {
-                if !socket.is_active() {
-                    Err(AxError::NotConnected)
-                } else if !socket.may_recv() {
-                    Ok(0)
-                } else if socket.recv_queue() == 0 {
-                    Err(AxError::WouldBlock)
-                } else if options.flags.contains(RecvFlags::PEEK) {
+                let recv_queue = socket.recv_queue();
+                // A closed TCP socket can still hold unread data; drain it before
+                // treating the inactive state as EOF or NotConnected.
+                if recv_queue > 0 && options.flags.contains(RecvFlags::PEEK) {
                     dst.write(
                         socket
                             .peek(dst.remaining_mut())
                             .map_err(|_| ax_err_type!(NotConnected, "not connected?"))?,
                     )
-                } else {
+                } else if recv_queue > 0 {
                     socket
                         .recv(|buf| {
                             let result = dst.write(buf);
@@ -401,6 +399,14 @@ impl SocketOps for TcpSocket {
                             (len, result)
                         })
                         .map_err(|_| ax_err_type!(NotConnected, "not connected?"))?
+                } else if !socket.may_recv() {
+                    if socket.is_active() || connected {
+                        Ok(0)
+                    } else {
+                        Err(AxError::NotConnected)
+                    }
+                } else {
+                    Err(AxError::WouldBlock)
                 }
             })
         })
