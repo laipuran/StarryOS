@@ -129,7 +129,7 @@ If you're interested in contributing to the project, please see our [Contributin
 
 ## Competition build and run
 
-Build ELF kernels for both competition architectures with `make all`; the outputs are `kernel-rv` and `kernel-la`. For local use, `just run` boots a matching kernel image into an interactive BusyBox shell, while `just test` runs the test disk's suite. The local RV path uses a flat binary and VirtIO MMIO driver to match QEMU's physical load address and device bus; `make all` still produces the competition ELF:
+Build ELF kernels for both competition architectures with `make all`; the outputs are `kernel-rv` and `kernel-la`. For local use, `just run` boots a matching kernel image into an interactive BusyBox shell, while `just test` runs the test disk's suite. RV evaluator and local-run ELFs share QEMU-loadable physical addresses and the VirtIO MMIO driver; LA's local path remains a flat binary:
 
 ```bash
 just images all

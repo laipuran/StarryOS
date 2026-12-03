@@ -9,6 +9,10 @@ else
   rust_elf := $(TARGET_DIR)/$(TARGET)/$(MODE)/$(rust_package)
 endif
 
+ifeq ($(PLAT_NAME),riscv64-qemu-virt)
+  RV_QEMU_LOAD_OFFSET := $(shell "$(AXCONFIG_GEN)" "$(PLAT_CONFIG)" -r plat.phys-virt-offset | tr -d '"_')
+endif
+
 ifneq ($(filter $(MAKECMDGOALS),doc doc_check_missing),)
   # run `make doc`
   $(if $(V), $(info RUSTFLAGS: "$(RUSTFLAGS)") $(info RUSTDOCFLAGS: "$(RUSTDOCFLAGS)"))
@@ -66,7 +70,14 @@ ifeq ($(DWARF), y)
 	$(call run_cmd,./dwarf.sh,$(OUT_ELF) $(OBJCOPY))
 endif
 
-$(OUT_BIN): _cargo_build $(OUT_ELF) _dwarf
+# QEMU uses p_paddr and e_entry for RV ELF loading; keep VMA for the kernel's
+# high-half mappings and convert only the load addresses to physical addresses.
+_rv_elf_load: _dwarf
+ifeq ($(PLAT_NAME),riscv64-qemu-virt)
+	@python3 ../scripts/fix-rv-elf-load.py $(OUT_ELF) $(RV_QEMU_LOAD_OFFSET)
+endif
+
+$(OUT_BIN): _cargo_build $(OUT_ELF) _rv_elf_load
 	$(call run_cmd,$(OBJCOPY),$(OUT_ELF) --strip-all -O binary $@)
 	@if [ ! -s $(OUT_BIN) ]; then \
 		echo 'Empty kernel image "$(notdir $(FINAL_IMG))" is built, please check your build configuration'; \
@@ -87,4 +98,4 @@ $(OUT_UIMG): $(OUT_BIN)
 		-a $(subst _,,$(shell "$(AXCONFIG_GEN)" "$(OUT_CONFIG)" -r plat.kernel-base-paddr)) \
 		-d $(OUT_BIN) $@)
 
-.PHONY: _cargo_build _dwarf
+.PHONY: _cargo_build _dwarf _rv_elf_load
