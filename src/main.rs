@@ -8,6 +8,28 @@ use alloc::{borrow::ToOwned, format, vec::Vec};
 
 pub const CMDLINE: &[&str] = &["/musl/busybox", "sh", "-c", include_str!("init.sh")];
 
+fn runtime_test_only() -> Option<&'static str> {
+    let bootargs = axhal::dtb::get_chosen_bootargs();
+
+    #[cfg(target_arch = "loongarch64")]
+    let bootargs = bootargs.or_else(|| {
+        // QEMU 10.0.2 places LoongArch -append text at physical address zero;
+        // the platform entry stub passes zero rather than an FDT pointer.
+        if option_env!("RUN_MODE") != Some("test") {
+            return None;
+        }
+        let cmdline = axhal::mem::phys_to_virt(axhal::mem::PhysAddr::from_usize(0));
+        unsafe { core::ffi::CStr::from_ptr(cmdline.as_mut_ptr().cast()) }
+            .to_str()
+            .ok()
+    });
+
+    bootargs.and_then(|args| {
+        args.split_ascii_whitespace()
+            .find_map(|arg| arg.strip_prefix("starryos.test="))
+    })
+}
+
 #[unsafe(no_mangle)]
 fn main() {
     let args = CMDLINE
@@ -19,7 +41,9 @@ fn main() {
     if let Some(mode) = option_env!("RUN_MODE") {
         envs.push(format!("RUN_MODE={mode}"));
     }
-    if let Some(test) = option_env!("TEST_ONLY") {
+    let test =
+        runtime_test_only().or_else(|| option_env!("TEST_ONLY").filter(|test| !test.is_empty()));
+    if let Some(test) = test {
         envs.push(format!("TEST_ONLY={test}"));
     }
 

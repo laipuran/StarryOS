@@ -47,6 +47,11 @@ case "$arch" in
         ;;
     la)
         qemu=qemu-system-loongarch64
+        hostfwd_port=${HOSTFWD_PORT:-5555}
+        if [[ ! "$hostfwd_port" =~ ^[0-9]+$ ]] || (( hostfwd_port < 1 || hostfwd_port > 65535 )); then
+            echo "HOSTFWD_PORT must be an integer from 1 to 65535, got: $hostfwd_port" >&2
+            exit 2
+        fi
         qemu_args=(
             -kernel "$kernel" -m "$memory" "${console_args[@]}" -smp "$cpus"
             -drive "file=$test_image,if=none,format=raw,id=x0"
@@ -55,7 +60,7 @@ case "$arch" in
             -device virtio-blk-pci,drive=x0
             -no-reboot
             -device virtio-net-pci,netdev=net0
-            -netdev user,id=net0,hostfwd=tcp::5555-:5555,hostfwd=udp::5555-:5555
+            -netdev "user,id=net0,hostfwd=tcp::${hostfwd_port}-:5555,hostfwd=udp::${hostfwd_port}-:5555"
             -rtc base=utc
         )
         extra_disk=${EXTRA_DISK:-disk-la.img}
@@ -82,6 +87,16 @@ if [[ "$snapshot" = y ]]; then
 elif [[ "$snapshot" != n ]]; then
     echo "Snapshot setting must be y or n, got: $snapshot" >&2
     exit 2
+fi
+
+# Carry an optional runtime selector in DTB bootargs so many isolated VMs can
+# reuse the same test kernel.
+if [[ -n "${TEST_SHARD:-}" ]]; then
+    if [[ ! "$TEST_SHARD" =~ ^[A-Za-z0-9_.,:+-]+$ ]]; then
+        echo "Invalid test shard selector: $TEST_SHARD" >&2
+        exit 2
+    fi
+    qemu_args+=(-append "starryos.test=$TEST_SHARD")
 fi
 
 # QEMU_ARGS is an optional whitespace-separated list of extra QEMU arguments.

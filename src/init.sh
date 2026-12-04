@@ -92,6 +92,53 @@ if [ -n "$TEST_ONLY" ]; then
 		exit "$status"
 	fi
 	case "$TEST_ONLY" in
+		ltp-batch:*)
+			ltp_batch=${TEST_ONLY#ltp-batch:}
+			ltp_libc=${ltp_batch%%:*}
+			ltp_cases=${ltp_batch#*:}
+			case "$ltp_libc" in
+				musl|glibc) libc_dir="/$ltp_libc" ;;
+				*)
+					echo "Use TEST_ONLY=ltp-batch:<musl|glibc>:<case>,<case>"
+					exit 2
+					;;
+			esac
+			case "$ltp_cases" in
+				''|,*|*,|*,,*|*/*)
+					echo "Invalid LTP batch: $TEST_ONLY"
+					exit 2
+					;;
+			esac
+			prepare_libc "$libc_dir"
+			activate_libc "$libc_dir"
+			cd "$libc_dir" || exit 1
+			echo "#### OS COMP TEST GROUP START ltp-$ltp_libc ####"
+			found_case=0
+			status=0
+			saved_ifs=$IFS
+			IFS=,
+			for ltp_case in $ltp_cases; do
+				IFS=$saved_ifs
+				ltp_binary="ltp/testcases/bin/$ltp_case"
+				if [ ! -f "$ltp_binary" ]; then
+					echo "No LTP case named $ltp_case under $libc_dir"
+					status=2
+					IFS=,
+					continue
+				fi
+				found_case=1
+				echo "RUN LTP CASE $ltp_case"
+				"$ltp_binary"
+				case_status=$?
+				echo "END LTP CASE $ltp_case : $case_status"
+				if [ "$case_status" -ne 0 ]; then status=$case_status; fi
+				IFS=,
+			done
+			IFS=$saved_ifs
+			echo "#### OS COMP TEST GROUP END ltp-$ltp_libc ####"
+			if [ "$found_case" -eq 0 ]; then exit 2; fi
+			exit "$status"
+			;;
 		ltp:*)
 			ltp_case=${TEST_ONLY#ltp:}
 			ltp_libcs='/musl /glibc'
@@ -109,14 +156,16 @@ if [ -n "$TEST_ONLY" ]; then
 			status=0
 			for libc_dir in $ltp_libcs; do
 				ltp_binary="$libc_dir/ltp/testcases/bin/$ltp_case"
-				[ -x "$ltp_binary" ] || continue
+				[ -f "$ltp_binary" ] || continue
 				found_case=1
 				prepare_libc "$libc_dir"
 				activate_libc "$libc_dir"
 				cd "$libc_dir" || continue
 				echo "#### Running filtered LTP case $libc_dir/$ltp_case ####"
+				echo "RUN LTP CASE $ltp_case"
 				"ltp/testcases/bin/$ltp_case"
 				case_status=$?
+				echo "END LTP CASE $ltp_case : $case_status"
 				if [ "$case_status" -ne 0 ]; then
 					echo "#### $libc_dir/$ltp_case exited with status $case_status ####"
 					status=$case_status
@@ -132,7 +181,18 @@ if [ -n "$TEST_ONLY" ]; then
 
 	found_test=0
 	status=0
-	for libc_dir in /musl /glibc; do
+	test_libcs='/musl /glibc'
+	case "$TEST_ONLY" in
+		musl:*)
+			TEST_ONLY=${TEST_ONLY#musl:}
+			test_libcs=/musl
+			;;
+		glibc:*)
+			TEST_ONLY=${TEST_ONLY#glibc:}
+			test_libcs=/glibc
+			;;
+	esac
+	for libc_dir in $test_libcs; do
 		prepare_libc "$libc_dir"
 		[ -f "$libc_dir/$TEST_ONLY" ] || continue
 		found_test=1
@@ -149,7 +209,7 @@ if [ -n "$TEST_ONLY" ]; then
 		fi
 	done
 	if [ "$found_test" -eq 0 ]; then
-		echo "No test script named $TEST_ONLY found under /musl or /glibc"
+		echo "No test script named $TEST_ONLY found under $test_libcs"
 		exit 2
 	fi
 	exit "$status"
