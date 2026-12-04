@@ -1,6 +1,8 @@
 # 测试与评测
 
 - [希冀平台赛题](contest.md)：提交、`make all` 构建、QEMU 参数和串口输出约定。
+- [2026 中西部与华南区域赛初赛评测结果](contest-results.md)：内核实现赛道的评分汇总与全部样例结果。
+- [本地测试逐项结果](local-test-results.md)：基于公开测试盘的 RISC-V 与 LoongArch 本地用例状态。
 - [离线构建验证](../development/README.md)：验证平台过滤隐藏文件后仍能构建。
 
 在仓库根目录用 `curl`、`xz` 和 `sha256sum` 准备测试盘：
