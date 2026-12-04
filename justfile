@@ -10,6 +10,10 @@ memory := env_var_or_default("MEM", "1G")
 cpus := env_var_or_default("SMP", "1")
 qemu_args := env_var_or_default("QEMU_ARGS", "")
 snapshot := env_var_or_default("SNAPSHOT", "y")
+test_timeout := env_var_or_default("TEST_TIMEOUT", "1800")
+test_ltp_timeout := env_var_or_default("TEST_LTP_TIMEOUT", "300")
+test_min_mem_gib := env_var_or_default("TEST_MIN_MEM_GIB", "2")
+test_batch_size := env_var_or_default("TEST_BATCH_SIZE", "32")
 
 default:
     @just --list
@@ -129,6 +133,45 @@ test arch *filters:
     done
     exit "$status"
 
+# Build each selected architecture once, then run isolated test shards in
+# parallel QEMU instances that reuse that kernel.
+test-shards arch="all" jobs="8" *selectors:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    arch="$1"
+    jobs="$2"
+    shift 2
+    results_dir="${TEST_RESULTS_DIR:-/tmp/opencode/starryos-shards}"
+    mkdir -p "$results_dir"
+    results_dir="$(cd "$results_dir" && pwd)"
+    resume_args=()
+    if [[ -n "${TEST_RESUME_FROM:-}" ]]; then
+        if [[ ! -f "$TEST_RESUME_FROM" ]]; then
+            echo "Resume results file not found: $TEST_RESUME_FROM" >&2
+            exit 2
+        fi
+        resume_dir="$(cd "$(dirname "$TEST_RESUME_FROM")" && pwd)"
+        resume_file="$resume_dir/$(basename "$TEST_RESUME_FROM")"
+        case "$resume_file" in
+            "$results_dir"/*)
+                resume_relative="${resume_file#"$results_dir"/}"
+                resume_args=(--resume-from "/test-results/$resume_relative")
+                ;;
+            *)
+                echo "Resume results must be under $results_dir" >&2
+                exit 2
+                ;;
+        esac
+    fi
+    CONTAINER_TEST_RESULTS_DIR="$results_dir" just container \
+        env "MEM={{memory}}" "SMP={{cpus}}" \
+        "SNAPSHOT={{snapshot}}" \
+        "TEST_TIMEOUT={{test_timeout}}" "TEST_MIN_MEM_GIB={{test_min_mem_gib}}" \
+        "TEST_LTP_TIMEOUT={{test_ltp_timeout}}" \
+        "TEST_BATCH_SIZE={{test_batch_size}}" \
+        TEST_RESULTS_DIR=/test-results \
+        python3 scripts/test-shards.py "$arch" "$jobs" "$@" "${resume_args[@]}"
+
 # Existing shell-prompt smoke check, distinct from the competition test suite.
 ci-test arch="rv":
     #!/usr/bin/env bash
@@ -206,9 +249,13 @@ container *command:
     trap 'interrupted=1; exit 129' HUP
     set -- "{{dev_image}}" "$@"
     if [[ -t 0 && -t 1 ]]; then set -- -it "$@"; fi
+    mounts=()
+    if [[ -n "${CONTAINER_TEST_RESULTS_DIR:-}" ]]; then
+        mounts+=(--mount "type=bind,source=${CONTAINER_TEST_RESULTS_DIR},target=/test-results")
+    fi
     # Keep the shell alive to stop the container when this recipe is interrupted.
     docker run --name "$container_name" --rm --pull=never --platform linux/amd64 \
-        --network=host \
+        --network=host "${mounts[@]}" \
         --env PWD=/workspace/starryos \
         --mount "type=bind,source={{justfile_directory()}},target=/workspace/starryos" \
         --workdir /workspace/starryos "$@" <&0 &

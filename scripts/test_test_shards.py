@@ -1,0 +1,296 @@
+import csv
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+SCRIPT = Path(__file__).with_name("test-shards.py")
+SPEC = importlib.util.spec_from_file_location("test_shards", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+test_shards = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = test_shards
+SPEC.loader.exec_module(test_shards)
+
+
+class MemoryAdmissionTest(unittest.TestCase):
+    def test_vm_slots_are_limited_by_available_memory_and_job_ceiling(self):
+        gib = 1024**3
+
+        self.assertEqual(
+            test_shards.memory_admission_limit(8 * gib, 2 * gib, gib, 8), 6
+        )
+        self.assertEqual(
+            test_shards.memory_admission_limit(5 * gib, 2 * gib, gib, 8), 3
+        )
+        self.assertEqual(
+            test_shards.memory_admission_limit(2 * gib + gib // 2, 2 * gib, gib, 8),
+            0,
+        )
+        self.assertEqual(
+            test_shards.memory_admission_limit(16 * gib, 2 * gib, gib, 4), 4
+        )
+
+    def test_vm_memory_parser_supports_qemu_binary_suffixes(self):
+        self.assertEqual(test_shards.memory_size_bytes("1G"), 1024**3)
+        self.assertEqual(test_shards.memory_size_bytes("512M"), 512 * 1024**2)
+        self.assertEqual(test_shards.memory_size_bytes("2GiB"), 2 * 1024**3)
+        self.assertEqual(test_shards.memory_size_bytes("1024"), 1024)
+        with self.assertRaises(ValueError):
+            test_shards.memory_size_bytes("1G,maxmem=2G")
+
+
+class ResumeTasksTest(unittest.TestCase):
+    def test_case_markers_accept_new_and_legacy_end_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "batch.log"
+            log_path.write_text(
+                "RUN LTP CASE legacy\n"
+                "FAIL LTP CASE legacy : 0\n"
+                "RUN LTP CASE current\n"
+                "END LTP CASE current : 139\n",
+                encoding="utf-8",
+            )
+
+            started, ended = test_shards.ltp_case_markers(log_path)
+
+            self.assertEqual(started, {"legacy", "current"})
+            self.assertEqual(ended, {"legacy", "current"})
+
+    def test_timed_out_batch_splits_unstarted_suffix_into_single_case_tasks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            selector = "ltp-batch:musl:first,stuck,later,last"
+            log_path = root / "batch.log"
+            log_path.write_text(
+                "RUN LTP CASE first\n"
+                "END LTP CASE first : 0\n"
+                "RUN LTP CASE stuck\n",
+                encoding="utf-8",
+            )
+            source = test_shards.Task("rv", selector, "rv-batch", log_path)
+
+            tasks = test_shards.unstarted_ltp_tasks(source, root)
+
+            self.assertEqual(
+                [task.selector for task in tasks],
+                ["ltp-batch:musl:later", "ltp-batch:musl:last"],
+            )
+
+    def test_resume_requeues_only_cases_not_started_in_timed_out_batch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            previous_dir = root / "previous"
+            next_dir = root / "next"
+            previous_dir.mkdir()
+            next_dir.mkdir()
+            batch_selector = "ltp-batch:musl:first,stuck,later,last"
+            previous_log = previous_dir / "rv-ltp-musl-batch-0001.log"
+            previous_log.write_text(
+                "RUN LTP CASE first\n"
+                "FAIL LTP CASE first : 0\n"
+                "RUN LTP CASE stuck\n",
+                encoding="utf-8",
+            )
+            results_path = previous_dir / "results.csv"
+            with results_path.open("w", newline="", encoding="utf-8") as output:
+                writer = csv.writer(output)
+                writer.writerow(
+                    [
+                        "arch",
+                        "selector",
+                        "status",
+                        "return_code",
+                        "duration_s",
+                        "log",
+                    ]
+                )
+                writer.writerow(
+                    [
+                        "rv",
+                        batch_selector,
+                        "timeout",
+                        -15,
+                        "300.0",
+                        str(previous_log),
+                    ]
+                )
+
+            current_batch = test_shards.Task(
+                "rv",
+                batch_selector,
+                "rv-ltp-musl-batch-0001",
+                next_dir / "rv-ltp-musl-batch-0001.log",
+            )
+            tasks = test_shards.select_resume_tasks(
+                {"rv": [current_batch]},
+                ["rv"],
+                results_path,
+                next_dir,
+            )
+
+            self.assertEqual(
+                [task.selector for task in tasks],
+                ["ltp-batch:musl:later", "ltp-batch:musl:last"],
+            )
+            self.assertTrue(all(task.log_path.parent == next_dir for task in tasks))
+
+    def test_resume_does_not_repeat_case_completed_by_recovery_singleton(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            previous = root / "previous"
+            next_run = root / "next"
+            previous.mkdir()
+            next_run.mkdir()
+            batch_selector = "ltp-batch:musl:first,second,third"
+            batch_log = previous / "batch.log"
+            batch_log.write_text(
+                "RUN LTP CASE first\nEND LTP CASE first : 0\n",
+                encoding="utf-8",
+            )
+            singleton_log = previous / "second.log"
+            singleton_log.write_text(
+                "RUN LTP CASE second\nEND LTP CASE second : 0\n",
+                encoding="utf-8",
+            )
+            results_path = previous / "results.csv"
+            with results_path.open("w", newline="", encoding="utf-8") as output:
+                writer = csv.writer(output)
+                writer.writerow(
+                    [
+                        "arch",
+                        "selector",
+                        "status",
+                        "return_code",
+                        "duration_s",
+                        "log",
+                    ]
+                )
+                writer.writerow(
+                    ["rv", batch_selector, "timeout", "-15", "300.0", str(batch_log)]
+                )
+                writer.writerow(
+                    [
+                        "rv",
+                        "ltp-batch:musl:second",
+                        "finished",
+                        "0",
+                        "6.0",
+                        str(singleton_log),
+                    ]
+                )
+
+            current_batch = test_shards.Task(
+                "rv",
+                batch_selector,
+                "rv-ltp-musl-batch-0001",
+                next_run / "old-batch.log",
+            )
+            current_tasks = test_shards.select_resume_tasks(
+                {"rv": [current_batch]},
+                ["rv"],
+                results_path,
+                next_run,
+            )
+
+            self.assertEqual(
+                [task.selector for task in current_tasks],
+                ["ltp-batch:musl:third"],
+            )
+
+    def test_resume_keeps_never_started_batch_batched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            previous = root / "previous"
+            next_run = root / "next"
+            previous.mkdir()
+            next_run.mkdir()
+            selector = "ltp-batch:glibc:case01,case02,case03"
+            results_path = previous / "results.csv"
+            with results_path.open("w", newline="", encoding="utf-8") as output:
+                writer = csv.writer(output)
+                writer.writerow(
+                    [
+                        "arch",
+                        "selector",
+                        "status",
+                        "return_code",
+                        "duration_s",
+                        "log",
+                    ]
+                )
+                writer.writerow(["rv", selector, "not_run_resource_guard", "", "0", ""])
+
+            current = test_shards.Task(
+                "rv", selector, "rv-ltp-glibc-batch-0001", next_run / "old.log"
+            )
+            tasks = test_shards.select_resume_tasks(
+                {"rv": [current]},
+                ["rv"],
+                results_path,
+                next_run,
+            )
+
+            self.assertEqual(len(tasks), 1)
+            self.assertEqual(tasks[0].selector, selector)
+            self.assertEqual(
+                tasks[0].log_path, next_run / "rv-ltp-glibc-batch-0001.log"
+            )
+
+    def test_resume_skips_finished_scripts_and_retries_guarded_scripts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            previous = root / "previous"
+            next_run = root / "next"
+            previous.mkdir()
+            next_run.mkdir()
+            results_path = previous / "results.csv"
+            with results_path.open("w", newline="", encoding="utf-8") as output:
+                writer = csv.writer(output)
+                writer.writerow(
+                    [
+                        "arch",
+                        "selector",
+                        "status",
+                        "return_code",
+                        "duration_s",
+                        "log",
+                    ]
+                )
+                writer.writerow(
+                    ["rv", "musl:basic_testcode.sh", "finished", "0", "10.0", ""]
+                )
+                writer.writerow(
+                    ["rv", "glibc:basic_testcode.sh", "resource_guard", "", "5.0", ""]
+                )
+
+            current = [
+                test_shards.Task(
+                    "rv",
+                    "musl:basic_testcode.sh",
+                    "rv-musl-basic_testcode.sh",
+                    next_run / "old-musl.log",
+                ),
+                test_shards.Task(
+                    "rv",
+                    "glibc:basic_testcode.sh",
+                    "rv-glibc-basic_testcode.sh",
+                    next_run / "old-glibc.log",
+                ),
+            ]
+            tasks = test_shards.select_resume_tasks(
+                {"rv": current},
+                ["rv"],
+                results_path,
+                next_run,
+            )
+
+            self.assertEqual(
+                [task.selector for task in tasks],
+                ["glibc:basic_testcode.sh"],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

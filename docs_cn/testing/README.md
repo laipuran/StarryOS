@@ -28,4 +28,20 @@ just test rv ltp:open10 ltp:openat01 basic_testcode.sh
 just test la ltp:musl:open10 ltp:glibc:open10
 ```
 
+需要并行运行时，使用 `just test-shards`。该命令从测试镜像读取脚本和 LTP 普通文件清单，每个架构只构建一次，再由多个带 `-snapshot` 的 QEMU 实例复用该内核。每个实例只运行一个 libc 的脚本，或同一 libc 下的一批 LTP 文件；批内 LTP 文件按测试脚本顺序执行，批间并行。LA 实例使用不同的宿主机转发端口。默认并发数为 8、每批 32 个 LTP 文件，可传入架构、并发数和可选分片选择器：
+
+```sh
+just test-shards all 8
+just test-shards rv 4 musl:basic_testcode.sh ltp:musl:open10
+just test-shards la 2 ltp-batch:musl:open10,openat01
+```
+
+分片结果、串口日志和资源摘要默认保存在 `/tmp/opencode/starryos-shards/`。可通过 `TEST_RESULTS_DIR` 指定其他宿主机目录；`TEST_BATCH_SIZE` 调整 LTP 批大小，`TEST_LTP_TIMEOUT` 和 `TEST_TIMEOUT` 分别调整 LTP 批次和普通脚本的时限，`TEST_MIN_MEM_GIB` 调整宿主可用内存硬下限。默认值分别为每批 32 个 LTP 文件、LTP 批次 5 分钟、普通脚本 30 分钟和 2 GiB。并发参数是活动 VM 上限；调度器按每台 VM 的 `MEM` 配置预留内存，并在硬下限之外只启动当前内存允许的任务，内存回升后继续补充。若实际负载仍使可用内存跌破硬下限，调度器会终止活动任务并记录未运行项。批次超时后，调度器按 `RUN LTP CASE` 标记识别已启动的 case，并将尚未启动的后缀拆成单项继续排队；已启动但没有结束标记的 case 保留在原超时日志中。资源保护或手动中断后，可用原结果文件恢复未完成任务：
+
+```sh
+TEST_RESUME_FROM=/tmp/opencode/starryos-shards/<run-id>/results.csv just test-shards all 8
+```
+
+恢复时已结束的普通脚本分片不重跑；资源保护、中断及未运行的分片会重新排队，普通脚本超时仍保留为超时结果。LTP 只恢复尚未启动的 case，未开始的批次仍按原批大小运行。恢复结果写入新的运行目录，原日志和清单保留。选择器 `ltp:musl:open10` 仍可单独运行一个 LTP 文件。分片进程退出状态不代表内部断言全部通过，需结合日志中的测试输出判读。
+
 本地运行和测试默认添加 `-snapshot` 保护测试盘，退出后丢弃写入。只有明确需要保留交互操作或测试产生的磁盘修改时才设置 `SNAPSHOT=n`，例如 `SNAPSHOT=n just run rv`。公开的 `pre-20250615` 测试盘用于本地回归，不等同于线上评测镜像；测试进度和输出以 QEMU 串口为准，平台评分以线上结果为准。
