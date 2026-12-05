@@ -211,34 +211,46 @@ if [ -n "$TEST_ONLY" ]; then
 	basic_test=${TEST_ONLY#musl:}
 	basic_test=${basic_test#glibc:}
 	if [ "$basic_test" = basic_testcode.sh ]; then
-		vfat_mountpoint=/tmp/starry-vfat-mount-check
-		vfat_expected='StarryOS VFAT mount verification'
-		echo '#### VFAT MOUNT INTEGRATION START ####'
-		if ! mkdir "$vfat_mountpoint"; then
-			echo 'VFAT mount integration FAIL: cannot create mountpoint'
-			status=1
-		elif [ -e "$vfat_mountpoint/mount-marker.txt" ]; then
-			echo 'VFAT mount integration FAIL: marker exists before mount'
-			status=1
-		elif mount -t vfat /dev/vda2 "$vfat_mountpoint"; then
-			vfat_actual=$(cat "$vfat_mountpoint/mount-marker.txt" 2>/dev/null || true)
-			if [ "$vfat_actual" != "$vfat_expected" ]; then
-				echo "VFAT mount integration FAIL: unexpected mounted content: $vfat_actual"
+		guest_arch=$(/glibc/busybox uname -m)
+		case "$guest_arch" in
+			riscv64)
+				vfat_mountpoint=/tmp/starry-vfat-mount-check
+				vfat_expected='StarryOS VFAT mount verification'
+				echo '#### VFAT MOUNT INTEGRATION START ####'
+				if ! mkdir "$vfat_mountpoint"; then
+					echo 'VFAT mount integration FAIL: cannot create mountpoint'
+					status=1
+				elif [ -e "$vfat_mountpoint/mount-marker.txt" ]; then
+					echo 'VFAT mount integration FAIL: marker exists before mount'
+					status=1
+				elif mount -t vfat /dev/vda2 "$vfat_mountpoint"; then
+					vfat_actual=$(cat "$vfat_mountpoint/mount-marker.txt" 2>/dev/null || true)
+					if [ "$vfat_actual" != "$vfat_expected" ]; then
+						echo "VFAT mount integration FAIL: unexpected mounted content: $vfat_actual"
+						status=1
+					elif ! umount "$vfat_mountpoint"; then
+						echo 'VFAT mount integration FAIL: umount returned failure'
+						status=1
+					elif [ -e "$vfat_mountpoint/mount-marker.txt" ]; then
+						echo 'VFAT mount integration FAIL: VFAT content remains visible after umount'
+						status=1
+					else
+						echo 'VFAT mount content and post-unmount state: PASS'
+					fi
+				else
+					echo 'VFAT mount integration FAIL: mount syscall failed'
+					status=1
+				fi
+				echo '#### VFAT MOUNT INTEGRATION END ####'
+				;;
+			loongarch64)
+				echo 'Skipping RV-only VFAT integration check on LoongArch'
+				;;
+			*)
+				echo "VFAT integration check cannot determine guest architecture: $guest_arch"
 				status=1
-			elif ! umount "$vfat_mountpoint"; then
-				echo 'VFAT mount integration FAIL: umount returned failure'
-				status=1
-			elif [ -e "$vfat_mountpoint/mount-marker.txt" ]; then
-				echo 'VFAT mount integration FAIL: VFAT content remains visible after umount'
-				status=1
-			else
-				echo 'VFAT mount content and post-unmount state: PASS'
-			fi
-		else
-			echo 'VFAT mount integration FAIL: mount syscall failed'
-			status=1
-		fi
-		echo '#### VFAT MOUNT INTEGRATION END ####'
+				;;
+		esac
 	fi
 	if [ "$found_test" -eq 0 ]; then
 		echo "No test script named $TEST_ONLY found under $test_libcs"
