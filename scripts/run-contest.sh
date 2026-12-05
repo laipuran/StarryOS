@@ -24,6 +24,59 @@ if [[ ! -f "$test_image" ]]; then
     exit 1
 fi
 
+test_filter=${TEST_ONLY#musl:}
+test_filter=${test_filter#glibc:}
+vfat_fixture_dir=
+vfat_disk=
+qemu_pid=
+
+cleanup_vfat_fixture() {
+    local status=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+    if [[ -n "$qemu_pid" ]]; then
+        kill -TERM "$qemu_pid" 2>/dev/null || true
+        wait "$qemu_pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$vfat_fixture_dir"
+    exit "$status"
+}
+
+terminate_qemu() {
+    local signal=$1
+    local status=$2
+    trap '' INT TERM HUP
+    if [[ -n "$qemu_pid" ]]; then
+        kill -s "$signal" "$qemu_pid" 2>/dev/null || true
+        wait "$qemu_pid" 2>/dev/null || true
+        qemu_pid=
+    fi
+    exit "$status"
+}
+
+if [[ "$arch" = rv && "$test_filter" = basic_testcode.sh ]]; then
+    mkdir -p /tmp/opencode
+    vfat_fixture_dir=$(mktemp -d /tmp/opencode/starryos-vfat.XXXXXX)
+    trap cleanup_vfat_fixture EXIT
+    trap 'terminate_qemu INT 130' INT
+    trap 'terminate_qemu TERM 143' TERM
+    trap 'terminate_qemu HUP 129' HUP
+    vfat_disk="$vfat_fixture_dir/vda.img"
+    truncate -s 32M "$vfat_disk"
+    sfdisk "$vfat_disk" <<'EOF'
+label: dos
+unit: sectors
+
+start=2048,size=2048,type=83
+start=4096,size=61440,type=06
+EOF
+    mkfs.vfat -F 16 --offset=4096 -n STARTEST "$vfat_disk" 30720
+    printf '%s\n' 'StarryOS VFAT mount verification' > "$vfat_fixture_dir/mount-marker.txt"
+    mcopy -i "$vfat_disk@@2097152" \
+        "$vfat_fixture_dir/mount-marker.txt" ::/mount-marker.txt
+    echo "Prepared VFAT test disk: $vfat_disk (MBR partition 2)"
+fi
+
 qemu_args=()
 case "$arch" in
     rv)
@@ -31,8 +84,25 @@ case "$arch" in
         qemu_args=(
             -machine virt -kernel "$kernel" -m "$memory" "${console_args[@]}" -smp "$cpus"
             -bios default
-            -drive "file=$test_image,if=none,format=raw,id=x0"
-            -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
+        )
+        if [[ -n "$vfat_disk" ]]; then
+            qemu_args+=(
+                -drive "file=$vfat_disk,if=none,format=raw,id=x0"
+                -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
+                -drive "file=$test_image,if=none,format=raw,id=x1"
+                -device virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1
+            )
+            extra_disk_bus=virtio-mmio-bus.2
+            extra_disk_id=x2
+        else
+            qemu_args+=(
+                -drive "file=$test_image,if=none,format=raw,id=x0"
+                -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
+            )
+            extra_disk_bus=virtio-mmio-bus.1
+            extra_disk_id=x1
+        fi
+        qemu_args+=(
             -no-reboot
             -device virtio-net-device,netdev=net -netdev user,id=net
             -rtc base=utc
@@ -40,8 +110,8 @@ case "$arch" in
         extra_disk=${EXTRA_DISK:-disk.img}
         if [[ -f "$extra_disk" ]]; then
             qemu_args+=(
-                -drive "file=$extra_disk,if=none,format=raw,id=x1"
-                -device virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1
+                -drive "file=$extra_disk,if=none,format=raw,id=$extra_disk_id"
+                -device "virtio-blk-device,drive=$extra_disk_id,bus=$extra_disk_bus"
             )
         fi
         ;;
@@ -109,4 +179,16 @@ fi
 printf 'Launching:'
 printf ' %q' "$qemu" "${qemu_args[@]}"
 printf '\n'
-exec "$qemu" "${qemu_args[@]}"
+if [[ -z "$vfat_fixture_dir" ]]; then
+    exec "$qemu" "${qemu_args[@]}"
+fi
+
+"$qemu" "${qemu_args[@]}" &
+qemu_pid=$!
+if wait "$qemu_pid"; then
+    qemu_status=0
+else
+    qemu_status=$?
+fi
+qemu_pid=
+exit "$qemu_status"
