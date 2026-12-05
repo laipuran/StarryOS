@@ -24,7 +24,8 @@ if [[ ! -f "$test_image" ]]; then
     exit 1
 fi
 
-test_filter=${TEST_ONLY#musl:}
+test_filter=${TEST_SHARD:-${TEST_ONLY:-}}
+test_filter=${test_filter#musl:}
 test_filter=${test_filter#glibc:}
 vfat_fixture_dir=
 vfat_disk=
@@ -54,7 +55,8 @@ terminate_qemu() {
     exit "$status"
 }
 
-if [[ "$arch" = rv && "$test_filter" = basic_testcode.sh ]]; then
+if [[ "$test_filter" = basic_testcode.sh && ( "$arch" = rv || "$arch" = la ) ]] ||
+   [[ "$arch" = la && "${RUN_MODE:-}" = test && -z "$test_filter" ]]; then
     mkdir -p /tmp/opencode
     vfat_fixture_dir=$(mktemp -d /tmp/opencode/starryos-vfat.XXXXXX)
     trap cleanup_vfat_fixture EXIT
@@ -124,15 +126,19 @@ case "$arch" in
         fi
         qemu_args=(
             -kernel "$kernel" -m "$memory" "${console_args[@]}" -smp "$cpus"
-            -drive "file=$test_image,if=none,format=raw,id=x0"
-            # The published command names a virtio-mmio bus here, but this is a
-            # PCI device and QEMU has no virtio-mmio-bus.0 on this machine.
-            -device virtio-blk-pci,drive=x0
             -no-reboot
             -device virtio-net-pci,netdev=net0
             -netdev "user,id=net0,hostfwd=tcp::${hostfwd_port}-:5555,hostfwd=udp::${hostfwd_port}-:5555"
             -rtc base=utc
         )
+        # The kernel pops the last enumerated block device for the EXT4 root.
+        # Put the VFAT fixture first among PCI block devices so it becomes vda.
+        if [[ -n "$vfat_disk" ]]; then
+            qemu_args+=(
+                -drive "file=$vfat_disk,if=none,format=raw,id=vfat"
+                -device virtio-blk-pci,drive=vfat
+            )
+        fi
         extra_disk=${EXTRA_DISK:-disk-la.img}
         if [[ -f "$extra_disk" ]]; then
             qemu_args+=(
@@ -140,6 +146,10 @@ case "$arch" in
                 -device virtio-blk-pci,drive=x1
             )
         fi
+        qemu_args+=(
+            -drive "file=$test_image,if=none,format=raw,id=x0"
+            -device virtio-blk-pci,drive=x0
+        )
         ;;
     *)
         echo "Architecture must be rv or la, got: $arch" >&2

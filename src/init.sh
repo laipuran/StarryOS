@@ -213,7 +213,7 @@ if [ -n "$TEST_ONLY" ]; then
 	if [ "$basic_test" = basic_testcode.sh ]; then
 		guest_arch=$(/glibc/busybox uname -m)
 		case "$guest_arch" in
-			riscv64)
+			riscv64|loongarch64)
 				vfat_mountpoint=/tmp/starry-vfat-mount-check
 				vfat_expected='StarryOS VFAT mount verification'
 				echo '#### VFAT MOUNT INTEGRATION START ####'
@@ -242,9 +242,6 @@ if [ -n "$TEST_ONLY" ]; then
 					status=1
 				fi
 				echo '#### VFAT MOUNT INTEGRATION END ####'
-				;;
-			loongarch64)
-				echo 'Skipping RV-only VFAT integration check on LoongArch'
 				;;
 			*)
 				echo "VFAT integration check cannot determine guest architecture: $guest_arch"
