@@ -6,6 +6,8 @@
 - LA futex 复测：11 个定向探针在 LA、RV 均通过，覆盖相对超时、单调和实时时钟的绝对截止时间、参数错误、超时清队列、bitset/requeue 以及 robust mutex owner death（含 pending）。LA glibc 的 `pthread_condattr_setclock` 和 `pthread_robust_detach` 在小型私有镜像中静态、动态变体均报告 `Pass!`；完整公开 glibc 脚本未重跑。LA 公开 musl libctest 重跑确认 217 条 `Pass!`。串口日志：`target/la-diagnostics/glibc-probe/`。
 - LA 公开盘组合复测：VFAT 后端、LA 双盘启动和启动修复合用时，两种 libc 的 basic `test_mount` / `test_umount` 均成功，VFAT 标记在卸载后不可见；RV 定向结果相同。权限修复和 LA 启动修复合用时，LA 两种 libc 的 `access01` 各 199 个通过断言、0 失败。串口日志：VFAT 工作树 `target/la-vfat/la-composed-basic.log`，权限工作树 `target/la-access/{musl,glibc}.log`。
 - 网络锁顺序修复后，未经改动的 LA 公开盘 musl netperf 三轮均为五项 `success`，glibc 一轮五项 `success`；RV musl 同样五项 `success`。LA 双 libc iperf 各六项 `success`。日志：`target/la-diagnostics/net-fixed/`。
+- LA glibc 补充依赖复测：以待测公开盘生成独立镜像，保持原盘未写入；C.UTF-8 和 LA `libgcc_s.so.1` 补齐后，`mbc` 两变体、动态 `fgetwc_buffering`、动态 `pthread_cancel`、动态 `string_memmem` 共五项显式通过。Linux 上对照运行的是同一 LA ELF，静态 `fgetwc_buffering` 仍段错误。日志：`target/la-diagnostics/glibc-probe/prepared-image.log` 及 `native/linux-la-*.log`。
+- LA glibc 对照追加覆盖：动态 `sem_init`、`pthread_exit_cancel` 报告 `Pass!`；同批 8 项运行库行为或超时也在 Linux 上运行同一 LA ELF 时复现。日志：`target/la-diagnostics/glibc-probe/glibc-more-la.log` 与 `native/linux-la-more-*.log`；未据此判定整个 glibc 组通过。
 - 本文件只记录本地逐项执行状态，不填写平台成绩或本地分值。性能测试行只说明是否有输出/组结束，不按性能公式计分。原始表未提供 glibc libctest 单项表格，因此不补造其逐项行。
 - 状态口径：`通过` 仅用于官方检查器断言或测试脚本明确报告 `success`/`Pass!`；`失败` 仅用于明确断言失败或日志 `fail`；`已结束` 只表示测试组结束，不代表断言通过；`无法判定` 与 `未运行` 分开记录。分片任务 `finished` 仅表示进程结束，不等同测试通过。
 
@@ -19,8 +21,8 @@
 | iozone | 缩小规模写读完成；未复测赛题四进程配置 | 已运行；逐项状态见下表 | 缩小规模写读完成；未复测赛题四进程配置 | 已运行；逐项状态见下表 |
 | iperf | 复测六项通过 | 已运行；逐项状态见下表 | 复测六项通过 | 已运行；逐项状态见下表 |
 | libcbench | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 |
-| libctest | `pthread_condattr_setclock`、`pthread_robust_detach` 定向通过；其余仍以部分运行记录为准 | 有明确 FAIL 记录；见 libctest-glibc RV 日志 | 217 项均报告 Pass! | 部分完成/存在无法判定项 |
-| lmbench | 默认自动标定的缩小规模检查超时 | 已运行；逐项状态见下表 | 默认自动标定的缩小规模检查超时 | 已运行；逐项状态见下表 |
+| libctest | futex 相关用例和补充运行库后的五项定向通过；公开盘完整 glibc 组未重跑 | 有明确 FAIL 记录；见 libctest-glibc RV 日志 | 217 项均报告 Pass! | 部分完成/存在无法判定项 |
+| lmbench | 默认自动标定缩小检查超时；显式 `ENOUGH=10000` 的 `null`、`read` 有测量输出 | 已运行；逐项状态见下表 | 默认自动标定缩小检查超时；显式 `ENOUGH=10000` 的 `null`、`read` 有测量输出 | 已运行；逐项状态见下表 |
 | ltp | 定向复测见 LTP 明细；全量仍只部分运行 | 续跑 731 个分片：692 个进程结束、39 个超时 | 定向复测见 LTP 明细；全量仍只部分运行 | 续跑 453 个分片：412 个进程结束、41 个超时 |
 | lua | 逐项日志均报告通过 | 逐项日志均报告通过 | 逐项日志均报告通过 | 逐项日志均报告通过 |
 | netperf | 复测五项通过；有 enable_enobufs 提示 | 已运行；逐项状态见下表 | 原脚本三轮五项均通过；有 enable_enobufs 提示 | 复测五项通过 |

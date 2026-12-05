@@ -22,7 +22,7 @@
 | `iperf_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 双 libc 各六项报告 success | LA 复测覆盖单流、并发和反向的 TCP / UDP。 |
 | `libcbench_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
 | `libctest_testcode.sh` | [x] musl 未见 `FAIL`；glibc 有 45 条失败、24 个不同样例 | [x] musl 217 项通过；glibc 143 项已启动、30 次失败，整组超时 | glibc 的 Locale/宽字符、stdio、正则、pthread 等问题仍存在，见下文。 |
-| `lmbench_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 两种 libc 的 `lat_syscall` 默认自动标定在缩小规模检查中超时 | 显式固定标定参数时能输出 `null` 和 `read` 测量；原组未验证。 |
+| `lmbench_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 默认自动标定的缩小规模检查超时，Linux 的 LA 用户态对照同样超时 | 仅设置 `ENOUGH=10000` 即可在 StarryOS 两种 libc 上完成缩小规模的 `null`、`read` 测量；不计作原组通过。 |
 | `ltp_testcode.sh` | [x] 部分运行至 `cgroup_fj_proc` 后达到 30 分钟上限 | [x] 两种 libc 的 `open10`、`access01`、`fs_bind08.sh` 定向通过 | RV 有 `TFAIL` 65、`TBROK` 24、`TCONF` 61；两架构仍仅有部分覆盖。 |
 | `lua_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
 | `netperf_testcode.sh` | [x] 两组历史成功，修复后 musl 五项均报告 success | [x] 双 libc 各五项通过；musl 原脚本连跑三次 | `enable_enobufs` 在 RV 及 LA 日志中仍有 errno 92 提示，但各段均明确报告 success。 |
@@ -80,7 +80,7 @@ RV LTP 过滤结果不完整：到外层 30 分钟上限时运行至 `cgroup_fj_
 
 ### LA
 
-- **测试盘：**musl `cyclictest` 报 `unable to get scheduler parameters`。盘内 `libc.so` 和容器交叉工具链的 `sched_getscheduler`、`sched_getparam`、`sched_setscheduler` 直接返回 `ENOSYS`；串口跟踪没有这三个系统调用。上游 musl 的对应接口同样是 stub，需重建兼容 Linux 调度 syscall 的 `cyclictest` 测试制品再复测，不用内核绕过用户态报错。
-- **glibc `libctest`：**公开盘定向运行 55 秒，启动 143 项、完成 142 项，其中 112 条 `Pass!`、30 条 `FAIL`；动态 `string_memmem` 未结束。私有镜像在 `/usr/lib64/locale` 提供 C.UTF-8 后，`mbc` 两变体和动态 `fgetwc_buffering` 通过，静态 `fgetwc_buffering` 仍段错误；动态 `pthread_cancel` 在补入对应 `libgcc_s.so.1` 后通过。`pthread_cancel_points` 的非阻塞 join、`strftime`、`regex_ere_backref` 和 `dn_expand_*` 的同类断言已在原生 Linux glibc 对照中复现，不按 LA syscall 失败处理。`clocale_mbfuncs`、stdio、转换和剩余断言需补测；`pthread_robust_detach` 已能通过，但部分退出仍有 robust-list `BadAddress`。
+- **测试制品：**公开 LA musl 的 `cyclictest` 在 StarryOS 和 Linux 的 LA 用户态仿真中均报 `unable to get scheduler parameters`。盘内 musl 的三个调度函数在用户态直接返回 `ENOSYS`，未触发对应 syscall；容器交叉工具链与上游 musl 也保留这些 stub。需由测试制品提供方重新构建调用 Linux 调度接口的版本，再验证完整周期测试。
+- **glibc `libctest`：**公开盘 55 秒基线启动 143 项、完成 142 项，其中 112 条 `Pass!`、30 条 `FAIL`。用[本地镜像生成脚本](README.md#la-glibc-测试盘补充依赖)补齐资源后，`mbc` 两变体及动态 `fgetwc_buffering`、`pthread_cancel`、`string_memmem` 定向通过；动态 `sem_init`、`pthread_exit_cancel` 也通过。Linux 上用 QEMU 用户态运行相同 LA 程序时，仍复现静态 `fgetwc_buffering` 段错误、动态 `setvbuf_unget` 超时，以及 `pthread_cancel_points`、`clocale_mbfuncs`、`strftime`、`fscanf`、`fwscanf`、`fnmatch`、两种正则、`dn_expand_*`、`daemon_failure` 和 `strtol` 的断言失败。完整公开组仍未复测；少量 robust-list `BadAddress` 是退出日志，未观察到对应的失败断言。
 - **剩余绑定挂载覆盖：**定向 `fs_bind08.sh` 双 libc 均通过。musl 的 `fs_bind01`–`07`、`11` 和 glibc 的 `fs_bind01` 也获得通过断言；musl `fs_bind09.sh` 单独运行仍在核心断言前超时，其他传播组合与 namespace 用例未全量验证。
-- **LTP 覆盖：**两种 libc 的 `open10` 均有 9 个通过断言；全量 LTP 未重跑。历史上 `cgroup_fj_common.sh` 缺少 `tst_run`，`ar01` 缺少 `ar`，`binfmt_misc01/02` 缺少相应驱动，仍需分开核实。LTP 判定以 `TPASS`/`TFAIL` 等断言为准，不以分片进程退出码代替。
+- **LTP 覆盖：**两种 libc 的 `open10` 各 9 个通过断言；未重跑完整组。公开脚本会直接运行测试目录中的辅助文件，`cgroup_fj_common.sh` 不是独立的 `runtest` 用例。`ar01.sh` 的缺工具提示和 `binfmt_misc01/02` 的 `TCONF` 属于各自的测试前置条件；不要把这些提示或分片进程退出码当成内核断言结果。
