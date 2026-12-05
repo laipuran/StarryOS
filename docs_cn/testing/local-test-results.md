@@ -3,6 +3,7 @@
 - 模板来源：[希冀平台初赛评测页](https://course.educg.net//pages/contest/contest_submit.jsp?contestID=z0ZUSt-KKQQ&my=false&contestCID=0#contestSubAn)；保留其测试点名称、分组和逐项表格结构。
 - 本地范围：2026-12-04，RISC-V64 与 LoongArch64，musl/glibc 测试盘；QEMU 10.0.2、1 GiB、单核。LoongArch 竞赛测试直接以完成加载地址修正的 ELF 启动。LA 全量分片首轮因可用内存保护中止，4 并发续跑覆盖 961 个任务（773 个进程结束、188 个超时）；RV LTP 分片续跑覆盖 glibc 731 个（692 结束、39 超时）和 musl 453 个（412 结束、41 超时）。`finished` 仅表示进程结束，不代表测试通过；LTP 明细见下表。测试覆盖和环境说明见[本地测试结果清单](results.md)。
 - LA 定向复测：固定 Dev Container、QEMU 10.0.2、单核 1 GiB、公开盘 `pre-20250615`、修正后的竞赛 ELF，启用 `-snapshot`。`20261205-092051-238756` 的 14 个定向分片中，12 个进程结束、2 个超时；未覆盖 LA 全量。下文标为复测的项目使用新证据，其余保留原记录。
+- LA futex 复测：11 个定向探针在 LA、RV 均通过，覆盖相对超时、单调和实时时钟的绝对截止时间、参数错误、超时清队列、bitset/requeue 以及 robust mutex owner death（含 pending）。LA glibc 的 `pthread_condattr_setclock` 和 `pthread_robust_detach` 在小型私有镜像中静态、动态变体均报告 `Pass!`；完整公开 glibc 脚本未重跑。LA 公开 musl libctest 重跑确认 217 条 `Pass!`。串口日志：`target/la-diagnostics/glibc-probe/`。
 - 本文件只记录本地逐项执行状态，不填写平台成绩或本地分值。性能测试行只说明是否有输出/组结束，不按性能公式计分。原始表未提供 glibc libctest 单项表格，因此不补造其逐项行。
 - 状态口径：`通过` 仅用于官方检查器断言或测试脚本明确报告 `success`/`Pass!`；`失败` 仅用于明确断言失败或日志 `fail`；`已结束` 只表示测试组结束，不代表断言通过；`无法判定` 与 `未运行` 分开记录。分片任务 `finished` 仅表示进程结束，不等同测试通过。
 
@@ -16,7 +17,7 @@
 | iozone | 缩小规模写读完成；未复测赛题四进程配置 | 已运行；逐项状态见下表 | 缩小规模写读完成；未复测赛题四进程配置 | 已运行；逐项状态见下表 |
 | iperf | 历史六项通过；本轮未重跑 | 已运行；逐项状态见下表 | 复测六项通过 | 已运行；逐项状态见下表 |
 | libcbench | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 |
-| libctest | 143 项已启动、30 次 FAIL，整组超时 | 有明确 FAIL 记录；见 libctest-glibc RV 日志 | 217 项均报告 Pass! | 部分完成/存在无法判定项 |
+| libctest | `pthread_condattr_setclock`、`pthread_robust_detach` 定向通过；其余仍以部分运行记录为准 | 有明确 FAIL 记录；见 libctest-glibc RV 日志 | 217 项均报告 Pass! | 部分完成/存在无法判定项 |
 | lmbench | 默认自动标定的缩小规模检查超时 | 已运行；逐项状态见下表 | 默认自动标定的缩小规模检查超时 | 已运行；逐项状态见下表 |
 | ltp | 定向复测见 LTP 明细；全量仍只部分运行 | 续跑 731 个分片：692 个进程结束、39 个超时 | 定向复测见 LTP 明细；全量仍只部分运行 | 续跑 453 个分片：412 个进程结束、41 个超时 |
 | lua | 逐项日志均报告通过 | 逐项日志均报告通过 | 逐项日志均报告通过 | 逐项日志均报告通过 |

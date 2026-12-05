@@ -7,7 +7,7 @@ use core::{ffi::c_long, sync::atomic::Ordering};
 use axerrno::{AxError, AxResult};
 use axtask::{AxTaskRef, TaskInner, WeakAxTaskRef, current};
 use bytemuck::AnyBitPattern;
-use linux_raw_sys::general::ROBUST_LIST_LIMIT;
+use linux_raw_sys::general::{FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS, ROBUST_LIST_LIMIT};
 use spin::RwLock;
 use starry_process::{Pid, ProcessGroup, Session};
 use starry_signal::{SignalInfo, Signo};
@@ -18,6 +18,7 @@ use super::{
     AsThread, FutexKey, ProcessData, TimerState, futex_table_for, send_signal_thread_inner,
     send_signal_to_process, send_signal_to_thread,
 };
+use crate::mm::with_writable_futex;
 
 static TASK_TABLE: RwLock<WeakMap<Pid, WeakAxTaskRef>> = RwLock::new(WeakMap::new());
 
@@ -148,27 +149,36 @@ pub struct RobustListHead {
     pub list_op_pending: *mut RobustList,
 }
 
-fn handle_futex_death(entry: *mut RobustList, offset: i64) -> AxResult<()> {
-    let address = (entry as u64)
-        .checked_add_signed(offset)
-        .ok_or(AxError::InvalidInput)?;
-    let address: usize = address.try_into().map_err(|_| AxError::InvalidInput)?;
-    let key = FutexKey::new_current(address);
-
-    let futex_table = futex_table_for(&key);
-
-    let Some(futex) = futex_table.get(&key) else {
+fn handle_futex_death(entry: *mut RobustList, offset: i64, pending: bool) -> AxResult<()> {
+    // The low pointer bit denotes a PI futex. PI operations are not supported.
+    if entry.addr() & 1 != 0 {
         return Ok(());
-    };
-    futex.owner_dead.store(true, Ordering::SeqCst);
-    futex.wq.wake(1, u32::MAX);
+    }
+    let address = entry
+        .addr()
+        .checked_add_signed(offset as isize)
+        .ok_or(AxError::InvalidInput)?;
+    let tid = current().id().as_u64() as u32;
+    let wake = with_writable_futex(address, |word| {
+        match word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            (value & FUTEX_TID_MASK == tid).then_some((value & FUTEX_WAITERS) | FUTEX_OWNER_DIED)
+        }) {
+            Ok(previous) => previous & FUTEX_WAITERS != 0,
+            // Died after unlocking, but before issuing the wake.
+            Err(value) => pending && value & FUTEX_TID_MASK == 0,
+        }
+    })?;
+    if wake {
+        let key = FutexKey::new_current(address);
+        if let Some(futex) = futex_table_for(&key).get(&key) {
+            futex.wake(1, u32::MAX);
+        }
+    }
     Ok(())
 }
 
 pub fn exit_robust_list(head: *const RobustListHead) -> AxResult<()> {
     // Reference: https://elixir.bootlin.com/linux/v6.13.6/source/kernel/futex/core.c#L777
-
-    let mut limit = ROBUST_LIST_LIMIT;
 
     let end_ptr = unsafe { &raw const (*head).list };
     let head = head.vm_read()?;
@@ -176,18 +186,20 @@ pub fn exit_robust_list(head: *const RobustListHead) -> AxResult<()> {
     let offset = head.futex_offset;
     let pending = head.list_op_pending;
 
-    while !core::ptr::eq(entry, end_ptr) {
-        let next_entry = entry.vm_read()?.next;
-        if entry != pending {
-            handle_futex_death(entry, offset)?;
+    for _ in 0..ROBUST_LIST_LIMIT {
+        let node = entry.map_addr(|addr| addr & !1);
+        if core::ptr::eq(node, end_ptr) {
+            break;
+        }
+        let next_entry = node.vm_read()?.next;
+        if node.addr() != (pending.addr() & !1) {
+            handle_futex_death(entry, offset, false)?;
         }
         entry = next_entry;
-
-        limit -= 1;
-        if limit == 0 {
-            return Err(AxError::FilesystemLoop);
-        }
         axtask::yield_now();
+    }
+    if !pending.is_null() {
+        handle_futex_death(pending, offset, true)?;
     }
 
     Ok(())
@@ -199,21 +211,23 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
 
     info!("{} exit with code: {}", curr.id_name(), exit_code);
 
+    // Publish owner death before clearing the thread ID and waking joiners.
+    let head = thr.robust_list_head() as *const RobustListHead;
+    if !head.is_null()
+        && let Err(err) = exit_robust_list(head)
+    {
+        warn!("exit robust list failed: {err:?}");
+    }
+
     let clear_child_tid = thr.clear_child_tid() as *mut u32;
     if clear_child_tid.vm_write(0).is_ok() {
         let key = FutexKey::new_current(clear_child_tid as usize);
         let table = futex_table_for(&key);
         let guard = table.get(&key);
         if let Some(futex) = guard {
-            futex.wq.wake(1, u32::MAX);
+            futex.wake(1, u32::MAX);
         }
         axtask::yield_now();
-    }
-    let head = thr.robust_list_head() as *const RobustListHead;
-    if !head.is_null()
-        && let Err(err) = exit_robust_list(head)
-    {
-        warn!("exit robust list failed: {err:?}");
     }
 
     let process = &thr.proc_data.proc;
