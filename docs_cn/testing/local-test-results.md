@@ -9,6 +9,8 @@
 - LA glibc 补充依赖复测：以待测公开盘生成独立镜像，保持原盘未写入；C.UTF-8 和 LA `libgcc_s.so.1` 补齐后，`mbc` 两变体、动态 `fgetwc_buffering`、动态 `pthread_cancel`、动态 `string_memmem` 共五项显式通过。Linux 上对照运行的是同一 LA ELF，静态 `fgetwc_buffering` 仍段错误。日志：`target/la-diagnostics/glibc-probe/prepared-image.log` 及 `native/linux-la-*.log`。
 - LA glibc 对照追加覆盖：动态 `sem_init`、`pthread_exit_cancel` 报告 `Pass!`；同批 8 项运行库行为或超时也在 Linux 上运行同一 LA ELF 时复现。日志：`target/la-diagnostics/glibc-probe/glibc-more-la.log` 与 `native/linux-la-more-*.log`；未据此判定整个 glibc 组通过。
 - LA 子进程等待复测：在首次检查和注册之间强制让子进程退出，旧 `waitpid` 等待到 2 秒告警才返回，`waitid` 未返回子进程结果。注册后重新检查，两者都在注入的 240 ms 等待后立即返回状态；正常路径的同系列探针在 LA 和 RV 均通过。
+- LA 信号等待复测：将发送时刻固定在首次检查和注册之间，旧 `rt_sigsuspend` 在 `SIGUSR1` 已待处理时仍停在系统调用内；修复后，`sigsuspend`、`sigtimedwait` 收到目标信号及收到未等待信号导致 `EINTR` 均在约 242 ms 返回，超时返回 `EAGAIN`；探针也检查处理函数收到正确的信号编号、原屏蔽字恢复。日志：`target/la-diagnostics/wait/signal-injected-*.log`。
+- 最终 LA 公开盘复测：并发 2、分片上限 28 秒、QEMU 加载 ELF 并启用 `-snapshot`；双 libc 各五项 Netperf `success`，每种 libc 的 `open10`、`fs_bind08.sh`、`fs_bind09.sh` 分别通过 9、29、40 个断言、0 失败。日志：`target/la-diagnostics/final-shards/20261205-144501-063712/`；未据此判定全部 LTP 通过。
 - 本文件只记录本地逐项执行状态，不填写平台成绩或本地分值。性能测试行只说明是否有输出/组结束，不按性能公式计分。原始表未提供 glibc libctest 单项表格，因此不补造其逐项行。
 - 状态口径：`通过` 仅用于官方检查器断言或测试脚本明确报告 `success`/`Pass!`；`失败` 仅用于明确断言失败或日志 `fail`；`已结束` 只表示测试组结束，不代表断言通过；`无法判定` 与 `未运行` 分开记录。分片任务 `finished` 仅表示进程结束，不等同测试通过。
 
@@ -695,6 +697,7 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `open10` 定向复测 | 未重跑 | 通过 | 9 个通过断言，0 个失败 |
 | `access01` 定向复测 | 未重跑 | 通过 | 权限修复组合验证：199 个通过断言、0 个失败 |
 | `fs_bind08.sh` 定向复测 | 未重跑 | 通过 | 29 个通过断言、0 个失败；串口 `target/la-diagnostics/bind/glibc-fs_bind08-final.log` |
+| `fs_bind09.sh` 定向复测 | 未重跑 | 通过 | 40 个通过断言、0 个失败；串口 `target/la-diagnostics/wait/la-glibc-fs_bind09.sh-final.log` |
 
 ## ltp-musl
 
@@ -704,6 +707,7 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `open10` 定向复测 | 未重跑 | 通过 | 9 个通过断言，0 个失败 |
 | `access01` 定向复测 | 未重跑 | 通过 | 权限修复组合验证：199 个通过断言、0 个失败 |
 | `fs_bind08.sh` 定向复测 | 未重跑 | 通过 | 29 个通过断言、0 个失败；串口 `target/la-diagnostics/bind/musl-fs_bind08-final.log` |
+| `fs_bind09.sh` 定向复测 | 未重跑 | 通过 | 40 个通过断言、0 个失败；串口 `target/la-diagnostics/wait/la-musl-bind.log` |
 
 ## lua-glibc
 

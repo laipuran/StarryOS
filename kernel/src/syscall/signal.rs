@@ -216,7 +216,7 @@ pub fn sys_rt_sigtimedwait(
     info: *mut siginfo,
     timeout: *const timespec,
     sigsetsize: usize,
-) -> AxResult<isize> {
+) -> AxResult<Option<isize>> {
     check_sigset_size(sigsetsize)?;
 
     let set = unsafe { set.vm_read_uninit()?.assume_init() };
@@ -239,14 +239,18 @@ pub fn sys_rt_sigtimedwait(
 
     uctx.set_retval(-LinuxError::EINTR.code() as usize);
     let fut = poll_fn(|cx| {
-        if let Some(sig) = signal.dequeue_signal(&set) {
-            signal.set_blocked(old_blocked);
-            Poll::Ready(Some(sig))
-        } else if check_signals(thr, uctx, Some(old_blocked)) {
-            Poll::Ready(None)
-        } else {
-            let _ = curr.poll_interrupt(cx);
-            Poll::Pending
+        loop {
+            if let Some(sig) = signal.dequeue_signal(&set) {
+                signal.set_blocked(old_blocked);
+                return Poll::Ready(Some(sig));
+            }
+            if check_signals(thr, uctx, Some(old_blocked)) {
+                return Poll::Ready(None);
+            }
+            // A ready interrupt can have arrived after checking pending signals.
+            if curr.poll_interrupt(cx).is_pending() {
+                return Poll::Pending;
+            }
         }
     });
 
@@ -256,22 +260,22 @@ pub fn sys_rt_sigtimedwait(
         return Err(AxError::WouldBlock);
     };
     let Some(sig) = sig else {
-        // Interrupted
-        return Ok(0);
+        // The saved context already contains EINTR. Keep the live handler registers.
+        return Ok(None);
     };
 
     if let Some(info) = info.nullable() {
         info.vm_write(sig.0)?;
     }
 
-    Ok(sig.signo() as _)
+    Ok(Some(sig.signo() as _))
 }
 
 pub fn sys_rt_sigsuspend(
     uctx: &mut UserContext,
     set: *const SignalSet,
     sigsetsize: usize,
-) -> AxResult<isize> {
+) -> AxResult<()> {
     check_sigset_size(sigsetsize)?;
 
     let curr = current();
@@ -285,15 +289,17 @@ pub fn sys_rt_sigsuspend(
     uctx.set_retval(-LinuxError::EINTR.code() as usize);
 
     block_on(poll_fn(|cx| {
-        if check_signals(thr, uctx, Some(old_blocked)) {
-            return Poll::Ready(());
+        loop {
+            if check_signals(thr, uctx, Some(old_blocked)) {
+                return Poll::Ready(());
+            }
+            if curr.poll_interrupt(cx).is_pending() {
+                return Poll::Pending;
+            }
         }
-        let _ = curr.poll_interrupt(cx);
-        Poll::Pending
     }));
 
-    // sigsuspend always returns -EINTR
-    Err(AxError::Interrupted)
+    Ok(())
 }
 
 pub fn sys_sigaltstack(ss: *const SignalStack, old_ss: *mut SignalStack) -> AxResult<isize> {

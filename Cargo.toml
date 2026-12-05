@@ -90,3 +90,4 @@ all-features = true
 axfs-ng-vfs = { path = "vendor/axfs-ng-vfs-0.1.1" }
 axnet-ng = { path = "vendor/axnet-ng-0.3.0-preview.2" }
 axplat-loongarch64-qemu-virt = { path = "vendor/axplat-loongarch64-qemu-virt-0.3.1-pre.6" }
+axtask = { path = "vendor/axtask-0.3.0-preview.2" }

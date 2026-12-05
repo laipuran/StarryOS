@@ -496,14 +496,21 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         ),
         Sysno::rt_sigpending => sys_rt_sigpending(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::rt_sigreturn => sys_rt_sigreturn(uctx),
-        Sysno::rt_sigtimedwait => sys_rt_sigtimedwait(
+        Sysno::rt_sigtimedwait => match sys_rt_sigtimedwait(
             uctx,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
-        ),
-        Sysno::rt_sigsuspend => sys_rt_sigsuspend(uctx, uctx.arg0() as _, uctx.arg1() as _),
+        ) {
+            Ok(Some(signo)) => Ok(signo),
+            Ok(None) => return,
+            Err(err) => Err(err),
+        },
+        Sysno::rt_sigsuspend => match sys_rt_sigsuspend(uctx, uctx.arg0() as _, uctx.arg1() as _) {
+            Ok(()) => return,
+            Err(err) => Err(err),
+        },
         Sysno::kill => sys_kill(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::tkill => sys_tkill(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::tgkill => sys_tgkill(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
