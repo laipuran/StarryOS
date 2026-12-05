@@ -8,6 +8,7 @@
 - 网络锁顺序修复后，未经改动的 LA 公开盘 musl netperf 三轮均为五项 `success`，glibc 一轮五项 `success`；RV musl 同样五项 `success`。LA 双 libc iperf 各六项 `success`。日志：`target/la-diagnostics/net-fixed/`。
 - LA glibc 补充依赖复测：以待测公开盘生成独立镜像，保持原盘未写入；C.UTF-8 和 LA `libgcc_s.so.1` 补齐后，`mbc` 两变体、动态 `fgetwc_buffering`、动态 `pthread_cancel`、动态 `string_memmem` 共五项显式通过。Linux 上对照运行的是同一 LA ELF，静态 `fgetwc_buffering` 仍段错误。日志：`target/la-diagnostics/glibc-probe/prepared-image.log` 及 `native/linux-la-*.log`。
 - LA glibc 对照追加覆盖：动态 `sem_init`、`pthread_exit_cancel` 报告 `Pass!`；同批 8 项运行库行为或超时也在 Linux 上运行同一 LA ELF 时复现。日志：`target/la-diagnostics/glibc-probe/glibc-more-la.log` 与 `native/linux-la-more-*.log`；未据此判定整个 glibc 组通过。
+- LA 子进程等待复测：在首次检查和注册之间强制让子进程退出，旧 `waitpid` 等待到 2 秒告警才返回，`waitid` 未返回子进程结果。注册后重新检查，两者都在注入的 240 ms 等待后立即返回状态；正常路径的同系列探针在 LA 和 RV 均通过。
 - 本文件只记录本地逐项执行状态，不填写平台成绩或本地分值。性能测试行只说明是否有输出/组结束，不按性能公式计分。原始表未提供 glibc libctest 单项表格，因此不补造其逐项行。
 - 状态口径：`通过` 仅用于官方检查器断言或测试脚本明确报告 `success`/`Pass!`；`失败` 仅用于明确断言失败或日志 `fail`；`已结束` 只表示测试组结束，不代表断言通过；`无法判定` 与 `未运行` 分开记录。分片任务 `finished` 仅表示进程结束，不等同测试通过。
 

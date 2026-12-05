@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use core::{future::poll_fn, task::Poll};
 
 use axerrno::{AxError, AxResult, LinuxError};
+use axpoll::PollSet;
 use axtask::{
     current,
     future::{block_on, interruptible},
@@ -58,6 +59,21 @@ impl WaitPid {
             WaitPid::Pid(pid) => child.pid() == *pid,
             WaitPid::Pgid(pgid) => child.group().pgid() == *pgid,
         }
+    }
+}
+
+fn wait_for_child(event: &PollSet, check: impl Fn() -> AxResult<Option<isize>>) -> AxResult<isize> {
+    let result = block_on(interruptible(poll_fn(|cx| {
+        if let Some(result) = check().transpose() {
+            return Poll::Ready(result);
+        }
+        event.register(cx.waker());
+        // A child may change state before the waiter is registered.
+        check().transpose().map_or(Poll::Pending, Poll::Ready)
+    })));
+    match result {
+        Ok(result) => result,
+        Err(_) => check().transpose().unwrap_or(Err(AxError::Interrupted)),
     }
 }
 
@@ -136,23 +152,7 @@ pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isiz
         }
     };
 
-    let result = block_on(interruptible(poll_fn(|cx| {
-        match check_children().transpose() {
-            Some(res) => Poll::Ready(res),
-            None => {
-                proc_data.child_exit_event.register(cx.waker());
-                Poll::Pending
-            }
-        }
-    })));
-
-    match result {
-        Ok(result) => result,
-        Err(_) => match check_children().transpose() {
-            Some(result) => result,
-            None => Err(AxError::Interrupted),
-        },
-    }
+    wait_for_child(&proc_data.child_exit_event, check_children)
 }
 
 pub fn sys_waitid(
@@ -265,13 +265,5 @@ pub fn sys_waitid(
         }
     };
 
-    block_on(interruptible(poll_fn(|cx| {
-        match check_children().transpose() {
-            Some(result) => Poll::Ready(result),
-            None => {
-                proc_data.child_exit_event.register(cx.waker());
-                Poll::Pending
-            }
-        }
-    })))?
+    wait_for_child(&proc_data.child_exit_event, check_children)
 }

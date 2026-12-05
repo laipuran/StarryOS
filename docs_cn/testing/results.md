@@ -82,5 +82,5 @@ RV LTP 过滤结果不完整：到外层 30 分钟上限时运行至 `cgroup_fj_
 
 - **测试制品：**公开 LA musl 的 `cyclictest` 在 StarryOS 和 Linux 的 LA 用户态仿真中均报 `unable to get scheduler parameters`。盘内 musl 的三个调度函数在用户态直接返回 `ENOSYS`，未触发对应 syscall；容器交叉工具链与上游 musl 也保留这些 stub。需由测试制品提供方重新构建调用 Linux 调度接口的版本，再验证完整周期测试。
 - **glibc `libctest`：**公开盘 55 秒基线启动 143 项、完成 142 项，其中 112 条 `Pass!`、30 条 `FAIL`。用[本地镜像生成脚本](README.md#la-glibc-测试盘补充依赖)补齐资源后，`mbc` 两变体及动态 `fgetwc_buffering`、`pthread_cancel`、`string_memmem` 定向通过；动态 `sem_init`、`pthread_exit_cancel` 也通过。Linux 上用 QEMU 用户态运行相同 LA 程序时，仍复现静态 `fgetwc_buffering` 段错误、动态 `setvbuf_unget` 超时，以及 `pthread_cancel_points`、`clocale_mbfuncs`、`strftime`、`fscanf`、`fwscanf`、`fnmatch`、两种正则、`dn_expand_*`、`daemon_failure` 和 `strtol` 的断言失败。完整公开组仍未复测；少量 robust-list `BadAddress` 是退出日志，未观察到对应的失败断言。
-- **剩余绑定挂载覆盖：**定向 `fs_bind08.sh` 双 libc 均通过。musl 的 `fs_bind01`–`07`、`11` 和 glibc 的 `fs_bind01` 也获得通过断言；musl `fs_bind09.sh` 单独运行仍在核心断言前超时，其他传播组合与 namespace 用例未全量验证。
+- **剩余绑定挂载覆盖：**定向 `fs_bind08.sh` 双 libc 各通过 29 个断言，`fs_bind09.sh` 双 libc 各通过 40 个断言。musl `fs_bind01`–`07`、`11` 和 glibc `fs_bind01` 也已获得通过结果。重复执行中仍偶有超时发生在脚本初始化或清理，不能把批次未完成当作挂载断言失败；namespace 用例未全量验证。
 - **LTP 覆盖：**两种 libc 的 `open10` 各 9 个通过断言；未重跑完整组。公开脚本会直接运行测试目录中的辅助文件，`cgroup_fj_common.sh` 不是独立的 `runtest` 用例。`ar01.sh` 的缺工具提示和 `binfmt_misc01/02` 的 `TCONF` 属于各自的测试前置条件；不要把这些提示或分片进程退出码当成内核断言结果。
