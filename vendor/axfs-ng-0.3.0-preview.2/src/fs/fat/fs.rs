@@ -1,10 +1,11 @@
 use alloc::sync::Arc;
 use core::marker::PhantomPinned;
 
-use axdriver::AxBlockDevice;
+use axdriver::{AxBlockDevice, prelude::BlockDriverOps};
 use axfs_ng_vfs::{
-    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsResult, path::MAX_NAME_LEN,
+    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsError, VfsResult, path::MAX_NAME_LEN,
 };
+use axsync::Mutex as BlockDeviceMutex;
 use kspin::{SpinNoPreempt as Mutex, SpinNoPreemptGuard as MutexGuard};
 use slab::Slab;
 
@@ -32,10 +33,31 @@ pub struct FatFilesystem {
 }
 
 impl FatFilesystem {
+    #[cfg(not(feature = "ext4"))]
     pub fn new(dev: AxBlockDevice) -> VfsResult<Filesystem> {
+        Self::new_with_disk(SeekableDisk::new(dev))
+    }
+
+    pub fn new_partition(
+        dev: Arc<BlockDeviceMutex<AxBlockDevice>>,
+        start_block: u64,
+        num_blocks: u64,
+    ) -> VfsResult<Filesystem> {
+        let device = dev.lock();
+        if !device.block_size().is_power_of_two()
+            || start_block > device.num_blocks()
+            || num_blocks > device.num_blocks() - start_block
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        drop(device);
+
+        Self::new_with_disk(SeekableDisk::new_partition(dev, start_block, num_blocks))
+    }
+
+    fn new_with_disk(disk: SeekableDisk) -> VfsResult<Filesystem> {
         let mut inner = FatFilesystemInner {
-            inner: ff::FileSystem::new(SeekableDisk::new(dev), fatfs::FsOptions::new())
-                .expect("failed to initialize FAT filesystem"),
+            inner: ff::FileSystem::new(disk, fatfs::FsOptions::new()).map_err(into_vfs_err)?,
             inode_allocator: Slab::new(),
             _pinned: PhantomPinned,
         };

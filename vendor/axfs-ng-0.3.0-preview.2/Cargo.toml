@@ -72,7 +72,7 @@ version = "0.4"
 default-features = false
 
 [dependencies.fatfs]
-version = "0.4.1-preview.2"
+version = "0.1.0-pre.0"
 features = [
     "alloc",
     "lfn",
@@ -81,7 +81,7 @@ features = [
 ]
 optional = true
 default-features = false
-package = "starry-fatfs"
+package = "axfatfs"
 
 [dependencies.intrusive-collections]
 version = "0.9"

@@ -175,11 +175,36 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
         }
     }
 
-    fn size(&self) -> Option<u32> {
+    /// Returns the file size, or `None` for the root directory.
+    pub fn size(&self) -> Option<u32> {
         match self.entry {
             Some(ref e) => e.inner().size(),
             None => None,
         }
+    }
+
+    /// Returns the creation timestamp of this file.
+    pub fn created(&self) -> DateTime {
+        self.entry
+            .as_ref()
+            .map(|entry| entry.inner().created())
+            .unwrap_or_else(default_date_time)
+    }
+
+    /// Returns the last-access date of this file.
+    pub fn accessed(&self) -> Date {
+        self.entry
+            .as_ref()
+            .map(|entry| entry.inner().accessed())
+            .unwrap_or_else(default_date)
+    }
+
+    /// Returns the last-modification timestamp of this file.
+    pub fn modified(&self) -> DateTime {
+        self.entry
+            .as_ref()
+            .map(|entry| entry.inner().modified())
+            .unwrap_or_else(default_date_time)
     }
 
     fn is_dir(&self) -> bool {
@@ -215,6 +240,14 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> File<'a, IO, TP, OCC> {
     pub(crate) fn is_root_dir(&self) -> bool {
         self.entry.is_none()
     }
+}
+
+fn default_date() -> Date {
+    Date::new(1980, 1, 1)
+}
+
+fn default_date_time() -> DateTime {
+    DateTime::new(default_date(), crate::time::Time::new(0, 0, 0, 0))
 }
 
 impl<IO: ReadWriteSeek, TP: TimeProvider, OCC> File<'_, IO, TP, OCC> {

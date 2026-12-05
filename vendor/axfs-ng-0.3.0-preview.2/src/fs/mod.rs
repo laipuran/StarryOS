@@ -6,7 +6,6 @@ cfg_if::cfg_if! {
         mod ext4;
         type DefaultFilesystem = ext4::Ext4Filesystem;
     } else if #[cfg(feature = "fat")] {
-        mod fat;
         type DefaultFilesystem = fat::FatFilesystem;
     } else {
         struct DefaultFilesystem;
@@ -18,6 +17,18 @@ cfg_if::cfg_if! {
     }
 }
 
+#[cfg(feature = "fat")]
+mod fat;
+
 pub fn new_default(dev: AxBlockDevice) -> VfsResult<Filesystem> {
     DefaultFilesystem::new(dev)
+}
+
+#[cfg(feature = "fat")]
+pub fn new_vfat_partition(
+    dev: alloc::sync::Arc<axsync::Mutex<AxBlockDevice>>,
+    start_block: u64,
+    num_blocks: u64,
+) -> VfsResult<Filesystem> {
+    fat::FatFilesystem::new_partition(dev, start_block, num_blocks)
 }

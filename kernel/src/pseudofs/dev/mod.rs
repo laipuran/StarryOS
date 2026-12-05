@@ -1,5 +1,6 @@
 //! Special devices
 
+mod block;
 #[cfg(feature = "input")]
 mod event;
 mod fb;
@@ -144,6 +145,7 @@ impl DeviceOps for CpuDmaLatency {
 
 fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     let mut root = DirMapping::new();
+    block::add_devices(&fs, &mut root);
     root.add(
         "null",
         Device::new(
@@ -298,3 +300,5 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
 
     SimpleDir::new_maker(fs, Arc::new(root))
 }
+
+pub(crate) use block::vfat_filesystem;

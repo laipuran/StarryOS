@@ -489,8 +489,6 @@ dependencies = [
 [[package]]
 name = "axfatfs"
 version = "0.1.0-pre.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bf1c27753a96a0f835cca49e6fb354912107d018c905d13c7eff39be757eb5a"
 dependencies = [
  "bitflags 2.11.0",
  "log",
@@ -545,6 +543,7 @@ dependencies = [
  "axalloc",
  "axdriver",
  "axerrno 0.2.2",
+ "axfatfs",
  "axfs-ng-vfs",
  "axhal",
  "axio",
