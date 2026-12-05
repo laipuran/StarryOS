@@ -120,6 +120,14 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> Dir<'a, IO, TP, OCC> {
         Dir { stream, fs }
     }
 
+    /// Returns a file handle for the directory entry, or `None` for the root directory.
+    pub fn as_file(&self) -> Option<File<'a, IO, TP, OCC>> {
+        match &self.stream {
+            DirRawStream::File(file) if !file.is_root_dir() => Some(file.clone()),
+            _ => None,
+        }
+    }
+
     /// Creates directory entries iterator.
     #[must_use]
     #[allow(clippy::iter_not_returning_iterator)]

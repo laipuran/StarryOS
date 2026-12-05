@@ -61,7 +61,7 @@ impl NodeOps for FatDirNode {
         let fs = self.fs.lock();
         let dir = self.inner.borrow(&fs);
         if let Some(file) = dir.as_file() {
-            return Ok(file_metadata(&fs, file, NodeType::Directory));
+            return Ok(file_metadata(&fs, &file, NodeType::Directory));
         }
 
         // root directory
