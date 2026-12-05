@@ -28,6 +28,7 @@ test_filter=${TEST_ONLY#musl:}
 test_filter=${test_filter#glibc:}
 vfat_fixture_dir=
 vfat_disk=
+test_image_for_qemu=$test_image
 qemu_pid=
 
 cleanup_vfat_fixture() {
@@ -55,13 +56,49 @@ terminate_qemu() {
 }
 
 if [[ "$arch" = rv && "$test_filter" = basic_testcode.sh ]]; then
-    mkdir -p /tmp/opencode
-    vfat_fixture_dir=$(mktemp -d /tmp/opencode/starryos-vfat.XXXXXX)
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    repo_dir=$(dirname -- "$script_dir")
+    vfat_test_libc=glibc
+    case "${TEST_ONLY:-}" in
+        musl:*) vfat_test_libc=musl ;;
+        glibc:*) vfat_test_libc=glibc ;;
+    esac
+    mkdir -p "$repo_dir/target/local-tests"
+    vfat_fixture_dir=$(mktemp -d "$repo_dir/target/local-tests/vfat-mount.XXXXXX")
     trap cleanup_vfat_fixture EXIT
     trap 'terminate_qemu INT 130' INT
     trap 'terminate_qemu TERM 143' TERM
     trap 'terminate_qemu HUP 129' HUP
     vfat_disk="$vfat_fixture_dir/vda.img"
+    test_image_for_qemu="$vfat_fixture_dir/test.img"
+    test_script="$script_dir/vfat-mount-integration.sh"
+    test_script_verify="$vfat_fixture_dir/vfat-mount-integration.verify.sh"
+    basic_script="$vfat_fixture_dir/basic_testcode.sh"
+    basic_script_verify="$vfat_fixture_dir/basic_testcode.verify.sh"
+
+    cp --reflink=auto --sparse=auto -- "$test_image" "$test_image_for_qemu"
+    debugfs -R "dump /$vfat_test_libc/basic_testcode.sh $basic_script" \
+        "$test_image" >/dev/null 2>&1
+    printf '\nsh ./vfat-mount-integration.sh\n' >> "$basic_script"
+    debugfs -w -R "write $test_script /$vfat_test_libc/vfat-mount-integration.sh" \
+        "$test_image_for_qemu" >/dev/null 2>&1
+    debugfs -R "dump /$vfat_test_libc/vfat-mount-integration.sh $test_script_verify" \
+        "$test_image_for_qemu" >/dev/null 2>&1
+    if ! cmp -s "$test_script" "$test_script_verify"; then
+        echo "Failed to add the local VFAT check to the temporary test image" >&2
+        exit 1
+    fi
+    debugfs -w -R "rm /$vfat_test_libc/basic_testcode.sh" \
+        "$test_image_for_qemu" >/dev/null 2>&1
+    debugfs -w -R "write $basic_script /$vfat_test_libc/basic_testcode.sh" \
+        "$test_image_for_qemu" >/dev/null 2>&1
+    debugfs -R "dump /$vfat_test_libc/basic_testcode.sh $basic_script_verify" \
+        "$test_image_for_qemu" >/dev/null 2>&1
+    if ! cmp -s "$basic_script" "$basic_script_verify"; then
+        echo "Failed to add the local VFAT check to the temporary test image" >&2
+        exit 1
+    fi
+
     truncate -s 32M "$vfat_disk"
     sfdisk "$vfat_disk" <<'EOF'
 label: dos
@@ -89,14 +126,14 @@ case "$arch" in
             qemu_args+=(
                 -drive "file=$vfat_disk,if=none,format=raw,id=x0"
                 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
-                -drive "file=$test_image,if=none,format=raw,id=x1"
+                -drive "file=$test_image_for_qemu,if=none,format=raw,id=x1"
                 -device virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1
             )
             extra_disk_bus=virtio-mmio-bus.2
             extra_disk_id=x2
         else
             qemu_args+=(
-                -drive "file=$test_image,if=none,format=raw,id=x0"
+                -drive "file=$test_image_for_qemu,if=none,format=raw,id=x0"
                 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
             )
             extra_disk_bus=virtio-mmio-bus.1

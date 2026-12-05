@@ -30,6 +30,8 @@ just test rv ltp:open10 ltp:openat01 basic_testcode.sh
 just test la ltp:musl:open10 ltp:glibc:open10
 ```
 
+RV 定向运行 `basic_testcode.sh` 时，启动脚本会把 VFAT 检查加入公开测试盘的临时副本，并额外挂载临时 VFAT 盘；原测试盘保持不变。该检查只用于此定向回归，不属于评测 ELF 的启动脚本；本地运行需要 `debugfs`（Dev Container 已提供）。
+
 需要并行运行时，使用 `just test-shards`。该命令从测试镜像读取脚本和 LTP 普通文件清单，每个架构只构建一次，再由多个带 `-snapshot` 的 QEMU 实例复用该内核。每个实例只运行一个 libc 的脚本，或同一 libc 下的一批 LTP 文件；批内 LTP 文件按测试脚本顺序执行，批间并行。LA 实例使用不同的宿主机转发端口。默认并发数为 8、每批 32 个 LTP 文件，可传入架构、并发数和可选分片选择器：
 
 ```sh
