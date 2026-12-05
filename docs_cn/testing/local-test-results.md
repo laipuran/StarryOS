@@ -5,6 +5,8 @@
 - 2026-12-05 RV 定向命令：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:accept03 ltp:bind01 ltp:capget01`；补充边界回归：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:faccessat201 ltp:faccessat202`。每个过滤用例分别运行 musl 与 glibc。
 - 2026-12-05 追加 RV `basic_testcode.sh` 定向复测：使用固定 Dev Container、1 GiB、单核、`-snapshot`，临时构造 MBR/FAT16 `vda` 并将原 EXT4 测试盘置于 `vdb`。glibc、musl 的 mount/umount 均通过；独立检查确认挂载后可读到 VFAT 标记、卸载后标记不可见。
 - 2026-12-06 验证本地检查隔离：固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`；RV `basic_testcode.sh` 及 `musl:basic_testcode.sh` 均退出 0。musl/glibc 的 basic 测试组 mount/umount 均报告成功；独立脚本确认 VFAT 标记可读且卸载后不可见。启动器通过 `debugfs` 修改测试盘临时副本，原始公开测试盘不变；检查代码未编入评测 ELF。
+- 2026-12-05 追加 LA `basic_testcode.sh` 定向复测：固定 Dev Container、1 GiB、单核、`-snapshot`，命令退出码为 0；glibc、musl 测试组均结束，但逐项日志仅见 `Testing ...`，未见断言、返回值或明确成功输出，因此 LA basic 单项及 mount/umount 仍无法判定。guest 明确跳过 RV 专用 VFAT 集成检查，本轮不构成 LA VFAT 验证。串口日志：`/tmp/opencode/T-20261205-002/la-basic-final.log`。
+- 本轮 RV 验证范围为 glibc、musl basic 的 mount/umount 及独立 VFAT 标记可见性检查；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
 - 本文件只记录本地逐项执行状态，不填写平台成绩或本地分值。性能测试行只说明是否有输出/组结束，不按性能公式计分。原始表未提供 glibc libctest 单项表格，因此不补造其逐项行。
 - 状态口径：`通过` 仅用于官方检查器断言或测试脚本明确报告 `success`/`Pass!`；`失败` 仅用于明确断言失败或日志 `fail`；`已结束` 只表示测试组结束，不代表断言通过；`无法判定` 与 `未运行` 分开记录。分片任务 `finished` 仅表示进程结束，不等同测试通过。
 
@@ -45,7 +47,7 @@
 | test_gettimeofday | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_mkdir | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_mmap | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_mount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均 `mount return: 0`；VFAT 标记可读 |
+| test_mount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均 `mount return: 0`；VFAT 标记可读。LA 本轮仅见 `Testing mount`，无返回值或断言输出 |
 | test_munmap | 通过 | 无法判定（测试组已结束，但无断言输出） | munmap return: 0 |
 | test_open | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_openat | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
@@ -53,7 +55,7 @@
 | test_read | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_sleep | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_times | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_umount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均报告卸载成功；额外检查确认卸载后 VFAT 标记不可见 |
+| test_umount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均报告卸载成功；额外检查确认卸载后 VFAT 标记不可见。LA 本轮仅见 `Testing umount`，无返回值或断言输出 |
 | test_uname | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_unlink | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_wait | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
@@ -82,7 +84,7 @@
 | test_gettimeofday | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_mkdir | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_mmap | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_mount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均 `mount return: 0`；VFAT 标记可读 |
+| test_mount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均 `mount return: 0`；VFAT 标记可读。LA 本轮仅见 `Testing mount`，无返回值或断言输出 |
 | test_munmap | 通过 | 无法判定（测试组已结束，但无断言输出） | munmap return: 0 |
 | test_open | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_openat | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
@@ -90,7 +92,7 @@
 | test_read | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_sleep | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_times | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_umount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均报告卸载成功；额外检查确认卸载后 VFAT 标记不可见 |
+| test_umount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均报告卸载成功；额外检查确认卸载后 VFAT 标记不可见。LA 本轮仅见 `Testing umount`，无返回值或断言输出 |
 | test_uname | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_unlink | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
 | test_wait | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
