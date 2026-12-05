@@ -87,5 +87,6 @@ platforms = ["riscv64gc-unknown-none-elf", "loongarch64-unknown-none-softfloat"]
 all-features = true
 
 [patch.crates-io]
+axfs-ng-vfs = { path = "vendor/axfs-ng-vfs-0.1.1" }
 axnet-ng = { path = "vendor/axnet-ng-0.3.0-preview.2" }
 axplat-loongarch64-qemu-virt = { path = "vendor/axplat-loongarch64-qemu-virt-0.3.1-pre.6" }

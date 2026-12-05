@@ -4,6 +4,7 @@
 - 本地范围：2026-12-04，RISC-V64 与 LoongArch64，musl/glibc 测试盘；QEMU 10.0.2、1 GiB、单核。LoongArch 竞赛测试直接以完成加载地址修正的 ELF 启动。LA 全量分片首轮因可用内存保护中止，4 并发续跑覆盖 961 个任务（773 个进程结束、188 个超时）；RV LTP 分片续跑覆盖 glibc 731 个（692 结束、39 超时）和 musl 453 个（412 结束、41 超时）。`finished` 仅表示进程结束，不代表测试通过；LTP 明细见下表。测试覆盖和环境说明见[本地测试结果清单](results.md)。
 - LA 定向复测：固定 Dev Container、QEMU 10.0.2、单核 1 GiB、公开盘 `pre-20250615`、修正后的竞赛 ELF，启用 `-snapshot`。`20261205-092051-238756` 的 14 个定向分片中，12 个进程结束、2 个超时；未覆盖 LA 全量。下文标为复测的项目使用新证据，其余保留原记录。
 - LA futex 复测：11 个定向探针在 LA、RV 均通过，覆盖相对超时、单调和实时时钟的绝对截止时间、参数错误、超时清队列、bitset/requeue 以及 robust mutex owner death（含 pending）。LA glibc 的 `pthread_condattr_setclock` 和 `pthread_robust_detach` 在小型私有镜像中静态、动态变体均报告 `Pass!`；完整公开 glibc 脚本未重跑。LA 公开 musl libctest 重跑确认 217 条 `Pass!`。串口日志：`target/la-diagnostics/glibc-probe/`。
+- LA 公开盘组合复测：VFAT 后端、LA 双盘启动和启动修复合用时，两种 libc 的 basic `test_mount` / `test_umount` 均成功，VFAT 标记在卸载后不可见；RV 定向结果相同。权限修复和 LA 启动修复合用时，LA 两种 libc 的 `access01` 各 199 个通过断言、0 失败。串口日志：VFAT 工作树 `target/la-vfat/la-composed-basic.log`，权限工作树 `target/la-access/{musl,glibc}.log`。
 - 本文件只记录本地逐项执行状态，不填写平台成绩或本地分值。性能测试行只说明是否有输出/组结束，不按性能公式计分。原始表未提供 glibc libctest 单项表格，因此不补造其逐项行。
 - 状态口径：`通过` 仅用于官方检查器断言或测试脚本明确报告 `success`/`Pass!`；`失败` 仅用于明确断言失败或日志 `fail`；`已结束` 只表示测试组结束，不代表断言通过；`无法判定` 与 `未运行` 分开记录。分片任务 `finished` 仅表示进程结束，不等同测试通过。
 
@@ -11,7 +12,7 @@
 
 | 测试点 | glibc-LA | glibc-RV | musl-LA | musl-RV |
 | --- | --- | --- | --- | --- |
-| basic | 启动 32 个用例；mount 失败，umount 未验证 | mount 断言失败；umount 因挂载前置失败未验证 | 启动 32 个用例；mount 失败，umount 未验证 | mount 断言失败；umount 因挂载前置失败未验证 |
+| basic | 复测 mount、umount 通过 | 复测 mount、umount 通过 | 复测 mount、umount 通过 | 复测 mount、umount 通过 |
 | busybox | 复测结束，55 条 success | 部分完成/存在无法判定项 | 复测结束，55 条 success | 逐项结果见下表；`kill 10` 无法判定 |
 | cyclictest | 四项通过 | 已运行；逐项状态见下表 | 四项失败：盘内 libc 的调度接口返回 ENOSYS | 已运行；逐项状态见下表 |
 | iozone | 缩小规模写读完成；未复测赛题四进程配置 | 已运行；逐项状态见下表 | 缩小规模写读完成；未复测赛题四进程配置 | 已运行；逐项状态见下表 |
@@ -44,7 +45,7 @@
 | test_gettimeofday | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_mkdir | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_mmap | 通过 | 已输出用例日志（未重跑官方检查器） |  |
-| test_mount | 失败（官方检查器断言未满足） | 失败（mount 返回 -19，期望 0） | RV 与 LA 均未满足挂载断言 |
+| test_mount | 通过 | 通过 | 两架构均显式报告 `mount return: 0` 和 `umount return: 0` |
 | test_munmap | 通过 | 已输出用例日志（未重跑官方检查器） | munmap return: 0 |
 | test_open | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_openat | 通过 | 已输出用例日志（未重跑官方检查器） |  |
@@ -52,7 +53,7 @@
 | test_read | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_sleep | 通过 | 通过 | LA 复测：sleep success. |
 | test_times | 通过 | 已输出用例日志（未重跑官方检查器） |  |
-| test_umount | 无法判定（挂载前置步骤失败，卸载未得到验证） | 无法判定（挂载前置步骤失败，卸载未验证） | RV 与 LA 均未见 umount 成功输出 |
+| test_umount | 通过 | 通过 | 两架构均显式报告 `umount success.`，卸载后 VFAT 标记不可见 |
 | test_uname | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_unlink | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_wait | 通过 | 已输出用例日志（未重跑官方检查器） |  |
@@ -81,7 +82,7 @@
 | test_gettimeofday | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_mkdir | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_mmap | 通过 | 已输出用例日志（未重跑官方检查器） |  |
-| test_mount | 失败（官方检查器断言未满足） | 失败（mount 返回 -19，期望 0） | RV 与 LA 均未满足挂载断言 |
+| test_mount | 通过 | 通过 | 两架构均显式报告 `mount return: 0` 和 `umount return: 0` |
 | test_munmap | 通过 | 已输出用例日志（未重跑官方检查器） | munmap return: 0 |
 | test_open | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_openat | 通过 | 已输出用例日志（未重跑官方检查器） |  |
@@ -89,7 +90,7 @@
 | test_read | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_sleep | 通过 | 通过 | LA 复测：sleep success. |
 | test_times | 通过 | 已输出用例日志（未重跑官方检查器） |  |
-| test_umount | 无法判定（挂载前置步骤失败，卸载未得到验证） | 无法判定（挂载前置步骤失败，卸载未验证） | RV 与 LA 均未见 umount 成功输出 |
+| test_umount | 通过 | 通过 | 两架构均显式报告 `umount success.`，卸载后 VFAT 标记不可见 |
 | test_uname | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_unlink | 通过 | 已输出用例日志（未重跑官方检查器） |  |
 | test_wait | 通过 | 已输出用例日志（未重跑官方检查器） |  |
@@ -688,7 +689,8 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | --- | --- | --- | --- |
 | 全量执行状态 | 部分运行；续跑 692/731 个分片进程结束、39 个超时 | 部分运行；续跑 451/571 个分片进程结束、120 个超时 | LA：首轮触发内存保护；RV/LA 的 `finished` 均仅表示进程结束，不代表测试通过 |
 | `open10` 定向复测 | 未重跑 | 通过 | 9 个通过断言，0 个失败 |
-| `fs_bind08.sh` 定向复测 | 未重跑 | 失败 | 3 个通过断言、26 个失败，主要涉及绑定挂载和传播 |
+| `access01` 定向复测 | 未重跑 | 通过 | 权限修复组合验证：199 个通过断言、0 个失败 |
+| `fs_bind08.sh` 定向复测 | 未重跑 | 通过 | 29 个通过断言、0 个失败；串口 `target/la-diagnostics/bind/glibc-fs_bind08-final.log` |
 
 ## ltp-musl
 
@@ -696,8 +698,8 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | --- | --- | --- | --- |
 | 全量执行状态 | 部分运行；续跑 412/453 个分片进程结束、41 个超时 | 部分运行；续跑 313/379 个分片进程结束、66 个超时 | LA：首轮触发内存保护；RV/LA 的 `finished` 均仅表示进程结束，不代表测试通过 |
 | `open10` 定向复测 | 未重跑 | 通过 | 9 个通过断言，0 个失败 |
-| `access01` 定向复测 | 未重跑 | 失败 | 150 个通过断言、49 个权限断言失败 |
-| `fs_bind08.sh` 定向复测 | 未重跑 | 失败 | 3 个通过断言、26 个失败，主要涉及绑定挂载和传播 |
+| `access01` 定向复测 | 未重跑 | 通过 | 权限修复组合验证：199 个通过断言、0 个失败 |
+| `fs_bind08.sh` 定向复测 | 未重跑 | 通过 | 29 个通过断言、0 个失败；串口 `target/la-diagnostics/bind/musl-fs_bind08-final.log` |
 
 ## lua-glibc
 

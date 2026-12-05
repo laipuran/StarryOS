@@ -1,84 +1,17 @@
-use alloc::{
-    string::String,
-    sync::{Arc, Weak},
-    vec,
-};
-use core::{
-    iter, mem,
-    sync::atomic::{AtomicU64, Ordering},
-    task::Context,
-};
+mod tree;
+
+use alloc::{string::String, sync::Arc, vec};
+use core::{iter, task::Context};
 
 use axpoll::{IoEvents, Pollable};
-use hashbrown::HashMap;
 use inherit_methods_macro::inherit_methods;
+pub use tree::{MountPropagation, Mountpoint};
 
 use crate::{
-    DirEntry, DirEntrySink, Filesystem, FilesystemOps, Metadata, MetadataUpdate, Mutex, MutexGuard,
-    NodeFlags, NodePermission, NodeType, OpenOptions, ReferenceKey, TypeMap, VfsError, VfsResult,
+    DirEntry, DirEntrySink, FilesystemOps, Metadata, MetadataUpdate, MutexGuard, NodeFlags,
+    NodePermission, NodeType, OpenOptions, TypeMap, VfsError, VfsResult,
     path::{DOT, DOTDOT, PathBuf},
 };
-
-#[derive(Debug)]
-pub struct Mountpoint {
-    /// Root dir entry in the mountpoint.
-    root: DirEntry,
-    /// Location in the parent mountpoint.
-    location: Option<Location>,
-    /// Children of the mountpoint.
-    children: Mutex<HashMap<ReferenceKey, Weak<Self>>>,
-    /// Device ID
-    device: u64,
-}
-
-impl Mountpoint {
-    pub fn new(fs: &Filesystem, location_in_parent: Option<Location>) -> Arc<Self> {
-        static DEVICE_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-        let root = fs.root_dir();
-        Arc::new(Self {
-            root,
-            location: location_in_parent,
-            children: Mutex::default(),
-            device: DEVICE_COUNTER.fetch_add(1, Ordering::Relaxed),
-        })
-    }
-
-    pub fn new_root(fs: &Filesystem) -> Arc<Self> {
-        Self::new(fs, None)
-    }
-
-    pub fn root_location(self: &Arc<Self>) -> Location {
-        Location::new(self.clone(), self.root.clone())
-    }
-
-    /// Returns the location in the parent mountpoint.
-    pub fn location(&self) -> Option<Location> {
-        self.location.clone()
-    }
-
-    pub fn is_root(&self) -> bool {
-        self.location.is_none()
-    }
-
-    /// Returns the effective mountpoint.
-    ///
-    /// For example, first `mount /dev/sda1 /mnt` and then `mount /dev/sda2
-    /// /mnt`. After the second mount is completed, the content of the first
-    /// mount will be overridden (root mount -> mnt1 -> mnt2). We need to
-    /// return `mnt2` for `mnt1.effective_mountpoint()`.
-    pub(crate) fn effective_mountpoint(self: &Arc<Self>) -> Arc<Mountpoint> {
-        let mut mountpoint = self.clone();
-        while let Some(mount) = mountpoint.root.as_dir().unwrap().mountpoint() {
-            mountpoint = mount;
-        }
-        mountpoint
-    }
-
-    pub fn device(self: &Arc<Self>) -> u64 {
-        self.device
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct Location {
@@ -104,8 +37,6 @@ impl Location {
     pub fn is_dir(&self) -> bool;
 
     pub fn node_type(&self) -> NodeType;
-
-    pub fn is_root_of_mount(&self) -> bool;
 
     pub fn read_link(&self) -> VfsResult<String>;
 
@@ -133,9 +64,13 @@ impl Location {
         &self.entry
     }
 
+    pub fn is_root_of_mount(&self) -> bool {
+        self.entry.ptr_eq(&self.mountpoint.root)
+    }
+
     pub fn name(&self) -> &str {
         if self.is_root_of_mount() {
-            self.mountpoint.location.as_ref().map_or("", Location::name)
+            self.mountpoint.attachment_name()
         } else {
             self.entry.name()
         }
@@ -149,7 +84,7 @@ impl Location {
     }
 
     pub fn is_root(&self) -> bool {
-        self.mountpoint.is_root() && self.entry.is_root_of_mount()
+        self.mountpoint.is_root() && self.is_root_of_mount()
     }
 
     pub fn check_is_dir(&self) -> VfsResult<()> {
@@ -170,11 +105,13 @@ impl Location {
         let mut components = vec![];
         let mut cur = self.clone();
         loop {
-            cur.entry.collect_absolute_path(&mut components);
-            cur = match cur.mountpoint.location() {
-                Some(loc) => loc,
-                None => break,
+            if !cur.name().is_empty() {
+                components.push(String::from(cur.name()));
             }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
         }
         Ok(iter::once("/")
             .chain(components.iter().map(String::as_str).rev())
@@ -186,17 +123,14 @@ impl Location {
     }
 
     pub fn is_mountpoint(&self) -> bool {
-        self.entry.as_dir().is_ok_and(|it| it.is_mountpoint())
+        self.mountpoint.child(&self.entry).is_some()
     }
 
-    /// See [`Mountpoint::effective_mountpoint`].
-    fn resolve_mountpoint(self) -> Self {
-        let Some(mountpoint) = self.entry.as_dir().ok().and_then(|it| it.mountpoint()) else {
-            return self;
-        };
-        let mountpoint = mountpoint.effective_mountpoint();
-        let entry = mountpoint.root.clone();
-        Self::new(mountpoint, entry)
+    fn resolve_mountpoint(mut self) -> Self {
+        while let Some(child) = self.mountpoint.child(&self.entry) {
+            self = child.root_location();
+        }
+        self
     }
 
     pub fn lookup_no_follow(&self, name: &str) -> VfsResult<Self> {
@@ -236,8 +170,18 @@ impl Location {
         if !Arc::ptr_eq(&self.mountpoint, &dst_dir.mountpoint) {
             return Err(VfsError::CrossesDevices);
         }
-        if !self.ptr_eq(dst_dir) && self.entry.is_ancestor_of(&dst_dir.entry)? {
+        let src = self.entry.as_dir()?.lookup(src_name)?;
+        if src.is_ancestor_of(&dst_dir.entry)? {
             return Err(VfsError::InvalidInput);
+        }
+        if self.backing_tree_busy(&src)
+            || dst_dir
+                .entry
+                .as_dir()?
+                .lookup(dst_name)
+                .is_ok_and(|dst| dst_dir.backing_tree_busy(&dst))
+        {
+            return Err(VfsError::ResourceBusy);
         }
         self.entry
             .as_dir()?
@@ -245,7 +189,11 @@ impl Location {
     }
 
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        self.entry.as_dir()?.unlink(name, is_dir)
+        let dir = self.entry.as_dir()?;
+        if self.backing_tree_busy(&dir.lookup(name)?) {
+            return Err(VfsError::ResourceBusy);
+        }
+        dir.unlink(name, is_dir)
     }
 
     pub fn open_file(&self, name: &str, options: &OpenOptions) -> VfsResult<Location> {
@@ -257,48 +205,6 @@ impl Location {
 
     pub fn read_dir(&self, offset: u64, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         self.entry.as_dir()?.read_dir(offset, sink)
-    }
-
-    pub fn mount(&self, fs: &Filesystem) -> VfsResult<Arc<Mountpoint>> {
-        let mut mountpoint = self.entry.as_dir()?.mountpoint.lock();
-        if mountpoint.is_some() {
-            return Err(VfsError::ResourceBusy);
-        }
-        let result = Mountpoint::new(fs, Some(self.clone()));
-        *mountpoint = Some(result.clone());
-        self.mountpoint
-            .children
-            .lock()
-            .insert(self.entry.key(), Arc::downgrade(&result));
-        Ok(result)
-    }
-
-    pub fn unmount(&self) -> VfsResult<()> {
-        if !self.is_root_of_mount() {
-            return Err(VfsError::InvalidInput);
-        }
-        if !self.mountpoint.children.lock().is_empty() {
-            return Err(VfsError::ResourceBusy);
-        }
-        assert!(self.entry.ptr_eq(&self.mountpoint.root));
-        self.entry.as_dir()?.forget();
-        if let Some(parent_loc) = &self.mountpoint.location {
-            *parent_loc.entry.as_dir()?.mountpoint.lock() = None;
-        }
-        Ok(())
-    }
-
-    pub fn unmount_all(&self) -> VfsResult<()> {
-        if !self.is_root_of_mount() {
-            return Err(VfsError::InvalidInput);
-        }
-        let children = mem::take(&mut *self.mountpoint.children.lock());
-        for (_, child) in children {
-            if let Some(child) = child.upgrade() {
-                child.root_location().unmount_all()?;
-            }
-        }
-        self.unmount()
     }
 }
 

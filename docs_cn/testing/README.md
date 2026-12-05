@@ -13,7 +13,7 @@ sh scripts/fetch-test-images.sh       # 下载两架构；也可显式选 rv 或
 
 脚本使用赛题链接所指仓库的 [pre-20250615 公开发布](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615)，校验压缩文件后在 `testdata/` 解包。两张盘的逻辑大小各 4 GiB，Git 忽略 `.img` 文件。公开盘适合本地回归；线上评测使用平台自己的镜像。
 
-运行前先准备对应架构的测试盘。`just run` 启动本地内核镜像并进入 BusyBox 交互 shell；`just test` 启动同一镜像并执行测试盘中的用例。RV 使用 flat binary 和 VirtIO MMIO 驱动，以匹配 QEMU 装载地址与设备总线；`make all` 仍生成评测所需 ELF：
+运行前先准备对应架构的测试盘。`just run` 启动本地竞赛 ELF 并进入 BusyBox 交互 shell；`just test` 直接加载 ELF 执行测试盘中的用例。RV 使用 VirtIO MMIO，LA 使用 VirtIO PCI；`make all` 同样只生成竞赛 ELF：
 
 ```sh
 just run rv

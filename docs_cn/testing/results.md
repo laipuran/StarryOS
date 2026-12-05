@@ -15,7 +15,7 @@
 
 | 脚本 | RV 状态 | LA 状态 | 当前发现的问题／结论 |
 |---|---|---|---|
-| `basic_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] musl/glibc 均启动 32 个用例并输出组结束标记 | LA 两组 `mount` 都返回 `-19`，因此 `umount` 未获验证；有 robust-list `BadAddress` 日志。 |
+| `basic_testcode.sh` | [x] 双 libc 的挂载和卸载通过 | [x] 双 libc 的挂载和卸载通过 | 含 VFAT 后端和 LA 启动修复的组合：真实分区标记挂载后可读、卸载后不可见；未重跑其余 basic 的官方检查器。 |
 | `busybox_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] musl/glibc 都结束，各有 55 条 `success` | RV glibc 有 robust-list `BadAddress` 日志但无对应 `FAIL`。 |
 | `cyclictest_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] glibc 四项通过；musl 四项因测试盘调度接口失败 | 两组都正常结束并停止了 hackbench；musl 失败原因见下文。 |
 | `iozone_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 两种 libc 的缩小规模写读检查均完成并输出数据 | LA 未复测赛题四进程配置，不推断完整吞吐结果。 |
@@ -23,7 +23,7 @@
 | `libcbench_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
 | `libctest_testcode.sh` | [x] musl 未见 `FAIL`；glibc 有 45 条失败、24 个不同样例 | [x] musl 217 项通过；glibc 143 项已启动、30 次失败，整组超时 | glibc 的 Locale/宽字符、stdio、正则、pthread 等问题仍存在，见下文。 |
 | `lmbench_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 两种 libc 的 `lat_syscall` 默认自动标定在缩小规模检查中超时 | 显式固定标定参数时能输出 `null` 和 `read` 测量；原组未验证。 |
-| `ltp_testcode.sh` | [x] 部分运行至 `cgroup_fj_proc` 后达到 30 分钟上限 | [x] 两种 libc 的 `open10` 通过；`access01`、`fs_bind08.sh` 已到达实际断言 | RV 有 `TFAIL` 65、`TBROK` 24、`TCONF` 61；两架构仍仅有部分覆盖。 |
+| `ltp_testcode.sh` | [x] 部分运行至 `cgroup_fj_proc` 后达到 30 分钟上限 | [x] 两种 libc 的 `open10`、`access01`、`fs_bind08.sh` 定向通过 | RV 有 `TFAIL` 65、`TBROK` 24、`TCONF` 61；两架构仍仅有部分覆盖。 |
 | `lua_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
 | `netperf_testcode.sh` | [x] musl/glibc 的测试段均报告 success | [x] glibc 五项通过；musl 四项通过，`TCP_CRR` 超时 | `enable_enobufs` 在 RV 及 LA 日志中仍有 errno 92 提示；不能据此判定 `TCP_CRR` 的根因。 |
 | `unixbench_testcode.sh` | [x] musl 遇到 `sort.src` 缺失、`Bad wait status: 0xfc00` 后超时；glibc 未运行 | [x] 过滤器 rc=0 | RV 结果不完整；LA 过滤器正常结束，但没有保存各项基准断言的独立统计。 |
@@ -80,8 +80,8 @@ RV LTP 过滤结果不完整：到外层 30 分钟上限时运行至 `cgroup_fj_
 
 ### LA
 
-- **测试盘：**musl `cyclictest` 报 `unable to get scheduler parameters`。盘内 `libc.so` 的 `sched_getscheduler`、`sched_getparam`、`sched_setscheduler` 直接返回 `ENOSYS`；串口 syscall 跟踪未出现这三个调用。下一步用修正该接口的测试盘复测，不用内核绕过用户态报错。
-- **glibc `libctest`：**公开盘定向运行 55 秒，启动 143 项、完成 142 项，其中 112 条 `Pass!`、30 条 `FAIL`；动态 `string_memmem` 未结束。还需排查 locale 和宽字符（`clocale_mbfuncs`、`mbc`、`fgetwc_buffering`）、stdio 和转换（`fscanf`、`fwscanf`、`setvbuf_unget`）、正则（`fnmatch`、`regex_ere_backref`、`regex_escaped_high_byte`）、`pthread_cancel_points`、`sem_init`、`daemon_failure` 和 `dn_expand_*`。动态 `pthread_cancel` 缺少 `libgcc_s.so.1`；用工具链对应库补齐的私有镜像报告 `Pass!`，公开盘未改动。`pthread_robust_detach` 已能通过，但仍需单独追踪部分进程退出时的 robust-list `BadAddress`。
-- **挂载与权限：**`basic` 的 `test_mount` 返回 `-19`，`test_umount` 挂载前置步骤失败。LTP `fs_bind08.sh` 在两种 libc 均进入并完成断言（3 通过、26 失败），失败集中在 bind mount、传播与卸载；musl `access01` 记录 150 通过、49 失败。下一步复测公共 VFS 的 VFAT、绑定挂载/传播和权限检查，不把这些结果记为架构启动失败。
+- **测试盘：**musl `cyclictest` 报 `unable to get scheduler parameters`。盘内 `libc.so` 和容器交叉工具链的 `sched_getscheduler`、`sched_getparam`、`sched_setscheduler` 直接返回 `ENOSYS`；串口跟踪没有这三个系统调用。上游 musl 的对应接口同样是 stub，需重建兼容 Linux 调度 syscall 的 `cyclictest` 测试制品再复测，不用内核绕过用户态报错。
+- **glibc `libctest`：**公开盘定向运行 55 秒，启动 143 项、完成 142 项，其中 112 条 `Pass!`、30 条 `FAIL`；动态 `string_memmem` 未结束。私有镜像在 `/usr/lib64/locale` 提供 C.UTF-8 后，`mbc` 两变体和动态 `fgetwc_buffering` 通过，静态 `fgetwc_buffering` 仍段错误；动态 `pthread_cancel` 在补入对应 `libgcc_s.so.1` 后通过。`pthread_cancel_points` 的非阻塞 join、`strftime`、`regex_ere_backref` 和 `dn_expand_*` 的同类断言已在原生 Linux glibc 对照中复现，不按 LA syscall 失败处理。`clocale_mbfuncs`、stdio、转换和剩余断言需补测；`pthread_robust_detach` 已能通过，但部分退出仍有 robust-list `BadAddress`。
+- **剩余绑定挂载覆盖：**定向 `fs_bind08.sh` 双 libc 均通过。musl 的 `fs_bind01`–`07`、`11` 和 glibc 的 `fs_bind01` 也获得通过断言；musl `fs_bind09.sh` 单独运行仍在核心断言前超时，其他传播组合与 namespace 用例未全量验证。
 - **LTP 覆盖：**两种 libc 的 `open10` 均有 9 个通过断言；全量 LTP 未重跑。历史上 `cgroup_fj_common.sh` 缺少 `tst_run`，`ar01` 缺少 `ar`，`binfmt_misc01/02` 缺少相应驱动，仍需分开核实。LTP 判定以 `TPASS`/`TFAIL` 等断言为准，不以分片进程退出码代替。
 - **netperf musl：**原脚本的 `TCP_CRR` 未在 55 秒内报告结束；同组四项及 glibc 全组均成功。`TCP_CRR` 单独运行（定时 1 秒、定量 10 次）均成功；另在诊断脚本中让 netserver 先启动，再运行原顺序的五项，两轮均结束。尚未验证原脚本的超时根因，不把这两轮计为原脚本通过。

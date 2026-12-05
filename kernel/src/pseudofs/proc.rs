@@ -9,10 +9,12 @@ use alloc::{
 };
 use core::{
     ffi::CStr,
+    fmt::Write,
     iter,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use axfs::FS_CONTEXT;
 use axfs_ng_vfs::{Filesystem, NodeType, VfsError, VfsResult};
 use axtask::{AxTaskRef, WeakAxTaskRef, current};
 use indoc::indoc;
@@ -26,6 +28,30 @@ use crate::{
     },
     task::{AsThread, TaskStat, get_task, tasks},
 };
+
+fn proc_mounts() -> VfsResult<String> {
+    fn append_field(out: &mut String, field: &str) {
+        for c in field.chars() {
+            match c {
+                ' ' => out.push_str("\\040"),
+                '\t' => out.push_str("\\011"),
+                '\n' => out.push_str("\\012"),
+                '\\' => out.push_str("\\134"),
+                _ => out.push(c),
+            }
+        }
+    }
+
+    let mounts = FS_CONTEXT.lock().root_dir().mountpoint().mounts();
+    let mut out = String::new();
+    for root in mounts {
+        append_field(&mut out, root.mountpoint().source());
+        out.push(' ');
+        append_field(&mut out, root.absolute_path()?.as_str());
+        let _ = writeln!(out, " {} rw 0 0", root.filesystem().name());
+    }
+    Ok(out)
+}
 
 const DUMMY_MEMINFO: &str = indoc! {"
     MemTotal:       32536204 kB
@@ -258,10 +284,7 @@ impl SimpleDirOps for ThreadDir {
                 "})
             })
             .into(),
-            "mounts" => SimpleFile::new_regular(fs, move || {
-                Ok("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
-            })
-            .into(),
+            "mounts" => SimpleFile::new_regular(fs, proc_mounts).into(),
             "cmdline" => SimpleFile::new_regular(fs, move || {
                 let cmdline = task.as_thread().proc_data.cmdline.read();
                 let mut buf = Vec::new();
@@ -362,12 +385,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         "version",
         SimpleFile::new_regular(fs.clone(), || Ok("Linux version 0.1.0 (StarryOS) #1\n")),
     );
-    root.add(
-        "mounts",
-        SimpleFile::new_regular(fs.clone(), || {
-            Ok("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
-        }),
-    );
+    root.add("mounts", SimpleFile::new_regular(fs.clone(), proc_mounts));
     root.add(
         "meminfo",
         SimpleFile::new_regular(fs.clone(), || Ok(DUMMY_MEMINFO)),
