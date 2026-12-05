@@ -146,7 +146,7 @@ fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
             }
             Arc::new(File::new_with_noatime(file, flags & O_NOATIME != 0))
         }
-        OpenResult::Dir(dir) => Arc::new(Directory::new(dir)),
+        OpenResult::Dir(dir) => Arc::new(Directory::new(dir, flags & O_PATH != 0)),
     };
     if flags & O_NONBLOCK != 0 {
         f.set_nonblocking(true)?;

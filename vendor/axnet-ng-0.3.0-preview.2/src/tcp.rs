@@ -18,7 +18,7 @@ use smoltcp::{
 
 use crate::{
     LISTEN_TABLE, RecvFlags, RecvOptions, SOCKET_SET, SendOptions, Shutdown, Socket, SocketAddrEx,
-    SocketOps,
+    SocketOps, check_local_ip,
     consts::{TCP_RX_BUF_LEN, TCP_TX_BUF_LEN},
     general::GeneralOptions,
     get_service,
@@ -213,6 +213,9 @@ impl Configurable for TcpSocket {
 impl SocketOps for TcpSocket {
     fn bind(&self, local_addr: SocketAddrEx) -> AxResult {
         let mut local_addr = local_addr.into_ip()?;
+        if !local_addr.ip().is_unspecified() {
+            check_local_ip(local_addr.ip().into())?;
+        }
         self.state
             .lock(State::Idle)
             .map_err(|_| ax_err_type!(InvalidInput, "already bound"))?

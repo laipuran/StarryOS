@@ -4,8 +4,8 @@
 
 - 内核源码：`4e229923`，Rust `nightly-2025-05-20`。
 - 测试盘：[pre-20250615](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615) 的 RV / LA EXT4 镜像，见[下载与运行说明](README.md)。
-- 验证日期：2026-12-04。固定 Dev Container 内使用 QEMU 10.0.2、1 GiB、单核、VirtIO PCI 网卡和块设备、`-snapshot`。
-- 矩阵在临时构建副本中为 init 加了本地用例列表入口，串行调用测试盘原始程序；内核实现与测试盘未修改。过滤入口为 `just test <rv|la> <testcode过滤器>`，单个过滤组最长运行 30 分钟。
+- 全量验证日期：2026-12-04。固定 Dev Container 内使用 QEMU 10.0.2、1 GiB、单核、VirtIO PCI 网卡和块设备、`-snapshot`。代表用例定向回归日期：2026-12-05；使用相同容器、QEMU 与资源配置，并设置 `SNAPSHOT=y`。
+- 2026-12-04 全量/分片基线矩阵在临时构建副本中为 init 加了本地用例列表入口，串行调用测试盘原始程序；该轮未修改内核实现与测试盘。2026-12-05 定向复测使用本工作树内核和 `-snapshot` 测试盘。过滤入口为 `just test <rv|la> <testcode过滤器>`，单个过滤组最长运行 30 分钟。
 - 本页维护当前仍需处理的测试发现和覆盖缺口；失败项经验证修复后从清单移除。
 
 ## RV / LA 测试脚本 checklist
@@ -22,7 +22,7 @@
 | `libcbench_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
 | `libctest_testcode.sh` | [x] musl 未见 `FAIL`；glibc 有 45 条失败、24 个不同样例 | [x] 30 分钟超时；musl 217 个已启动、110 个样例段错误；glibc 17 个已启动、观察到 6 个失败 | Locale/宽字符、stdio/转换、正则、pthread/futex、DNS 展开及 daemon errno；详见下方失败分类。 |
 | `lmbench_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 在 musl `latency measurements` 阶段达到 30 分钟上限 | LA 后续 libc 阶段及完整结果未确认。 |
-| `ltp_testcode.sh` | [x] 部分运行至 `cgroup_fj_proc` 后达到 30 分钟上限 | [x] musl 前段启动 106 个 case 后达到 30 分钟上限 | RV 有 `TFAIL` 65、`TBROK` 24、`TCONF` 61；LA 105 个 case 状态行中 97 个为 139，并有 `/proc/1258/stat` 缺失错误。均为部分结果。 |
+| `ltp_testcode.sh` | [x] 原全量运行至 `cgroup_fj_proc` 后达到 30 分钟上限；2026-12-05 已定向复测代表用例，逐项结果见[本地测试结果](local-test-results.md#ltp-glibc) | [x] musl 前段启动 106 个 case 后达到 30 分钟上限 | RV 原全量日志有 `TFAIL` 65、`TBROK` 24、`TCONF` 61；LA 105 个 case 状态行中 97 个为 139，并有 `/proc/1258/stat` 缺失错误。均为部分结果。 |
 | `lua_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
 | `netperf_testcode.sh` | [x] musl/glibc 的测试段均报告 success | [x] 过滤器 rc=0 | RV 有 `enable_enobufs` 失败提示（errno 92 / `getprotobyname`）及不支持的 ioctl 日志，但各 netperf 测试段报告 success。 |
 | `unixbench_testcode.sh` | [x] musl 遇到 `sort.src` 缺失、`Bad wait status: 0xfc00` 后超时；glibc 未运行 | [x] 过滤器 rc=0 | RV 结果不完整；LA 过滤器正常结束，但没有保存各项基准断言的独立统计。 |
@@ -68,15 +68,16 @@
 
 **下一步排查：**先确认测试环境提供 UTF-8 locale，再复查 locale/宽字符类结果；对 pthread/futex 用例分别核查 robust-list、取消、条件变量和 futex 错误路径；针对 `daemon_failure` 对照 fd 资源耗尽时应返回的 errno。
 
-RV LTP 过滤结果不完整：到外层 30 分钟上限时运行至 `cgroup_fj_proc`。当时已记录 107 个用例相关输出条目：`TPASS` 246、`TFAIL` 65、`TBROK` 24、`TCONF` 61；`access01` 和 `alarm03` 还分别出现用例内部超时。有 `TFAIL` 的样例为 `accept03`, `access01`, `bind01`, `bind02`, `bpf_map01`, `bpf_prog03`, `capget01`, `capget02`, `capset01`, `capset03`, `capset04`。
+RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟上限时运行至 `cgroup_fj_proc`，当时记录 107 个用例相关输出条目：`TPASS` 246、`TFAIL` 65、`TBROK` 24、`TCONF` 61；`access01` 和 `alarm03` 还分别出现用例内部超时。2026-12-05 在固定 Dev Container、`MEM=1G SMP=1 SNAPSHOT=y` 下定向复测了权限、socket、capability 代表用例和 `faccessat2` 边界用例；修复前后的逐 ABI 断言、errno、内核日志及退出状态记录在[本地测试结果](local-test-results.md#ltp-glibc)。这些复测已验证并清除了 `access01`、`accept03`、`bind01`、`capget01` 的原断言失败；musl `access01` 的一次内部超时仍未归因，详见本地记录。
 
-- `access01`：权限检查断言失败并出现内部超时。
-- `accept03`、`bind01`、`bind02`：socket/文件描述符 errno 或 bind 行为与预期不同；`bind04/05` 还因 UNIX socket 路径问题报告 `TBROK`。
+原全量失败样例中仍待定向确认的有 `bind02`、`bpf_map01`、`bpf_prog03`、`capget02`、`capset01`、`capset03`、`capset04`。
+
+- `bind02`：socket 地址绑定行为仍待复现；`bind04/05` 还因 UNIX socket 路径问题报告 `TBROK`。
 - `bpf_map01`、`bpf_prog03`：分别涉及 map 查询结果和无效程序验证；部分 BPF 测试受缺失接口或 `/proc/sys/kernel/tainted` 影响。
-- `capget01/02`、`capset01/03/04`：涉及 capability 版本、PID errno 与权限检查。
+- `capget02`、`capset01/03/04`：涉及 capability 版本、PID errno 与权限检查。
 - `adjtimex01/02/03` 因 `ENOSYS` 中断；`access04`、`acct01` 的准备过程受 ext2 镜像空间限制影响。另有无法读取 kernel config、缺少工具或功能的 `TCONF`，应与断言失败区分。
 
-**下一步排查：**用 `just test rv ltp:<用例>` 分别复现代表性权限、socket、BPF 和 capability 用例；先区分断言失败与缺工具、kernel config、镜像空间等测试环境中断，再恢复未覆盖的后续 case。
+**下一步排查：**用 `just test rv ltp:<用例>` 定向复现剩余的 `bind02`、BPF 和 capability 用例；先区分断言失败与缺工具、kernel config、镜像空间等测试环境中断，再恢复未覆盖的后续 case。
 
 ### LA
 

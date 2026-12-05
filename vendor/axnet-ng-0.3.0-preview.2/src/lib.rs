@@ -40,9 +40,10 @@ mod wrapper;
 
 use alloc::{borrow::ToOwned, boxed::Box};
 
+use axerrno::{AxError, AxResult, LinuxError};
 use axdriver::{AxDeviceContainer, prelude::*};
 use axsync::Mutex;
-use smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{EthernetAddress, IpAddress, Ipv4Address, Ipv4Cidr};
 use spin::{Lazy, Once};
 
 pub use self::socket::*;
@@ -65,6 +66,19 @@ fn get_service() -> axsync::MutexGuard<'static, Service> {
         .get()
         .expect("Network service not initialized")
         .lock()
+}
+
+pub(crate) fn check_local_ip(addr: IpAddress) -> AxResult<()> {
+    if get_service()
+        .iface
+        .ip_addrs()
+        .iter()
+        .any(|cidr| cidr.address() == addr)
+    {
+        Ok(())
+    } else {
+        Err(AxError::from(LinuxError::EADDRNOTAVAIL))
+    }
 }
 
 /// Initializes the network subsystem by NIC devices.

@@ -1,7 +1,8 @@
 # 2026 年操作系统设计赛中西部与华南区域赛（内核实现赛道）本地测试状态
 
 - 模板来源：[希冀平台初赛评测页](https://course.educg.net//pages/contest/contest_submit.jsp?contestID=z0ZUSt-KKQQ&my=false&contestCID=0#contestSubAn)；保留其测试点名称、分组和逐项表格结构。
-- 本地范围：2026-12-04，RISC-V64 与 LoongArch64，musl/glibc 测试盘；QEMU 10.0.2、1 GiB、单核。LoongArch 竞赛测试直接以完成加载地址修正的 ELF 启动。LA 全量分片首轮因可用内存保护中止，4 并发续跑覆盖 961 个任务（773 个进程结束、188 个超时）；RV LTP 分片续跑覆盖 glibc 731 个（692 结束、39 超时）和 musl 453 个（412 结束、41 超时）。`finished` 仅表示进程结束，不代表测试通过；LTP 明细见下表。测试覆盖和环境说明见[本地测试结果清单](results.md)。
+- 全量与分片基线：2026-12-04，RISC-V64 与 LoongArch64，musl/glibc 测试盘；QEMU 10.0.2、1 GiB、单核。LoongArch 竞赛测试直接以完成加载地址修正的 ELF 启动。LA 全量分片首轮因可用内存保护中止，4 并发续跑覆盖 961 个任务（773 个进程结束、188 个超时）；RV LTP 分片续跑覆盖 glibc 731 个（692 结束、39 超时）和 musl 453 个（412 结束、41 超时）。2026-12-05 在固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`SNAPSHOT=y` 下补跑 RV LTP 代表用例及 `faccessat2` 边界用例，逐项结果见下表。`finished` 仅表示进程结束，不代表测试通过；全量覆盖和环境说明见[本地测试结果清单](results.md)。
+- 2026-12-05 RV 定向命令：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:accept03 ltp:bind01 ltp:capget01`；补充边界回归：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:faccessat201 ltp:faccessat202`。每个过滤用例分别运行 musl 与 glibc。
 - 本文件只记录本地逐项执行状态，不填写平台成绩或本地分值。性能测试行只说明是否有输出/组结束，不按性能公式计分。原始表未提供 glibc libctest 单项表格，因此不补造其逐项行。
 - 状态口径：`通过` 仅用于官方检查器断言或测试脚本明确报告 `success`/`Pass!`；`失败` 仅用于明确断言失败或日志 `fail`；`已结束` 只表示测试组结束，不代表断言通过；`无法判定` 与 `未运行` 分开记录。分片任务 `finished` 仅表示进程结束，不等同测试通过。
 
@@ -17,7 +18,7 @@
 | libcbench | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 |
 | libctest | 部分运行；有明确 FAIL，后续超时；无原始 glibc 逐项表 | 有明确 FAIL 记录；见 libctest-glibc RV 日志 | 测试组已结束；存在明确 FAIL | 部分完成/存在无法判定项 |
 | lmbench | 已启动但测试组超时 | 已运行；逐项状态见下表 | 已启动但测试组超时 | 已运行；逐项状态见下表 |
-| ltp | 续跑 571 个分片：451 个进程结束、120 个超时；首轮触发内存保护 | 续跑 731 个分片：692 个进程结束、39 个超时 | 续跑 379 个分片：313 个进程结束、66 个超时；首轮触发内存保护 | 续跑 453 个分片：412 个进程结束、41 个超时 |
+| ltp | 续跑 571 个分片：451 个进程结束、120 个超时；首轮触发内存保护 | 续跑 731 个分片：692 个进程结束、39 个超时；另有 12-05 定向结果见下表 | 续跑 379 个分片：313 个进程结束、66 个超时；首轮触发内存保护 | 续跑 453 个分片：412 个进程结束、41 个超时；另有 12-05 定向结果见下表 |
 | lua | 逐项日志均报告通过 | 逐项日志均报告通过 | 逐项日志均报告通过 | 逐项日志均报告通过 |
 | netperf | `enable_enobufs` 初始化失败提示；各测试段均报告 success | 已运行；逐项状态见下表 | `enable_enobufs` 初始化失败提示；各测试段均报告 success | 已运行；逐项状态见下表 |
 
@@ -683,12 +684,24 @@ LA：本次 ELF 运行中各测量子进程均报告 `Segmentation fault`；组�
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
 | 全量执行状态 | 部分运行；续跑 692/731 个分片进程结束、39 个超时 | 部分运行；续跑 451/571 个分片进程结束、120 个超时 | LA：首轮触发内存保护；RV/LA 的 `finished` 均仅表示进程结束，不代表测试通过 |
+| `access01` 定向回归 | 修复前 150 pass、49 fail、状态码 1；修复后 199 pass、0 fail、状态码 0 | 未运行 | 基线中 root 访问权限允许的文件错误返回 `EACCES (13)`，nobody 对缺少目录搜索权限的路径访问却成功；修复后拒绝项为预期 `EACCES (13)`。无 panic 或用例相关内核错误 |
+| `accept03` 定向回归 | 修复前 20 pass、2 fail、1 skip、状态码 1；修复后 22 pass、1 skip、状态码 0 | 未运行 | 基线 O_PATH/open_tree fd 的 `accept()` 错误返回 `ENOTSOCK (88)`，预期 `EBADF (9)`；修复后两者均为 `EBADF (9)`，普通非 socket fd 为 `ENOTSOCK (88)`。`memfd_secret` 因 `ENOSYS (38)` 跳过；日志含 `Invalid syscall number: 18446744073709551615` 和 `TCONF: ENOSYS (38)`，无 panic |
+| `bind01` 定向回归 | 修复前 6 pass、1 fail、状态码 1；修复后 7 pass、0 fail、状态码 0 | 未运行 | 基线绑定非本地地址成功，预期 `EADDRNOTAVAIL (99)`；修复后相关 errno 断言覆盖 `EINVAL (22)`、`ENOTSOCK (88)`、`EAFNOSUPPORT (97)`、`EADDRNOTAVAIL (99)`、`EBADF (9)`、`ENOTDIR (20)`。只见启动期 `No vsock device found!` 警告，无 panic |
+| `capget01` 定向回归 | 修复前 3 pass、3 fail、状态码 1；修复后 6 pass、0 fail、状态码 0 | 未运行 | 基线 capget v1/v2 返回 `EINVAL (22)`，丢弃后 `CAP_NET_RAW` 仍出现在有效集合；修复后 v1/v2/v3 均通过且 `CAP_NET_RAW` 已从有效集合移除。无用例相关内核错误或 panic |
+| `faccessat201` 定向回归 | 通过（7 pass、0 fail；LTP 状态码 0） | 未运行 | `flags=0`、`AT_EACCESS (512)`、`AT_SYMLINK_NOFOLLOW (256)` 的路径检查断言均通过；无 panic |
+| `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 未运行 | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
 
 ## ltp-musl
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
 | 全量执行状态 | 部分运行；续跑 412/453 个分片进程结束、41 个超时 | 部分运行；续跑 313/379 个分片进程结束、66 个超时 | LA：首轮触发内存保护；RV/LA 的 `finished` 均仅表示进程结束，不代表测试通过 |
+| `access01` 定向回归 | 修复前 150 pass、49 fail、状态码 1；修复后 199 pass、0 fail、状态码 0 | 未运行 | 基线中 root 访问权限允许的文件错误返回 `EACCES (13)`，nobody 对缺少目录搜索权限的路径访问却成功；修复后拒绝项为预期 `EACCES (13)`。另一次运行在 79 pass 后记录 `Test timeouted, sending SIGKILL!`、`TBROK: Test killed! (timeout?)`，1 `TBROK`、状态码 2；隔离复跑和本轮回归通过。超时原因未确认，日志未见 panic 或内核故障 |
+| `accept03` 定向回归 | 修复前 20 pass、2 fail、1 skip、状态码 1；修复后 22 pass、1 skip、状态码 0 | 未运行 | 基线 O_PATH/open_tree fd 的 `accept()` 错误返回 `ENOTSOCK (88)`，预期 `EBADF (9)`；修复后两者均为 `EBADF (9)`，普通非 socket fd 为 `ENOTSOCK (88)`。`memfd_secret` 因 `ENOSYS (38)` 跳过；日志含 `Invalid syscall number: 18446744073709551615` 和 `TCONF: ENOSYS (38)`，无 panic |
+| `bind01` 定向回归 | 修复前 6 pass、1 fail、状态码 1；修复后 7 pass、0 fail、状态码 0 | 未运行 | 基线绑定非本地地址成功，预期 `EADDRNOTAVAIL (99)`；修复后相关 errno 断言覆盖 `EINVAL (22)`、`ENOTSOCK (88)`、`EAFNOSUPPORT (97)`、`EADDRNOTAVAIL (99)`、`EBADF (9)`、`ENOTDIR (20)`。只见启动期 `No vsock device found!` 警告，无 panic |
+| `capget01` 定向回归 | 修复前 3 pass、3 fail、状态码 1；修复后 6 pass、0 fail、状态码 0 | 未运行 | 基线 capget v1/v2 返回 `EINVAL (22)`，丢弃后 `CAP_NET_RAW` 仍出现在有效集合；修复后 v1/v2/v3 均通过且 `CAP_NET_RAW` 已从有效集合移除。无用例相关内核错误或 panic |
+| `faccessat201` 定向回归 | 通过（7 pass、0 fail；LTP 状态码 0） | 未运行 | `flags=0`、`AT_EACCESS (512)`、`AT_SYMLINK_NOFOLLOW (256)` 的路径检查断言均通过；无 panic |
+| `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 未运行 | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
 
 ## lua-glibc
 

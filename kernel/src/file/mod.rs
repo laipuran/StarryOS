@@ -22,7 +22,7 @@ use linux_raw_sys::general::{RLIMIT_NOFILE, stat, statx, statx_timestamp};
 use spin::RwLock;
 
 pub use self::{
-    fs::{Directory, File, resolve_at, with_fs, with_fs_at},
+    fs::{Directory, File, resolve_at, resolve_at_with_check, with_fs, with_fs_at},
     net::Socket,
     pidfd::PidFd,
     pipe::Pipe,
@@ -155,6 +155,11 @@ pub trait FileLike: Pollable + DowncastSync {
     }
 
     fn nonblocking(&self) -> bool {
+        false
+    }
+
+    /// Reports whether this descriptor has O_PATH-style semantics for fd type checks.
+    fn is_path_only(&self) -> bool {
         false
     }
 
