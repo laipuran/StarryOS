@@ -28,10 +28,39 @@ test_filter=${TEST_ONLY#musl:}
 test_filter=${test_filter#glibc:}
 vfat_fixture_dir=
 vfat_disk=
+qemu_pid=
+
+cleanup_vfat_fixture() {
+    local status=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+    if [[ -n "$qemu_pid" ]]; then
+        kill -TERM "$qemu_pid" 2>/dev/null || true
+        wait "$qemu_pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$vfat_fixture_dir"
+    exit "$status"
+}
+
+terminate_qemu() {
+    local signal=$1
+    local status=$2
+    trap '' INT TERM HUP
+    if [[ -n "$qemu_pid" ]]; then
+        kill -s "$signal" "$qemu_pid" 2>/dev/null || true
+        wait "$qemu_pid" 2>/dev/null || true
+        qemu_pid=
+    fi
+    exit "$status"
+}
+
 if [[ "$arch" = rv && "$test_filter" = basic_testcode.sh ]]; then
     mkdir -p /tmp/opencode
     vfat_fixture_dir=$(mktemp -d /tmp/opencode/starryos-vfat.XXXXXX)
-    trap 'rm -rf -- "$vfat_fixture_dir"' EXIT
+    trap cleanup_vfat_fixture EXIT
+    trap 'terminate_qemu INT 130' INT
+    trap 'terminate_qemu TERM 143' TERM
+    trap 'terminate_qemu HUP 129' HUP
     vfat_disk="$vfat_fixture_dir/vda.img"
     truncate -s 32M "$vfat_disk"
     sfdisk "$vfat_disk" <<'EOF'
@@ -150,4 +179,16 @@ fi
 printf 'Launching:'
 printf ' %q' "$qemu" "${qemu_args[@]}"
 printf '\n'
-"$qemu" "${qemu_args[@]}"
+if [[ -z "$vfat_fixture_dir" ]]; then
+    exec "$qemu" "${qemu_args[@]}"
+fi
+
+"$qemu" "${qemu_args[@]}" &
+qemu_pid=$!
+if wait "$qemu_pid"; then
+    qemu_status=0
+else
+    qemu_status=$?
+fi
+qemu_pid=
+exit "$qemu_status"
