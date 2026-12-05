@@ -88,3 +88,4 @@ all-features = true
 
 [patch.crates-io]
 axnet-ng = { path = "vendor/axnet-ng-0.3.0-preview.2" }
+axplat-loongarch64-qemu-virt = { path = "vendor/axplat-loongarch64-qemu-virt-0.3.1-pre.6" }
