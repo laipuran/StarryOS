@@ -26,7 +26,7 @@ axalloc = { version = "0.3.0-preview.2" }
 axconfig = { version = "0.3.0-preview.2" }
 axdisplay = { version = "0.3.0-preview.2" }
 axdriver = { version = "0.3.0-preview.2" }
-axfs = { version = "0.3.0-preview.2", package = "axfs-ng" }
+axfs = { version = "0.3.0-preview.2", package = "axfs-ng", features = ["fat"] }
 axhal = { version = "0.3.0-preview.2" }
 axinput = { version = "0.3.0-preview.2" }
 axlog = { version = "0.3.0-preview.2" }
@@ -87,4 +87,6 @@ platforms = ["riscv64gc-unknown-none-elf", "loongarch64-unknown-none-softfloat"]
 all-features = true
 
 [patch.crates-io]
+axfatfs = { path = "vendor/axfatfs-0.1.0-pre.0" }
+axfs-ng = { path = "vendor/axfs-ng-0.3.0-preview.2" }
 axnet-ng = { path = "vendor/axnet-ng-0.3.0-preview.2" }
