@@ -19,13 +19,13 @@
 | `busybox_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] musl/glibc 都结束，各有 55 条 `success` | RV glibc 有 robust-list `BadAddress` 日志但无对应 `FAIL`。 |
 | `cyclictest_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] glibc 四项通过；musl 四项因测试盘调度接口失败 | 两组都正常结束并停止了 hackbench；musl 失败原因见下文。 |
 | `iozone_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 两种 libc 的缩小规模写读检查均完成并输出数据 | LA 未复测赛题四进程配置，不推断完整吞吐结果。 |
-| `iperf_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] musl 复测六项通过；glibc 历史六项通过 | 本轮未重跑 glibc。 |
+| `iperf_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 双 libc 各六项报告 success | LA 复测覆盖单流、并发和反向的 TCP / UDP。 |
 | `libcbench_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
 | `libctest_testcode.sh` | [x] musl 未见 `FAIL`；glibc 有 45 条失败、24 个不同样例 | [x] musl 217 项通过；glibc 143 项已启动、30 次失败，整组超时 | glibc 的 Locale/宽字符、stdio、正则、pthread 等问题仍存在，见下文。 |
 | `lmbench_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 两种 libc 的 `lat_syscall` 默认自动标定在缩小规模检查中超时 | 显式固定标定参数时能输出 `null` 和 `read` 测量；原组未验证。 |
 | `ltp_testcode.sh` | [x] 部分运行至 `cgroup_fj_proc` 后达到 30 分钟上限 | [x] 两种 libc 的 `open10`、`access01`、`fs_bind08.sh` 定向通过 | RV 有 `TFAIL` 65、`TBROK` 24、`TCONF` 61；两架构仍仅有部分覆盖。 |
 | `lua_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
-| `netperf_testcode.sh` | [x] musl/glibc 的测试段均报告 success | [x] glibc 五项通过；musl 四项通过，`TCP_CRR` 超时 | `enable_enobufs` 在 RV 及 LA 日志中仍有 errno 92 提示；不能据此判定 `TCP_CRR` 的根因。 |
+| `netperf_testcode.sh` | [x] 两组历史成功，修复后 musl 五项均报告 success | [x] 双 libc 各五项通过；musl 原脚本连跑三次 | `enable_enobufs` 在 RV 及 LA 日志中仍有 errno 92 提示，但各段均明确报告 success。 |
 | `unixbench_testcode.sh` | [x] musl 遇到 `sort.src` 缺失、`Bad wait status: 0xfc00` 后超时；glibc 未运行 | [x] 过滤器 rc=0 | RV 结果不完整；LA 过滤器正常结束，但没有保存各项基准断言的独立统计。 |
 
 RV 的全量脚本未运行到 UnixBench glibc 和集成 LTP。LA 的 glibc `libctest`、完整 `lmbench` 和全量 LTP 覆盖仍不完整。
@@ -84,4 +84,3 @@ RV LTP 过滤结果不完整：到外层 30 分钟上限时运行至 `cgroup_fj_
 - **glibc `libctest`：**公开盘定向运行 55 秒，启动 143 项、完成 142 项，其中 112 条 `Pass!`、30 条 `FAIL`；动态 `string_memmem` 未结束。私有镜像在 `/usr/lib64/locale` 提供 C.UTF-8 后，`mbc` 两变体和动态 `fgetwc_buffering` 通过，静态 `fgetwc_buffering` 仍段错误；动态 `pthread_cancel` 在补入对应 `libgcc_s.so.1` 后通过。`pthread_cancel_points` 的非阻塞 join、`strftime`、`regex_ere_backref` 和 `dn_expand_*` 的同类断言已在原生 Linux glibc 对照中复现，不按 LA syscall 失败处理。`clocale_mbfuncs`、stdio、转换和剩余断言需补测；`pthread_robust_detach` 已能通过，但部分退出仍有 robust-list `BadAddress`。
 - **剩余绑定挂载覆盖：**定向 `fs_bind08.sh` 双 libc 均通过。musl 的 `fs_bind01`–`07`、`11` 和 glibc 的 `fs_bind01` 也获得通过断言；musl `fs_bind09.sh` 单独运行仍在核心断言前超时，其他传播组合与 namespace 用例未全量验证。
 - **LTP 覆盖：**两种 libc 的 `open10` 均有 9 个通过断言；全量 LTP 未重跑。历史上 `cgroup_fj_common.sh` 缺少 `tst_run`，`ar01` 缺少 `ar`，`binfmt_misc01/02` 缺少相应驱动，仍需分开核实。LTP 判定以 `TPASS`/`TFAIL` 等断言为准，不以分片进程退出码代替。
-- **netperf musl：**原脚本的 `TCP_CRR` 未在 55 秒内报告结束；同组四项及 glibc 全组均成功。`TCP_CRR` 单独运行（定时 1 秒、定量 10 次）均成功；另在诊断脚本中让 netserver 先启动，再运行原顺序的五项，两轮均结束。尚未验证原脚本的超时根因，不把这两轮计为原脚本通过。

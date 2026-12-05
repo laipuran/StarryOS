@@ -60,6 +60,8 @@ static SOCKET_SET: Lazy<SocketSetWrapper> = Lazy::new(SocketSetWrapper::new);
 
 static SERVICE: Once<Mutex<Service>> = Once::new();
 
+// Nested network locks must be taken in this order: service, socket set,
+// then listener entry. RX processing acquires all three in that order.
 fn get_service() -> axsync::MutexGuard<'static, Service> {
     SERVICE
         .get()
