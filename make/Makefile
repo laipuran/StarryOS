@@ -13,6 +13,7 @@
 #     - `TARGET_DIR`: Artifact output directory (cargo target directory)
 #     - `EXTRA_CONFIG`: Extra config specification file
 #     - `OUT_CONFIG`: Final config file that takes effect
+#     - `ELF_ONLY`: Prepare the ELF without creating a raw binary image
 #     - `UIMAGE`: To generate U-Boot image
 #     - `LD_SCRIPT`: Use a custom linker script file.
 # * App options:
@@ -50,6 +51,7 @@ TARGET_DIR ?= $(PWD)/target
 EXTRA_CONFIG ?=
 OUT_CONFIG ?= $(PWD)/.axconfig.toml
 UIMAGE ?= n
+ELF_ONLY ?= n
 
 # App options
 A ?= examples/helloworld
@@ -155,7 +157,12 @@ APP_NAME := $(shell basename $(APP))
 OUT_ELF := $(OUT_DIR)/$(APP_NAME)_$(PLAT_NAME).elf
 OUT_BIN := $(patsubst %.elf,%.bin,$(OUT_ELF))
 OUT_UIMG := $(patsubst %.elf,%.uimg,$(OUT_ELF))
-ifeq ($(UIMAGE), y)
+ifeq ($(ELF_ONLY), y)
+  ifeq ($(UIMAGE), y)
+    $(error ELF_ONLY=y cannot be combined with UIMAGE=y)
+  endif
+  FINAL_IMG := $(OUT_ELF)
+else ifeq ($(UIMAGE), y)
   FINAL_IMG := $(OUT_UIMG)
 else
   FINAL_IMG := $(OUT_BIN)
@@ -173,7 +180,12 @@ defconfig:
 oldconfig:
 	$(call oldconfig)
 
-build: $(OUT_DIR) $(FINAL_IMG)
+build: $(OUT_DIR)
+ifeq ($(ELF_ONLY), y)
+build: _kernel_elf
+else
+build: $(FINAL_IMG)
+endif
 
 disasm:
 	$(OBJDUMP) $(OUT_ELF) | less

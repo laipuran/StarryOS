@@ -4,6 +4,7 @@
 - 合并前核实目标仓库的默认分支和 PR 的 base。若 PR 的 base 不是默认分支，先说明改 base 会改变 PR 比较范围，并取得用户确认后再调整。
 - 默认使用 GitHub rebase merge。若目标仓库不允许或无法执行 rebase merge，停止并取得用户确认后再改用其他合并策略。
 - PR 的格式、lint、构建和测试在项目 Dev Container 内执行，使用 `just container ...`。若固定镜像不存在，先报告并取得确认，再拉取或构建镜像；不要改用宿主机安装工具来绕过。
+- 竞赛构建、运行和测试直接使用完成平台加载地址修正的 ELF，确保 QEMU 与分片测试验证 ELF 加载路径且不生成裸内核 `.bin`；执行 `make all`、`just run/test`、`just test-shards` 后核实这一点。通用构建及显式 `UIMAGE=y` 路径保持独立。
 
 ## 测试结果维护
 

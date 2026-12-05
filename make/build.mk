@@ -85,7 +85,9 @@ ifeq ($(PLAT_NAME),loongarch64-qemu-virt)
 	@python3 ../scripts/fix-la-elf-load.py $(OUT_ELF) $(LA_QEMU_LOAD_OFFSET)
 endif
 
-$(OUT_BIN): _cargo_build $(OUT_ELF) _dwarf _rv_elf_load _la_elf_load
+_kernel_elf: _cargo_build $(OUT_ELF) _dwarf _rv_elf_load _la_elf_load
+
+$(OUT_BIN): _kernel_elf
 	$(call run_cmd,$(OBJCOPY),$(OUT_ELF) --strip-all -O binary $@)
 	@if [ ! -s $(OUT_BIN) ]; then \
 		echo 'Empty kernel image "$(notdir $(FINAL_IMG))" is built, please check your build configuration'; \
@@ -106,4 +108,4 @@ $(OUT_UIMG): $(OUT_BIN)
 		-a $(subst _,,$(shell "$(AXCONFIG_GEN)" "$(OUT_CONFIG)" -r plat.kernel-base-paddr)) \
 		-d $(OUT_BIN) $@)
 
-.PHONY: _cargo_build _dwarf _rv_elf_load _la_elf_load
+.PHONY: _cargo_build _dwarf _rv_elf_load _la_elf_load _kernel_elf
