@@ -91,6 +91,43 @@ pub fn resolve_at(dirfd: c_int, path: Option<&str>, flags: u32) -> AxResult<Reso
     }
 }
 
+/// Resolves a path relative to `dirfd` while checking directories before lookup.
+///
+/// The callback runs for every directory whose entries are searched, including
+/// directories traversed while resolving symlink targets.
+/// An error returned by the callback aborts path resolution.
+pub fn resolve_at_with_check(
+    dirfd: c_int,
+    path: Option<&str>,
+    flags: u32,
+    check_dir: &mut impl FnMut(&Location) -> AxResult<()>,
+) -> AxResult<ResolveAtResult> {
+    match path {
+        Some("") | None => {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(AxError::NotFound);
+            }
+            let file_like = get_file_like(dirfd)?;
+            let f = file_like.clone();
+            Ok(if let Some(file) = f.downcast_ref::<File>() {
+                ResolveAtResult::File(file.inner().backend()?.location().clone())
+            } else if let Some(dir) = f.downcast_ref::<Directory>() {
+                ResolveAtResult::File(dir.inner().clone())
+            } else {
+                ResolveAtResult::Other(file_like)
+            })
+        }
+        Some(path) => with_fs_at(dirfd, path, |fs| {
+            if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                fs.resolve_no_follow_with_check(path, check_dir)
+            } else {
+                fs.resolve_with_check(path, check_dir)
+            }
+            .map(ResolveAtResult::File)
+        }),
+    }
+}
+
 pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
     let ty = metadata.node_type as u8;
     let perm = metadata.mode.bits() as u32;
@@ -218,6 +255,10 @@ impl FileLike for File {
         self.nonblock.load(Ordering::Acquire)
     }
 
+    fn is_path_only(&self) -> bool {
+        self.inner.is_path()
+    }
+
     fn path(&self) -> Cow<'_, str> {
         path_for(self.inner.location())
     }
@@ -249,13 +290,16 @@ impl Pollable for File {
 pub struct Directory {
     inner: Location,
     pub offset: Mutex<u64>,
+    path_only: bool,
 }
 
 impl Directory {
-    pub fn new(inner: Location) -> Self {
+    /// Creates a directory descriptor, recording whether it was opened with `O_PATH`.
+    pub fn new(inner: Location, path_only: bool) -> Self {
         Self {
             inner,
             offset: Mutex::new(0),
+            path_only,
         }
     }
 
@@ -280,6 +324,10 @@ impl FileLike for Directory {
 
     fn path(&self) -> Cow<'_, str> {
         path_for(&self.inner)
+    }
+
+    fn is_path_only(&self) -> bool {
+        self.path_only
     }
 
     fn from_fd(fd: c_int) -> AxResult<Arc<Self>> {

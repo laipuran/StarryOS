@@ -2,15 +2,18 @@ use core::ffi::{c_char, c_int};
 
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
-use axfs_ng_vfs::{Location, NodePermission};
+use axfs_ng_vfs::Location;
+use axtask::current;
 use linux_raw_sys::general::{
-    __kernel_fsid_t, AT_EMPTY_PATH, R_OK, W_OK, X_OK, stat, statfs, statx,
+    __kernel_fsid_t, AT_EACCESS, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, R_OK, W_OK, X_OK, stat,
+    statfs, statx,
 };
 use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::{
-    file::{File, FileLike, resolve_at},
+    file::{File, FileLike, resolve_at, resolve_at_with_check},
     mm::vm_load_string,
+    task::AsThread,
 };
 
 /// Get the file metadata by `path` and write into `statbuf`.
@@ -106,30 +109,81 @@ pub fn sys_access(path: *const c_char, mode: u32) -> AxResult<isize> {
 }
 
 pub fn sys_faccessat2(dirfd: c_int, path: *const c_char, mode: u32, flags: u32) -> AxResult<isize> {
+    if flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(AxError::InvalidInput);
+    }
+
     let path = path.nullable().map(vm_load_string).transpose()?;
     debug!("sys_faccessat2 <= dirfd: {dirfd}, path: {path:?}, mode: {mode}, flags: {flags}");
 
-    let file = resolve_at(dirfd, path.as_deref(), flags)?;
+    if mode & !(R_OK | W_OK | X_OK) != 0 {
+        return Err(AxError::InvalidInput);
+    }
 
-    if mode == 0 {
-        return Ok(0);
+    let proc_data = current().as_thread().proc_data.clone();
+    let credentials = proc_data.credentials();
+    let (uid, gid) = if flags & AT_EACCESS != 0 {
+        (credentials.effective_uid, credentials.effective_gid)
+    } else {
+        (credentials.real_uid, credentials.real_gid)
+    };
+    let groups = proc_data.supplementary_groups();
+    let mut check_search = |directory: &Location| {
+        if uid == 0 {
+            return Ok(());
+        }
+        let metadata = directory.metadata()?;
+        check_access_mode(
+            metadata.mode.bits(),
+            metadata.uid,
+            metadata.gid,
+            uid,
+            gid,
+            &groups,
+            X_OK,
+        )
+    };
+    let file = resolve_at_with_check(dirfd, path.as_deref(), flags, &mut check_search)?;
+    let stat = file.stat()?;
+    check_access_mode(
+        stat.mode as u16,
+        stat.uid,
+        stat.gid,
+        uid,
+        gid,
+        &groups,
+        mode,
+    )?;
+    Ok(0)
+}
+
+fn check_access_mode(
+    mode: u16,
+    owner_uid: u32,
+    owner_gid: u32,
+    uid: u32,
+    gid: u32,
+    supplementary_groups: &[u32],
+    requested: u32,
+) -> AxResult<()> {
+    if uid == 0 {
+        if requested & X_OK != 0 && mode & 0o111 == 0 {
+            return Err(AxError::PermissionDenied);
+        }
+        return Ok(());
     }
-    let mut required_mode = NodePermission::empty();
-    if mode & R_OK != 0 {
-        required_mode |= NodePermission::OWNER_READ;
-    }
-    if mode & W_OK != 0 {
-        required_mode |= NodePermission::OWNER_WRITE;
-    }
-    if mode & X_OK != 0 {
-        required_mode |= NodePermission::OWNER_EXEC;
-    }
-    let required_mode = required_mode.bits();
-    if (file.stat()?.mode as u16 & required_mode) != required_mode {
+
+    let allowed = if uid == owner_uid {
+        (mode >> 6) & 0o7
+    } else if gid == owner_gid || supplementary_groups.contains(&owner_gid) {
+        (mode >> 3) & 0o7
+    } else {
+        mode & 0o7
+    };
+    if requested & !(allowed as u32) != 0 {
         return Err(AxError::PermissionDenied);
     }
-
-    Ok(0)
+    Ok(())
 }
 
 fn statfs(loc: &Location) -> AxResult<statfs> {

@@ -18,10 +18,16 @@ use crate::{
     mm::{IoVec, IoVectorBuf, UserConstPtr, VmBytes, VmBytesMut},
 };
 
-struct DummyFd;
+struct DummyFd {
+    path_only: bool,
+}
 impl FileLike for DummyFd {
     fn path(&self) -> Cow<'_, str> {
         "anon_inode:[dummy]".into()
+    }
+
+    fn is_path_only(&self) -> bool {
+        self.path_only
     }
 }
 impl Pollable for DummyFd {
@@ -39,7 +45,11 @@ pub fn sys_dummy_fd(sysno: Sysno) -> AxResult<isize> {
         return Err(AxError::Unsupported);
     }
     warn!("Dummy fd created: {sysno}");
-    DummyFd.add_to_fd_table(false).map(|fd| fd as isize)
+    DummyFd {
+        path_only: sysno == Sysno::open_tree,
+    }
+    .add_to_fd_table(false)
+    .map(|fd| fd as isize)
 }
 
 /// Read data from the file indicated by `fd`.

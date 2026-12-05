@@ -1,49 +1,79 @@
+use alloc::sync::Arc;
 use core::ffi::c_char;
 
-use axerrno::{AxError, AxResult};
+use axerrno::{AxError, AxResult, LinuxError};
 use axtask::current;
 use linux_raw_sys::general::{__user_cap_data_struct, __user_cap_header_struct};
 use starry_vm::{VmMutPtr, VmPtr, vm_write_slice};
 
 use crate::{
     mm::vm_load_string,
-    task::{AsThread, get_process_data},
+    task::{AsThread, ProcessData, get_process_data},
 };
 
+const CAPABILITY_VERSION_1: u32 = 0x19980330;
+const CAPABILITY_VERSION_2: u32 = 0x20071026;
 const CAPABILITY_VERSION_3: u32 = 0x20080522;
 
-fn validate_cap_header(header_ptr: *mut __user_cap_header_struct) -> AxResult<()> {
+fn validate_cap_header(
+    header_ptr: *mut __user_cap_header_struct,
+) -> AxResult<(usize, Arc<ProcessData>)> {
     // FIXME: AnyBitPattern
     let mut header = unsafe { header_ptr.vm_read_uninit()?.assume_init() };
-    if header.version != CAPABILITY_VERSION_3 {
-        header.version = CAPABILITY_VERSION_3;
-        header_ptr.vm_write(header)?;
-        return Err(AxError::InvalidInput);
-    }
-    let _ = get_process_data(header.pid as u32)?;
-    Ok(())
+    let words = match header.version {
+        CAPABILITY_VERSION_1 => 1,
+        CAPABILITY_VERSION_2 | CAPABILITY_VERSION_3 => 2,
+        _ => {
+            header.version = CAPABILITY_VERSION_3;
+            header_ptr.vm_write(header)?;
+            return Err(AxError::InvalidInput);
+        }
+    };
+    let process = get_process_data(header.pid as u32)?;
+    Ok((words, process))
 }
 
 pub fn sys_capget(
     header: *mut __user_cap_header_struct,
     data: *mut __user_cap_data_struct,
 ) -> AxResult<isize> {
-    validate_cap_header(header)?;
-
-    data.vm_write(__user_cap_data_struct {
-        effective: u32::MAX,
-        permitted: u32::MAX,
-        inheritable: u32::MAX,
-    })?;
+    let (words, process) = validate_cap_header(header)?;
+    let capabilities = process.capabilities();
+    for index in 0..words {
+        data.wrapping_add(index).vm_write(__user_cap_data_struct {
+            effective: capabilities.effective[index],
+            permitted: capabilities.permitted[index],
+            inheritable: capabilities.inheritable[index],
+        })?;
+    }
     Ok(0)
 }
 
 pub fn sys_capset(
     header: *mut __user_cap_header_struct,
-    _data: *mut __user_cap_data_struct,
+    data: *mut __user_cap_data_struct,
 ) -> AxResult<isize> {
-    validate_cap_header(header)?;
+    let (words, process) = validate_cap_header(header)?;
+    let current_process = current().as_thread().proc_data.clone();
+    if !Arc::ptr_eq(&process, &current_process) {
+        return Err(AxError::from(LinuxError::EPERM));
+    }
 
+    let old = process.capabilities();
+    let mut next = old;
+    for index in 0..words {
+        let values = unsafe { data.wrapping_add(index).vm_read_uninit()?.assume_init() };
+        if values.permitted & !old.permitted[index] != 0
+            || values.effective & !values.permitted != 0
+            || values.inheritable & !(old.inheritable[index] | old.permitted[index]) != 0
+        {
+            return Err(AxError::from(LinuxError::EPERM));
+        }
+        next.effective[index] = values.effective;
+        next.permitted[index] = values.permitted;
+        next.inheritable[index] = values.inheritable;
+    }
+    process.set_capabilities(next);
     Ok(0)
 }
 

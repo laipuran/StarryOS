@@ -87,4 +87,6 @@ platforms = ["riscv64gc-unknown-none-elf", "loongarch64-unknown-none-softfloat"]
 all-features = true
 
 [patch.crates-io]
+# Keep the kernel's permission-aware path walk in the VFS package used at build time.
+axfs-ng = { path = "vendor/axfs-ng-0.3.0-preview.2" }
 axnet-ng = { path = "vendor/axnet-ng-0.3.0-preview.2" }

@@ -226,6 +226,7 @@ pub struct ProcessData {
     umask: AtomicU32,
     credentials: SpinNoIrq<CredentialIds>,
     supplementary_groups: SpinNoIrq<Vec<u32>>,
+    capabilities: SpinNoIrq<CapabilitySets>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -246,6 +247,25 @@ impl CredentialIds {
         real_gid: 0,
         effective_gid: 0,
         saved_gid: 0,
+    };
+}
+
+/// Stores effective, permitted, and inheritable Linux capability masks.
+#[derive(Clone, Copy, Debug)]
+pub struct CapabilitySets {
+    /// Effective capabilities, in low-word then high-word order.
+    pub effective: [u32; 2],
+    /// Permitted capabilities, in low-word then high-word order.
+    pub permitted: [u32; 2],
+    /// Inheritable capabilities, in low-word then high-word order.
+    pub inheritable: [u32; 2],
+}
+
+impl CapabilitySets {
+    const ROOT: Self = Self {
+        effective: [u32::MAX; 2],
+        permitted: [u32::MAX; 2],
+        inheritable: [u32::MAX; 2],
     };
 }
 
@@ -286,6 +306,7 @@ impl ProcessData {
             umask: AtomicU32::new(0o022),
             credentials: SpinNoIrq::new(CredentialIds::ROOT),
             supplementary_groups: SpinNoIrq::new(alloc::vec![0]),
+            capabilities: SpinNoIrq::new(CapabilitySets::ROOT),
         })
     }
 
@@ -303,6 +324,16 @@ impl ProcessData {
 
     pub fn set_supplementary_groups(&self, groups: Vec<u32>) {
         *self.supplementary_groups.lock() = groups;
+    }
+
+    /// Returns a snapshot of this process's capability sets.
+    pub fn capabilities(&self) -> CapabilitySets {
+        *self.capabilities.lock()
+    }
+
+    /// Replaces this process's capability sets.
+    pub fn set_capabilities(&self, capabilities: CapabilitySets) {
+        *self.capabilities.lock() = capabilities;
     }
 
     pub fn set_uid_ids(
