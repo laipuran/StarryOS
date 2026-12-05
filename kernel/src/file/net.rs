@@ -60,9 +60,11 @@ impl FileLike for Socket {
     where
         Self: Sized + 'static,
     {
-        get_file_like(fd)?
-            .downcast_arc()
-            .map_err(|_| AxError::NotASocket)
+        let file = get_file_like(fd)?;
+        if file.is_path_only() {
+            return Err(AxError::BadFileDescriptor);
+        }
+        file.downcast_arc().map_err(|_| AxError::NotASocket)
     }
 }
 impl Pollable for Socket {

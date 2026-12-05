@@ -95,6 +95,15 @@ impl FsContext {
         loc: Location,
         follow_count: &mut usize,
     ) -> VfsResult<Location> {
+        self.try_resolve_symlink_with_check(loc, follow_count, &mut |_| Ok(()))
+    }
+
+    fn try_resolve_symlink_with_check(
+        &self,
+        loc: Location,
+        follow_count: &mut usize,
+        check_dir: &mut impl FnMut(&Location) -> VfsResult<()>,
+    ) -> VfsResult<Location> {
         if loc.node_type() != NodeType::Symlink {
             return Ok(loc);
         }
@@ -106,7 +115,11 @@ impl FsContext {
         if target.is_empty() {
             return Err(VfsError::NotFound);
         }
-        self.resolve_components(PathBuf::from(target).components(), follow_count)
+        self.resolve_components_with_check(
+            PathBuf::from(target).components(),
+            follow_count,
+            check_dir,
+        )
     }
 
     fn lookup(&self, dir: &Location, name: &str, follow_count: &mut usize) -> VfsResult<Location> {
@@ -115,23 +128,38 @@ impl FsContext {
             .try_resolve_symlink(loc, follow_count)
     }
 
-    fn resolve_components(
+    fn lookup_with_check(
+        &self,
+        dir: &Location,
+        name: &str,
+        follow_count: &mut usize,
+        check_dir: &mut impl FnMut(&Location) -> VfsResult<()>,
+    ) -> VfsResult<Location> {
+        check_dir(dir)?;
+        let loc = dir.lookup_no_follow(name)?;
+        self.with_current_dir(dir.clone())?
+            .try_resolve_symlink_with_check(loc, follow_count, check_dir)
+    }
+
+    fn resolve_components_with_check(
         &self,
         components: Components,
         follow_count: &mut usize,
+        check_dir: &mut impl FnMut(&Location) -> VfsResult<()>,
     ) -> VfsResult<Location> {
         let mut dir = self.current_dir.clone();
         for comp in components {
             match comp {
                 Component::CurDir => {}
                 Component::ParentDir => {
+                    check_dir(&dir)?;
                     dir = dir.parent().unwrap_or_else(|| self.root_dir.clone());
                 }
                 Component::RootDir => {
                     dir = self.root_dir.clone();
                 }
                 Component::Normal(name) => {
-                    dir = self.lookup(&dir, name, follow_count)?;
+                    dir = self.lookup_with_check(&dir, name, follow_count, check_dir)?;
                 }
             }
         }
@@ -143,12 +171,21 @@ impl FsContext {
         path: &'a Path,
         follow_count: &mut usize,
     ) -> VfsResult<(Location, Option<&'a str>)> {
+        self.resolve_inner_with_check(path, follow_count, &mut |_| Ok(()))
+    }
+
+    fn resolve_inner_with_check<'a>(
+        &self,
+        path: &'a Path,
+        follow_count: &mut usize,
+        check_dir: &mut impl FnMut(&Location) -> VfsResult<()>,
+    ) -> VfsResult<(Location, Option<&'a str>)> {
         let entry_name = path.file_name();
         let mut components = path.components();
         if entry_name.is_some() {
             components.next_back();
         }
-        let dir = self.resolve_components(components, follow_count)?;
+        let dir = self.resolve_components_with_check(components, follow_count, check_dir)?;
         dir.check_is_dir()?;
         Ok((dir, entry_name))
     }
@@ -163,11 +200,48 @@ impl FsContext {
         }
     }
 
+    /// Resolves a path while checking each directory before searching it.
+    ///
+    /// The check also applies while following symlink targets, so callers can
+    /// enforce directory-search permissions without duplicating path walking.
+    pub fn resolve_with_check(
+        &self,
+        path: impl AsRef<Path>,
+        check_dir: &mut impl FnMut(&Location) -> VfsResult<()>,
+    ) -> VfsResult<Location> {
+        let mut follow_count = 0;
+        let (dir, name) =
+            self.resolve_inner_with_check(path.as_ref(), &mut follow_count, check_dir)?;
+        match name {
+            Some(name) => self.lookup_with_check(&dir, name, &mut follow_count, check_dir),
+            None => Ok(dir),
+        }
+    }
+
     /// Resolves a path starting from `current_dir` not following symlinks.
     pub fn resolve_no_follow(&self, path: impl AsRef<Path>) -> VfsResult<Location> {
         let (dir, name) = self.resolve_inner(path.as_ref(), &mut 0)?;
         match name {
             Some(name) => dir.lookup_no_follow(name),
+            None => Ok(dir),
+        }
+    }
+
+    /// Resolves a path without following the final symlink, checking each
+    /// directory before searching it.
+    pub fn resolve_no_follow_with_check(
+        &self,
+        path: impl AsRef<Path>,
+        check_dir: &mut impl FnMut(&Location) -> VfsResult<()>,
+    ) -> VfsResult<Location> {
+        let mut follow_count = 0;
+        let (dir, name) =
+            self.resolve_inner_with_check(path.as_ref(), &mut follow_count, check_dir)?;
+        match name {
+            Some(name) => {
+                check_dir(&dir)?;
+                dir.lookup_no_follow(name)
+            }
             None => Ok(dir),
         }
     }

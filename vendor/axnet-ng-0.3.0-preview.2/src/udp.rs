@@ -19,7 +19,7 @@ use spin::RwLock;
 
 use crate::{
     RecvFlags, RecvOptions, SOCKET_SET, SendOptions, Shutdown, SocketAddrEx, SocketOps,
-    consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
+    check_local_ip, consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
     general::GeneralOptions,
     get_service,
     options::{Configurable, GetSocketOption, SetSocketOption},
@@ -115,6 +115,9 @@ impl Configurable for UdpSocket {
 impl SocketOps for UdpSocket {
     fn bind(&self, local_addr: SocketAddrEx) -> AxResult {
         let mut local_addr = local_addr.into_ip()?;
+        if !local_addr.ip().is_unspecified() {
+            check_local_ip(local_addr.ip().into())?;
+        }
         let mut guard = self.local_addr.write();
 
         if local_addr.port() == 0 {
