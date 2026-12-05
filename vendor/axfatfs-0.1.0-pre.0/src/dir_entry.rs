@@ -704,6 +704,7 @@ impl<'a, IO: ReadWriteSeek, TP, OCC: OemCpConverter> DirEntry<'a, IO, TP, OCC> {
         }
     }
 
+    /// Checks whether the entry's long or short name matches `name`, ignoring case.
     pub fn eq_name(&self, name: &str) -> bool {
         #[cfg(feature = "lfn")]
         {
