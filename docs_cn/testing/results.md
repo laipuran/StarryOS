@@ -14,7 +14,7 @@
 
 | 脚本 | RV 状态 | LA 状态 | 当前发现的问题／结论 |
 |---|---|---|---|
-| `basic_testcode.sh` | [x] musl/glibc 均结束；mount/umount 均报告成功，VFAT 内容与卸载状态检查通过 | [x] 过滤器 rc=0 | RV 另有 robust-list `BadAddress` 内核日志；未见对应脚本失败标记。 |
+| `basic_testcode.sh` | [x] 两种 libc 的 mount/umount 和 VFAT 标记检查通过 | [x] 两种 libc 的 mount/umount 和 VFAT 标记检查通过 | LA 在同时包含启动修复的内核上复测；这些结果不替代其余 basic 断言。 |
 | `busybox_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 30 分钟超时跳过 | RV glibc 出现 robust-list `BadAddress` 内核日志但无对应 `FAIL` 标记；LA 无完整结果，超时本身不能判定具体用例失败。 |
 | `cyclictest_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 原单过滤器 rc=0；并行全量分片 30 分钟超时 | 最新并行日志停在 `start hackbench`；rc=0 不等于每个断言通过。 |
 | `iozone_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
