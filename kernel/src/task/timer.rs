@@ -166,22 +166,22 @@ impl TimeManager {
 
     /// Polls the time manager to update the timers and emit signals if
     /// necessary.
-    pub fn poll(&mut self, emitter: impl Fn(Signo)) {
+    pub fn poll(&mut self, mut emitter: impl FnMut(Signo)) {
         let now_ns = monotonic_time_nanos() as usize;
         let delta = now_ns - self.last_wall_ns;
         match self.state {
             TimerState::User => {
                 self.utime_ns += delta;
-                self.update_itimer(ITimerType::Virtual, delta, &emitter);
-                self.update_itimer(ITimerType::Prof, delta, &emitter);
+                self.update_itimer(ITimerType::Virtual, delta, &mut emitter);
+                self.update_itimer(ITimerType::Prof, delta, &mut emitter);
             }
             TimerState::Kernel => {
                 self.stime_ns += delta;
-                self.update_itimer(ITimerType::Prof, delta, &emitter);
+                self.update_itimer(ITimerType::Prof, delta, &mut emitter);
             }
             TimerState::None => {}
         }
-        self.update_itimer(ITimerType::Real, delta, &emitter);
+        self.update_itimer(ITimerType::Real, delta, emitter);
         self.last_wall_ns = now_ns;
     }
 
@@ -217,7 +217,7 @@ impl TimeManager {
         )
     }
 
-    fn update_itimer(&mut self, ty: ITimerType, delta: usize, emitter: impl Fn(Signo)) {
+    fn update_itimer(&mut self, ty: ITimerType, delta: usize, mut emitter: impl FnMut(Signo)) {
         if self.itimers[ty as usize].update(delta) {
             emitter(ty.signo());
         }
