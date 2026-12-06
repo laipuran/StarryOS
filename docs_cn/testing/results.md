@@ -68,17 +68,18 @@ RV 原全量未运行到 UnixBench glibc 和集成 LTP；LA 未完成覆盖主�
 
 **下一步排查：**先确认测试环境提供 UTF-8 locale，再复查 locale/宽字符类结果；对 pthread/futex 用例分别核查 robust-list、取消、条件变量和 futex 错误路径；针对 `daemon_failure` 对照 fd 资源耗尽时应返回的 errno。
 
-RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟上限时运行至 `cgroup_fj_proc`，当时记录 107 个用例相关输出条目：`TPASS` 246、`TFAIL` 65、`TBROK` 24、`TCONF` 61；`access01` 和 `alarm03` 还分别出现用例内部超时。2026-12-05 在固定 Dev Container、`MEM=1G SMP=1 SNAPSHOT=y` 下定向复测了权限、socket、capability 代表用例和 `faccessat2` 边界用例；修复前后的逐 ABI 断言、errno、内核日志及退出状态记录在[本地测试结果](local-test-results.md#ltp-glibc)。这些复测已验证并清除了 `access01`、`accept03`、`bind01`、`capget01` 的原断言失败；musl `access01` 的一次内部超时仍未归因，详见本地记录。
+RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟上限时运行至 `cgroup_fj_proc`，当时记录 107 个用例相关输出条目：`TPASS` 246、`TFAIL` 65、`TBROK` 24、`TCONF` 61；`access01` 和 `alarm03` 还分别出现用例内部超时。2026-12-05 在固定 Dev Container、`MEM=1G SMP=1 SNAPSHOT=y` 下定向复测了权限、socket、capability 代表用例和 `faccessat2` 边界用例；2026-12-06 在官方评测源码版本上修复并验证了 glibc、musl `bind02`。逐 ABI 断言、errno、内核日志及退出状态见[本地测试结果](local-test-results.md#ltp-glibc)。复测已验证并清除了 `access01`、`accept03`、`bind01`、`capget01`、`bind02` 的原断言失败；musl `access01` 的一次内部超时仍未归因。官方 LTP 聚合分为 0，平台未提供单项分数，不能据此认定 `bind02` 是线上失分原因。
 
-原全量失败样例中仍待定向确认的有 `bind02`、`capget02`、`capset01`、`capset03`、`capset04`。BPF 与 adjtimex 已在官方评测提交上完成定向复测，结论如下。
+原全量失败样例中仍待定向确认的有 `capget02`、`capset01`、`capset03`、`capset04`。BPF 与 adjtimex 已在官方评测提交上完成定向复测，结论如下。
 
-- `bind02`：socket 地址绑定行为仍待复现；`bind04/05` 还因 UNIX socket 路径问题报告 `TBROK`。
+- `bind04/05`：仍因 UNIX socket 路径问题报告 `TBROK`。
+- 特权 IP 端口的 capability 放行尚不支持：当前 `bind()` 修复只在 effective UID 为 0 时放行。`sys_setuid`、`sys_setreuid` 和 `sys_setresuid` 只更新 UID 字段，不同步 `ProcessData` 的 capability mask；进程初始 effective/permitted mask 均为全 1，`sys_capset` 只约束 effective mask 不超出 permitted mask。因此，直接用 `CAP_NET_BIND_SERVICE`（bit 10）放行会把 UID 降权后残留的 root capability 当作授权。后续需单独设计并测试 UID/capability 状态转换及 `capset` 授权，再增加 capability 持有者绑定特权端口的正向回归；相关工作由工单 `T-20261206-004` 跟踪。
 - `bpf_map01`、`bpf_prog03`：官方提交上 glibc/musl 的 `bpf_map01` 均为 5 pass、4 fail；`bpf_prog03` 均为 0 pass、1 fail、1 broken。当前 `bpf` syscall 经 `sys_dummy_fd` 伪造 fd 和成功返回，导致 map 断言假通过，并让 `bpf_prog03` 误报恶意程序已加载，随后因 `SO_ATTACH_BPF` 返回 `ENOPROTOOPT` 中止。用例本身需要 HASH/ARRAY map 操作和指定恶意程序的安全 verifier 拒绝，不要求完整 BPF/JIT/attach 运行时；实现真实支持前需明确 map 对象和 verifier 子集边界。该结果不证明 CVE 漏洞可利用，也不构成安全通过。
 - `capget02`、`capset01/03/04`：涉及 capability 版本、PID errno 与权限检查。
 - `adjtimex01/02/03`：官方提交上 glibc `clock_adjtime` 与 musl `adjtimex` 均因 `ENOSYS` 中断；六个用例均为 0 pass、0 fail、1 broken。`adjtimex01/02` 未越过保存当前参数步骤；`adjtimex03` 因 `ENOSYS` 未执行无效 mode 检查，泄漏检查未继续。当前时间模块没有 timex 状态和调整接口；需要先定义系统级参数、模式/权限/指针校验及其与墙上时钟的关系，不能仅将 `ENOSYS` 改为成功。
 - `access04`、`acct01` 的准备过程受 ext2 镜像空间限制影响。另有无法读取 kernel config、缺少工具或功能的 `TCONF`，应与断言失败区分。
 
-**下一步：**继续处理 `bind02` 和 capability 用例。BPF map、verifier 与 adjtimex 的目标功能子集已分别登记在工单 `T-20261207-005`、`T-20261207-006`、`T-20261207-007`；verifier 依赖 map，adjtimex 依赖 UID/capability 转换工单 `T-20261207-008`。UID/capability 状态转换与特权端口后续授权关联既有工单 `T-20261206-004`。LTP 总分未用于归因上述任一单项。
+**下一步：**用 `just test rv ltp:<用例>` 定向复现剩余的 capability 用例；BPF map、verifier 与 adjtimex 的目标功能子集已分别登记在工单 `T-20261207-005`、`T-20261207-006`、`T-20261207-007`，verifier 依赖 map，adjtimex 依赖 UID/capability 转换工单 `T-20261207-008`。UID/capability 状态转换与特权端口后续授权由工单 `T-20261206-004` 跟踪。先区分断言失败与缺工具、kernel config、镜像空间等测试环境中断，再恢复未覆盖的后续 case；LTP 总分不用于归因上述任一单项。
 
 ### LA
 
