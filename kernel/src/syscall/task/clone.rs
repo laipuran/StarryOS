@@ -7,12 +7,13 @@ use axtask::{AxTaskExt, current, spawn_task};
 use bitflags::bitflags;
 use kspin::SpinNoIrq;
 use linux_raw_sys::general::*;
+use spin::RwLock;
 use starry_process::Pid;
 use starry_signal::Signo;
 use starry_vm::VmMutPtr;
 
 use crate::{
-    file::{FD_TABLE, FileLike, PidFd, close_file_like},
+    file::{FileLike, PidFd, close_file_like},
     mm::copy_from_kernel,
     task::{AsThread, ProcessData, Thread, add_task_to_table, new_user_task},
 };
@@ -176,7 +177,8 @@ impl CloneArgs {
         };
 
         let curr = current();
-        let old_proc_data = &curr.as_thread().proc_data;
+        let parent_thread = curr.as_thread();
+        let old_proc_data = &parent_thread.proc_data;
 
         let mut new_task = new_user_task(&curr.name(), new_uctx, set_child_tid);
 
@@ -234,15 +236,6 @@ impl CloneArgs {
 
             {
                 let mut scope = proc_data.scope.write();
-                if flags.contains(CloneFlags::FILES) {
-                    FD_TABLE.scope_mut(&mut scope).clone_from(&FD_TABLE);
-                } else {
-                    FD_TABLE
-                        .scope_mut(&mut scope)
-                        .write()
-                        .clone_from(&FD_TABLE.read());
-                }
-
                 if flags.contains(CloneFlags::FS) {
                     FS_CONTEXT.scope_mut(&mut scope).clone_from(&FS_CONTEXT);
                 } else {
@@ -258,13 +251,19 @@ impl CloneArgs {
 
         new_proc_data.proc.add_thread(tid);
 
-        let thr = Thread::new(tid, new_proc_data.clone());
+        let files = parent_thread.fd_table();
+        let files = if flags.contains(CloneFlags::FILES) {
+            files
+        } else {
+            Arc::new(RwLock::new(files.read().clone()))
+        };
+        let thr = Thread::new(tid, new_proc_data.clone(), files);
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
         }
         if flags.contains(CloneFlags::PIDFD) && pidfd != 0 {
             let pidfd_obj = if flags.contains(CloneFlags::THREAD) {
-                PidFd::new_thread(&thr)
+                PidFd::new_thread(tid, &thr)
             } else {
                 PidFd::new_process(&new_proc_data)
             };

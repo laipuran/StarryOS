@@ -191,14 +191,15 @@ pub struct FileDescriptor {
     pub cloexec: bool,
 }
 
-scope_local::scope_local! {
-    /// The current file descriptor table.
-    pub static FD_TABLE: Arc<RwLock<FlattenObjects<FileDescriptor, AX_FILE_LIMIT>>> = Arc::default();
+pub(crate) type FdTable = RwLock<FlattenObjects<FileDescriptor, AX_FILE_LIMIT>>;
+
+pub(crate) fn current_fd_table() -> Arc<FdTable> {
+    current().as_thread().fd_table()
 }
 
 /// Get a file-like object by `fd`.
 pub fn get_file_like(fd: c_int) -> AxResult<Arc<dyn FileLike>> {
-    FD_TABLE
+    current_fd_table()
         .read()
         .get(fd as usize)
         .map(|fd| fd.inner.clone())
@@ -207,8 +208,11 @@ pub fn get_file_like(fd: c_int) -> AxResult<Arc<dyn FileLike>> {
 
 /// Add a file to the file descriptor table.
 pub fn add_file_like(f: Arc<dyn FileLike>, cloexec: bool) -> AxResult<c_int> {
-    let max_nofile = current().as_thread().proc_data.rlim.read()[RLIMIT_NOFILE].current;
-    let mut table = FD_TABLE.write();
+    let curr = current();
+    let thread = curr.as_thread();
+    let max_nofile = thread.proc_data.rlim.read()[RLIMIT_NOFILE].current;
+    let files = thread.fd_table();
+    let mut table = files.write();
     if table.count() as u64 >= max_nofile {
         return Err(AxError::TooManyOpenFiles);
     }
@@ -218,7 +222,7 @@ pub fn add_file_like(f: Arc<dyn FileLike>, cloexec: bool) -> AxResult<c_int> {
 
 /// Close a file by `fd`.
 pub fn close_file_like(fd: c_int) -> AxResult {
-    let f = FD_TABLE
+    let f = current_fd_table()
         .write()
         .remove(fd as usize)
         .ok_or(AxError::BadFileDescriptor)?;

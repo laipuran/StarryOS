@@ -10,7 +10,7 @@ use axtask::{AxTaskExt, spawn_task};
 use starry_process::{Pid, Process};
 
 use crate::{
-    file::FD_TABLE,
+    file::{FdTable, add_stdio},
     mm::{copy_from_kernel, load_user_app, new_user_aspace_empty},
     pseudofs::{self, dev::tty::N_TTY},
     task::{ProcessData, Thread, add_task_to_table, new_user_task, spawn_alarm_task},
@@ -59,13 +59,9 @@ pub fn init(args: &[String], envs: &[String]) {
         None,
     );
 
-    {
-        let mut scope = proc.scope.write();
-        crate::file::add_stdio(&mut FD_TABLE.scope_mut(&mut scope).write())
-            .expect("Failed to add stdio");
-    }
-
-    let thr = Thread::new(pid, proc);
+    let files = Arc::new(FdTable::default());
+    add_stdio(&mut files.write()).expect("Failed to add stdio");
+    let thr = Thread::new(pid, proc, files);
     *task.task_ext_mut() = Some(AxTaskExt::from_impl(thr));
 
     let task = spawn_task(task);

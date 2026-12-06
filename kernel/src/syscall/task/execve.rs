@@ -9,7 +9,6 @@ use starry_vm::vm_load_until_nul;
 
 use crate::{
     config::USER_HEAP_BASE,
-    file::FD_TABLE,
     mm::{load_user_app, vm_load_string},
     task::AsThread,
 };
@@ -45,7 +44,8 @@ pub fn sys_execve(
     debug!("sys_execve <= path: {path:?}, args: {args:?}, envs: {envs:?}");
 
     let curr = current();
-    let proc_data = &curr.as_thread().proc_data;
+    let thread = curr.as_thread();
+    let proc_data = &thread.proc_data;
 
     if proc_data.proc.threads().len() > 1 {
         // TODO: handle multi-thread case
@@ -69,10 +69,11 @@ pub fn sys_execve(
     *proc_data.signal.actions.lock() = Default::default();
 
     // Clear set_child_tid after exec since the original address is no longer valid
-    curr.as_thread().set_clear_child_tid(0);
+    thread.set_clear_child_tid(0);
 
-    // Close CLOEXEC file descriptors
-    let mut fd_table = FD_TABLE.write();
+    // Exec must not close descriptors in another task's shared table.
+    let files = thread.unshare_fd_table();
+    let mut fd_table = files.write();
     let cloexec_fds = fd_table
         .ids()
         .filter(|it| fd_table.get(*it).unwrap().cloexec)

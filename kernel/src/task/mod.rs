@@ -28,7 +28,7 @@ use starry_signal::{
 };
 
 pub use self::{futex::*, ops::*, resources::*, signal::*, stat::*, timer::*, user::*};
-use crate::mm::AddrSpace;
+use crate::{file::FdTable, mm::AddrSpace};
 
 ///  A wrapper type that assumes the inner type is `Sync`.
 #[repr(transparent)]
@@ -48,6 +48,9 @@ impl<T> Deref for AssumeSync<T> {
 pub struct Thread {
     /// The process data shared by all threads in the process.
     pub proc_data: Arc<ProcessData>,
+
+    /// The descriptor table is shared according to CLONE_FILES, not thread group.
+    files: RwLock<Arc<FdTable>>,
 
     /// The clear thread tid field
     ///
@@ -84,10 +87,11 @@ pub struct Thread {
 
 impl Thread {
     /// Create a new [`Thread`].
-    pub fn new(tid: u32, proc_data: Arc<ProcessData>) -> Box<Self> {
+    pub(crate) fn new(tid: u32, proc_data: Arc<ProcessData>, files: Arc<FdTable>) -> Box<Self> {
         Box::new(Thread {
             signal: ThreadSignalManager::new(tid, proc_data.signal.clone()),
             proc_data,
+            files: RwLock::new(files),
             clear_child_tid: AtomicUsize::new(0),
             robust_list_head: AtomicUsize::new(0),
             time: AssumeSync(RefCell::new(TimeManager::new())),
@@ -96,6 +100,19 @@ impl Thread {
             accessing_user_memory: AtomicBool::new(false),
             exit_event: Arc::default(),
         })
+    }
+
+    pub(crate) fn fd_table(&self) -> Arc<FdTable> {
+        self.files.read().clone()
+    }
+
+    pub(crate) fn unshare_fd_table(&self) -> Arc<FdTable> {
+        let mut files = self.files.write();
+        if Arc::get_mut(&mut files).is_none() {
+            let private = files.read().clone();
+            *files = Arc::new(RwLock::new(private));
+        }
+        files.clone()
     }
 
     /// Get the clear child tid field.

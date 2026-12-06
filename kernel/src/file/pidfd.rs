@@ -9,14 +9,17 @@ use core::{
 
 use axerrno::{AxError, AxResult};
 use axpoll::{IoEvents, PollSet, Pollable};
+use axtask::AxTaskRef;
+use starry_process::Pid;
 
 use crate::{
     file::FileLike,
-    task::{ProcessData, Thread},
+    task::{AsThread, ProcessData, Thread, get_task},
 };
 
 pub struct PidFd {
     proc_data: Weak<ProcessData>,
+    target_tid: Pid,
     exit_event: Arc<PollSet>,
     thread_exit: Option<Arc<AtomicBool>>,
 
@@ -26,6 +29,7 @@ impl PidFd {
     pub fn new_process(proc_data: &Arc<ProcessData>) -> Self {
         Self {
             proc_data: Arc::downgrade(proc_data),
+            target_tid: proc_data.proc.pid(),
             exit_event: proc_data.exit_event.clone(),
             thread_exit: None,
 
@@ -33,9 +37,10 @@ impl PidFd {
         }
     }
 
-    pub fn new_thread(thread: &Thread) -> Self {
+    pub(crate) fn new_thread(tid: Pid, thread: &Thread) -> Self {
         Self {
             proc_data: Arc::downgrade(&thread.proc_data),
+            target_tid: tid,
             exit_event: thread.exit_event.clone(),
             thread_exit: Some(thread.exit.clone()),
 
@@ -52,6 +57,15 @@ impl PidFd {
             return Err(AxError::NoSuchProcess);
         }
         self.proc_data.upgrade().ok_or(AxError::NoSuchProcess)
+    }
+
+    pub(crate) fn target_task(&self) -> AxResult<AxTaskRef> {
+        let proc_data = self.process_data()?;
+        let task = get_task(self.target_tid)?;
+        if !Arc::ptr_eq(&task.as_thread().proc_data, &proc_data) {
+            return Err(AxError::NoSuchProcess);
+        }
+        Ok(task)
     }
 }
 impl FileLike for PidFd {
