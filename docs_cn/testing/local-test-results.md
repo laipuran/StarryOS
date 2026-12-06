@@ -720,6 +720,10 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `ftruncate01`、`ftruncate01_64` 定向回归 | 均 2 pass、0 fail | 均 2 pass、0 fail | 固定 Dev Container，1 GiB、单核、`-snapshot`；每个变体的 LTP 状态码为 0 |
 | `ftruncate03`、`ftruncate03_64` 定向回归 | 均 4 pass、0 fail | 均 4 pass、0 fail | LA `ftruncate03` 修复前 1 pass、3 fail；修复后 socket、只读 fd、负长度均为 `EINVAL`，无效 fd 为 `EBADF`。每个变体的 LTP 状态码为 0 |
 
+### LTP getrandom 定向回归
+
+固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`。LA glibc/musl 的 `getrandom05` 从 1 pass、1 fail 提升至 2 pass、0 fail：无效标志返回 `EINVAL`，不可访问的缓冲区仍返回 `EFAULT`。LA/RV 公共盘的 glibc/musl 共四组，`getrandom01` 至 `getrandom05` 各组分别为 4、4、9、1、2 pass，均无失败或跳过，状态码均为 0。
+
 ## lua-glibc
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
