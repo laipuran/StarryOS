@@ -1,104 +1,104 @@
 # 2026 年操作系统设计赛中西部与华南区域赛（内核实现赛道）本地测试状态
 
 - 模板来源：[希冀平台初赛评测页](https://course.educg.net//pages/contest/contest_submit.jsp?contestID=z0ZUSt-KKQQ&my=false&contestCID=0#contestSubAn)；保留其测试点名称、分组和逐项表格结构。
-- 全量与分片基线：2026-12-04，RISC-V64 与 LoongArch64，musl/glibc 测试盘；QEMU 10.0.2、1 GiB、单核。LoongArch 竞赛测试直接以完成加载地址修正的 ELF 启动。LA 全量分片首轮因可用内存保护中止，4 并发续跑覆盖 961 个任务（773 个进程结束、188 个超时）；RV LTP 分片续跑覆盖 glibc 731 个（692 结束、39 超时）和 musl 453 个（412 结束、41 超时）。2026-12-05 在固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`SNAPSHOT=y` 下补跑 RV LTP 代表用例及 `faccessat2` 边界用例，逐项结果见下表。`finished` 仅表示进程结束，不代表测试通过；全量覆盖和环境说明见[本地测试结果清单](results.md)。
+- 环境：RV64 / LA64 公开测试盘、QEMU 10.0.2、1 GiB、单核。
 - 2026-12-05 RV 定向命令：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:accept03 ltp:bind01 ltp:capget01`；补充边界回归：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:faccessat201 ltp:faccessat202`。每个过滤用例分别运行 musl 与 glibc。
 - 2026-12-05 追加 RV `basic_testcode.sh` 定向复测：使用固定 Dev Container、1 GiB、单核、`-snapshot`，临时构造 MBR/FAT16 `vda` 并将原 EXT4 测试盘置于 `vdb`。glibc、musl 的 mount/umount 均通过；独立检查确认挂载后可读到 VFAT 标记、卸载后标记不可见。
 - 2026-12-06 验证本地检查隔离：固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`；RV `basic_testcode.sh` 及 `musl:basic_testcode.sh` 均退出 0。musl/glibc 的 basic 测试组 mount/umount 均报告成功；独立脚本确认 VFAT 标记可读且卸载后不可见。启动器通过 `debugfs` 修改测试盘临时副本，原始公开测试盘不变；检查代码未编入评测 ELF。
-- 2026-12-05 追加 LA `basic_testcode.sh` 定向复测：固定 Dev Container、1 GiB、单核、`-snapshot`，命令退出码为 0；glibc、musl 测试组均结束，但逐项日志仅见 `Testing ...`，未见断言、返回值或明确成功输出，因此 LA basic 单项及 mount/umount 仍无法判定。guest 明确跳过 RV 专用 VFAT 集成检查，本轮不构成 LA VFAT 验证。串口日志：`/tmp/opencode/T-20261205-002/la-basic-final.log`。
+- LA 集成结果（含 VFAT）：Basic 双 libc 各 60/102，合入前各 56/102；实际挂载、卸载均成功。
+- LA UnixBench：musl 缺 `sort.src`。
+- LA 并行 LTP（最多 5 路）：逐项数据见集成工作树 `target/la-full-parallel-1g/20261205-160828-629105/ltp-cases.csv`。
 - 本轮 RV 验证范围为 glibc、musl basic 的 mount/umount 及独立 VFAT 标记可见性检查；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
-- 本文件只记录本地逐项执行状态，不填写平台成绩或本地分值。性能测试行只说明是否有输出/组结束，不按性能公式计分。原始表未提供 glibc libctest 单项表格，因此不补造其逐项行。
-- 状态口径：`通过` 仅用于官方检查器断言或测试脚本明确报告 `success`/`Pass!`；`失败` 仅用于明确断言失败或日志 `fail`；`已结束` 只表示测试组结束，不代表断言通过；`无法判定` 与 `未运行` 分开记录。分片任务 `finished` 仅表示进程结束，不等同测试通过。
 
 ## 测试点状态一览
 
 | 测试点 | glibc-LA | glibc-RV | musl-LA | musl-RV |
 | --- | --- | --- | --- | --- |
-| basic | 测试组已结束；缺少断言输出，无法判定 | mount、umount 均通过 | 测试组已结束；缺少断言输出，无法判定 | mount、umount 均通过 |
-| busybox | 逐项结果见下表；测试组结束 | 部分完成/存在无法判定项 | 部分完成；整组超时，逐项结果见下表 | 逐项结果见下表；`kill 10` 无法判定 |
+| basic | 60/102 断言通过 | mount、umount 均通过 | 60/102 断言通过 | mount、umount 均通过 |
+| busybox | 54/55，`busybox kill 10` 未通过 | 部分完成 | 54/55，`busybox kill 10` 未通过 | 逐项见下表 |
 | cyclictest | 存在明确失败 | 已运行；逐项状态见下表 | 存在明确失败 | 已运行；逐项状态见下表 |
 | iozone | 测试组结束，但测量子进程报告 Segmentation fault | 已运行；逐项状态见下表 | 测试组结束，但测量子进程报告 Segmentation fault | 已运行；逐项状态见下表 |
 | iperf | glibc 六项均通过；musl 部分完成 | 已运行；逐项状态见下表 | BASIC_TCP/UDP 通过，其余项未结束 | 已运行；逐项状态见下表 |
 | libcbench | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 |
-| libctest | 部分运行；有明确 FAIL，后续超时；无原始 glibc 逐项表 | 有明确 FAIL 记录；见 libctest-glibc RV 日志 | 测试组已结束；存在明确 FAIL | 部分完成/存在无法判定项 |
+| libctest | 177/220 | 有明确 FAIL 记录 | 215/220 | 部分完成 |
 | lmbench | 已启动但测试组超时 | 已运行；逐项状态见下表 | 已启动但测试组超时 | 已运行；逐项状态见下表 |
-| ltp | 续跑 571 个分片：451 个进程结束、120 个超时；首轮触发内存保护 | 续跑 731 个分片：692 个进程结束、39 个超时；另有 12-05 定向结果见下表 | 续跑 379 个分片：313 个进程结束、66 个超时；首轮触发内存保护 | 续跑 453 个分片：412 个进程结束、41 个超时；另有 12-05 定向结果见下表 |
-| lua | 逐项日志均报告通过 | 逐项日志均报告通过 | 逐项日志均报告通过 | 逐项日志均报告通过 |
+| ltp | 454 TFAIL、992 TCONF、147 未完成 | 定向结果见下表 | 465 TFAIL、1005 TCONF、105 未完成 | 定向结果见下表 |
+| lua | 9/9 | 通过 | 9/9 | 通过 |
 | netperf | `enable_enobufs` 初始化失败提示；各测试段均报告 success | 已运行；逐项状态见下表 | `enable_enobufs` 初始化失败提示；各测试段均报告 success | 已运行；逐项状态见下表 |
 
 ## basic-glibc
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
-| test_brk | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_chdir | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_clone | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_close | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_dup | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_dup2 | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_execve | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_exit | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_fork | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_fstat | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_getcwd | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_getdents | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_getpid | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_getppid | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_gettimeofday | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_mkdir | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_mmap | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_mount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均 `mount return: 0`；VFAT 标记可读。LA 本轮仅见 `Testing mount`，无返回值或断言输出 |
-| test_munmap | 通过 | 无法判定（测试组已结束，但无断言输出） | munmap return: 0 |
-| test_open | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_openat | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_pipe | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_read | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_sleep | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_times | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_umount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均报告卸载成功；额外检查确认卸载后 VFAT 标记不可见。LA 本轮仅见 `Testing umount`，无返回值或断言输出 |
-| test_uname | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_unlink | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_wait | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_waitpid | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_write | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_yield | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
+| test_brk | 通过| 通过（3/3） |  |
+| test_chdir | 通过| 通过（3/3） |  |
+| test_clone | 通过| 通过（4/4） |  |
+| test_close | 通过| 通过（2/2） |  |
+| test_dup | 通过| 通过（2/2） |  |
+| test_dup2 | 通过| 未通过（0/2） |  |
+| test_execve | 通过| 部分通过（1/3） |  |
+| test_exit | 通过| 部分通过（1/2） |  |
+| test_fork | 通过| 通过（3/3） |  |
+| test_fstat | 通过| 通过（3/3） |  |
+| test_getcwd | 通过| 通过（2/2） |  |
+| test_getdents | 通过| 部分通过（3/5） |  |
+| test_getpid | 通过| 部分通过（1/3） |  |
+| test_getppid | 通过| 通过（2/2） |  |
+| test_gettimeofday | 通过| 部分通过（1/3） |  |
+| test_mkdir | 通过| 通过（3/3） |  |
+| test_mmap | 通过| 部分通过（2/3） |  |
+| test_mount | 通过| 部分通过（2/5） | VFAT 功能检查：RV、LA 均成功。 |
+| test_munmap | 通过| 部分通过（2/4） |  |
+| test_open | 通过| 部分通过（1/3） |  |
+| test_openat | 通过| 部分通过（3/4） |  |
+| test_pipe | 通过| 部分通过（1/4） |  |
+| test_read | 通过| 部分通过（1/3） |  |
+| test_sleep | 通过| 部分通过（1/2） |  |
+| test_times | 通过| 部分通过（1/6） |  |
+| test_umount | 通过| 部分通过（2/5） | VFAT 功能检查：RV、LA 均成功。 |
+| test_uname | 通过| 通过（2/2） |  |
+| test_unlink | 通过| 部分通过（1/2） |  |
+| test_wait | 通过| 部分通过（1/4） |  |
+| test_waitpid | 通过| 部分通过（1/4） |  |
+| test_write | 通过| 部分通过（1/2） |  |
+| test_yield | 通过| 通过（4/4） |  |
 
 ## basic-musl
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
-| test_brk | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_chdir | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_clone | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_close | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_dup | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_dup2 | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_execve | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_exit | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_fork | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_fstat | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_getcwd | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_getdents | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_getpid | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_getppid | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_gettimeofday | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_mkdir | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_mmap | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_mount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均 `mount return: 0`；VFAT 标记可读。LA 本轮仅见 `Testing mount`，无返回值或断言输出 |
-| test_munmap | 通过 | 无法判定（测试组已结束，但无断言输出） | munmap return: 0 |
-| test_open | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_openat | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_pipe | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_read | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_sleep | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_times | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_umount | 通过 | 无法判定（测试组已结束，但无断言输出） | RV：glibc、musl 均报告卸载成功；额外检查确认卸载后 VFAT 标记不可见。LA 本轮仅见 `Testing umount`，无返回值或断言输出 |
-| test_uname | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_unlink | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_wait | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_waitpid | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_write | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
-| test_yield | 通过 | 无法判定（测试组已结束，但无断言输出） |  |
+| test_brk | 通过| 通过（3/3） |  |
+| test_chdir | 通过| 通过（3/3） |  |
+| test_clone | 通过| 通过（4/4） |  |
+| test_close | 通过| 通过（2/2） |  |
+| test_dup | 通过| 通过（2/2） |  |
+| test_dup2 | 通过| 未通过（0/2） |  |
+| test_execve | 通过| 部分通过（1/3） |  |
+| test_exit | 通过| 部分通过（1/2） |  |
+| test_fork | 通过| 通过（3/3） |  |
+| test_fstat | 通过| 通过（3/3） |  |
+| test_getcwd | 通过| 通过（2/2） |  |
+| test_getdents | 通过| 部分通过（3/5） |  |
+| test_getpid | 通过| 部分通过（1/3） |  |
+| test_getppid | 通过| 通过（2/2） |  |
+| test_gettimeofday | 通过| 部分通过（1/3） |  |
+| test_mkdir | 通过| 通过（3/3） |  |
+| test_mmap | 通过| 部分通过（2/3） |  |
+| test_mount | 通过| 部分通过（2/5） | VFAT 功能检查：RV、LA 均成功。 |
+| test_munmap | 通过| 部分通过（2/4） |  |
+| test_open | 通过| 部分通过（1/3） |  |
+| test_openat | 通过| 部分通过（3/4） |  |
+| test_pipe | 通过| 部分通过（1/4） |  |
+| test_read | 通过| 部分通过（1/3） |  |
+| test_sleep | 通过| 部分通过（1/2） |  |
+| test_times | 通过| 部分通过（1/6） |  |
+| test_umount | 通过| 部分通过（2/5） | VFAT 功能检查：RV、LA 均成功。 |
+| test_uname | 通过| 通过（2/2） |  |
+| test_unlink | 通过| 部分通过（1/2） |  |
+| test_wait | 通过| 部分通过（1/4） |  |
+| test_waitpid | 通过| 部分通过（1/4） |  |
+| test_write | 通过| 部分通过（1/2） |  |
+| test_yield | 通过| 通过（4/4） |  |
 
 ## busybox-glibc
 

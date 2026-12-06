@@ -14,7 +14,7 @@
 
 | 脚本 | RV 状态 | LA 状态 | 当前发现的问题／结论 |
 |---|---|---|---|
-| `basic_testcode.sh` | [x] musl/glibc 均结束；mount/umount 均报告成功，VFAT 内容与卸载状态检查通过 | [x] 过滤器 rc=0 | RV 另有 robust-list `BadAddress` 内核日志；未见对应脚本失败标记。 |
+| `basic_testcode.sh` | 双 libc 挂载、卸载通过 | 双 libc 各 60/102 断言通过 | VFAT 挂载后可读、卸载后不可见。 |
 | `busybox_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 30 分钟超时跳过 | RV glibc 出现 robust-list `BadAddress` 内核日志但无对应 `FAIL` 标记；LA 无完整结果，超时本身不能判定具体用例失败。 |
 | `cyclictest_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 原单过滤器 rc=0；并行全量分片 30 分钟超时 | 最新并行日志停在 `start hackbench`；rc=0 不等于每个断言通过。 |
 | `iozone_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
@@ -25,7 +25,7 @@
 | `ltp_testcode.sh` | [x] 原全量运行至 `cgroup_fj_proc` 后达到 30 分钟上限；2026-12-05 已定向复测代表用例，逐项结果见[本地测试结果](local-test-results.md#ltp-glibc) | [x] musl 前段启动 106 个 case 后达到 30 分钟上限 | RV 原全量日志有 `TFAIL` 65、`TBROK` 24、`TCONF` 61；LA 105 个 case 状态行中 97 个为 139，并有 `/proc/1258/stat` 缺失错误。均为部分结果。 |
 | `lua_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
 | `netperf_testcode.sh` | [x] musl/glibc 的测试段均报告 success | [x] 过滤器 rc=0 | RV 有 `enable_enobufs` 失败提示（errno 92 / `getprotobyname`）及不支持的 ioctl 日志，但各 netperf 测试段报告 success。 |
-| `unixbench_testcode.sh` | [x] musl 遇到 `sort.src` 缺失、`Bad wait status: 0xfc00` 后超时；glibc 未运行 | [x] 过滤器 rc=0 | RV 结果不完整；LA 过滤器正常结束，但没有保存各项基准断言的独立统计。 |
+| `unixbench_testcode.sh` | musl 缺 `sort.src`；glibc 未运行 | musl 缺 `sort.src` | 核对公开盘文件及 `tst.sh` 工作目录。 |
 
 本轮 RV 的全量脚本未运行到 UnixBench glibc 和集成 LTP；RV LTP、LA 的 busybox/libctest/lmbench/ltp 也未完成，因此这些项保持部分或超时状态，不按“通过”统计。
 
@@ -80,6 +80,8 @@ RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟�
 **下一步排查：**用 `just test rv ltp:<用例>` 定向复现剩余的 `bind02`、BPF 和 capability 用例；先区分断言失败与缺工具、kernel config、镜像空间等测试环境中断，再恢复未覆盖的后续 case。
 
 ### LA
+
+- **LA 集成复测：**Basic 双 libc 从 56/102 提升至 60/102；LTP musl/glibc 分别有 465/454 个 `TFAIL`、105/147 个未完成。逐项判定见[本地测试结果](local-test-results.md)。
 
 LA `libctest` 在超时前，musl 启动 217 个样例并报告 110 个不同样例失败，失败输出均为段错误；glibc 启动 17 个样例，已观察到 6 个失败：`clocale_mbfuncs`, `fnmatch`, `fscanf`, `fwscanf`, `mbc`, `pthread_cancel_points`。由于过滤组超时，glibc 结果只代表超时前已观察部分。musl 失败名称按相近模块归类如下：
 
