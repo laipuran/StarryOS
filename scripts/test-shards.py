@@ -309,6 +309,10 @@ def unstarted_ltp_tasks(task: Task, log_root: Path) -> list[Task]:
         return []
     libc, cases = parts
     started, _ = ltp_case_markers(task.log_path)
+    if not started:
+        # Keep a pre-test boot failure for explicit resume rather than
+        # requeuing the same case indefinitely and truncating its log.
+        return []
     return [
         recovered_ltp_task(task, libc, case, log_root)
         for case in cases

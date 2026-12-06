@@ -3,17 +3,16 @@
 use alloc::{
     collections::{btree_map::BTreeMap, vec_deque::VecDeque},
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::{
     future::poll_fn,
+    mem,
     ops::Deref,
-    sync::atomic::AtomicBool,
     task::{Poll, Waker},
-    time::Duration,
 };
 
 use axerrno::AxResult;
+use axhal::time::TimeValue;
 use axsync::Mutex;
 use axtask::{
     current,
@@ -28,79 +27,137 @@ use crate::{
     task::AsThread,
 };
 
+enum WaitState {
+    Queued(Weak<WaitQueue>),
+    Woken,
+    Cancelled,
+}
+
+struct Waiter {
+    state: SpinNoIrq<WaitState>,
+    waker: Waker,
+    bitset: u32,
+}
+
+impl Waiter {
+    fn finish(&self) -> bool {
+        let old = mem::replace(&mut *self.state.lock(), WaitState::Cancelled);
+        match old {
+            WaitState::Woken => true,
+            WaitState::Queued(queue) => {
+                if let Some(queue) = queue.upgrade() {
+                    queue.queue.lock().retain(|w| !core::ptr::eq(&**w, self));
+                }
+                false
+            }
+            WaitState::Cancelled => unreachable!(),
+        }
+    }
+}
+
 /// Wait queue used by futex.
 #[derive(Default)]
 pub struct WaitQueue {
-    queue: SpinNoIrq<VecDeque<(Waker, u32)>>,
+    queue: SpinNoIrq<VecDeque<Arc<Waiter>>>,
 }
 impl WaitQueue {
-    /// Creates a new `WaitQueue`.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Waits if the given condition is met.
-    ///
-    /// Returns `false` if the condition is not met and no actual waiting
-    /// occurs.
+    /// Tests the futex value and registers a waiter under the queue lock.
+    /// `deadline` is an absolute deadline in the timer runtime's wall clock.
     pub fn wait_if(
-        &self,
+        self: &Arc<Self>,
         bitset: u32,
-        timeout: Option<Duration>,
-        condition: impl FnOnce() -> bool,
+        deadline: Option<TimeValue>,
+        condition: impl FnOnce() -> AxResult<bool>,
     ) -> AxResult<bool> {
         let mut condition = Some(condition);
-        block_on(interruptible(future::timeout(
-            timeout,
+        let mut waiter: Option<Arc<Waiter>> = None;
+        let result = block_on(interruptible(future::timeout_at(
+            deadline,
             poll_fn(|cx| {
                 if let Some(cond) = condition.take() {
                     let mut queue = self.queue.lock();
-                    if !cond() {
-                        Poll::Ready(Ok(false))
-                    } else {
-                        queue.push_back((cx.waker().clone(), bitset));
-                        Poll::Pending
+                    if !cond()? {
+                        return Poll::Ready(Ok(false));
                     }
-                } else {
-                    Poll::Ready(Ok(true))
+                    let new_waiter = Arc::new(Waiter {
+                        state: SpinNoIrq::new(WaitState::Queued(Arc::downgrade(self))),
+                        waker: cx.waker().clone(),
+                        bitset,
+                    });
+                    queue.push_back(new_waiter.clone());
+                    waiter = Some(new_waiter);
+                } else if let Some(waiter) = &waiter
+                    && matches!(*waiter.state.lock(), WaitState::Woken)
+                {
+                    return Poll::Ready(Ok(true));
                 }
+                Poll::Pending
             }),
-        )))??
+        )));
+        // A concurrent wake that claimed this waiter before cancellation wins.
+        if waiter.is_some_and(|waiter| waiter.finish()) {
+            return Ok(true);
+        }
+        result??
     }
 
-    /// Wakes up at most `count` tasks whose bitset intersects with the given
-    /// bitmask.
+    /// Wakes up at most `count` tasks whose bitset intersects with `mask`.
     pub fn wake(&self, count: usize, mask: u32) -> usize {
         let mut woke = 0;
-        self.queue.lock().retain(|(waker, bitset)| {
-            if woke >= count || (bitset & mask) == 0 {
-                true
-            } else {
-                waker.wake_by_ref();
-                woke += 1;
-                false
+        self.queue.lock().retain(|waiter| {
+            let mut state = waiter.state.lock();
+            if matches!(*state, WaitState::Cancelled) {
+                return false;
             }
+            if woke == count || waiter.bitset & mask == 0 {
+                return true;
+            }
+            *state = WaitState::Woken;
+            waiter.waker.wake_by_ref();
+            woke += 1;
+            false
         });
         woke
     }
 
-    /// Checks if the wait queue is empty.
-    pub fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.queue.lock().is_empty()
     }
 
-    /// Requeue at most `count` tasks to the target wait queue.
-    pub fn requeue(&self, mut count: usize, target: &WaitQueue) -> usize {
-        let tasks: Vec<_> = {
-            let mut wq = self.queue.lock();
-            count = count.min(wq.len());
-            wq.drain(..count).collect()
-        };
-        if !tasks.is_empty() {
-            let mut wq = target.queue.lock();
-            wq.extend(tasks);
+    /// Requeues at most `count` live waiters.
+    pub fn requeue(self: &Arc<Self>, count: usize, target: &Arc<Self>) -> usize {
+        if Arc::ptr_eq(self, target) {
+            let mut queue = self.queue.lock();
+            queue.retain(|w| !matches!(*w.state.lock(), WaitState::Cancelled));
+            let count = count.min(queue.len());
+            queue.rotate_left(count);
+            return count;
         }
-        count
+        let (mut from, mut to);
+        // Acquire the two queue locks in the same order in both directions.
+        if Arc::as_ptr(self) < Arc::as_ptr(target) {
+            from = self.queue.lock();
+            to = target.queue.lock();
+        } else {
+            to = target.queue.lock();
+            from = self.queue.lock();
+        }
+        let mut moved = 0;
+        while moved < count {
+            let Some(waiter) = from.pop_front() else {
+                break;
+            };
+            {
+                let mut state = waiter.state.lock();
+                if matches!(*state, WaitState::Cancelled) {
+                    continue;
+                }
+                *state = WaitState::Queued(Arc::downgrade(target));
+            }
+            to.push_back(waiter);
+            moved += 1;
+        }
+        moved
     }
 }
 
@@ -157,26 +214,8 @@ impl FutexKey {
     }
 }
 
-/// The futex entry structure
-pub struct FutexEntry {
-    /// The wait queue associated with this futex.
-    pub wq: WaitQueue,
-
-    /// Used by robust list, indicates if the owner of this futex is dead.
-    pub owner_dead: AtomicBool,
-}
-
-impl FutexEntry {
-    fn new() -> Self {
-        Self {
-            wq: WaitQueue::new(),
-            owner_dead: AtomicBool::new(false),
-        }
-    }
-}
-
 /// A table mapping memory addresses to futex wait queues.
-pub struct FutexTable(Mutex<HashMap<usize, Arc<FutexEntry>>>);
+pub struct FutexTable(Mutex<HashMap<usize, Arc<WaitQueue>>>);
 
 impl FutexTable {
     /// Creates a new `FutexTable`.
@@ -208,7 +247,7 @@ impl FutexTable {
         let mut table = self.0.lock();
         let entry = table
             .entry(key)
-            .or_insert_with(|| Arc::new(FutexEntry::new()));
+            .or_insert_with(|| Arc::new(WaitQueue::default()));
         FutexGuard {
             table: self,
             key,
@@ -221,11 +260,11 @@ impl FutexTable {
 pub struct FutexGuard<'a> {
     table: &'a FutexTable,
     key: usize,
-    inner: Arc<FutexEntry>,
+    inner: Arc<WaitQueue>,
 }
 
 impl Deref for FutexGuard<'_> {
-    type Target = Arc<FutexEntry>;
+    type Target = Arc<WaitQueue>;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -234,8 +273,9 @@ impl Deref for FutexGuard<'_> {
 
 impl Drop for FutexGuard<'_> {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.inner) <= 2 && self.inner.wq.is_empty() {
-            self.table.0.lock().remove(&self.key);
+        let mut table = self.table.0.lock();
+        if Arc::strong_count(&self.inner) == 2 && self.inner.is_empty() {
+            table.remove(&self.key);
         }
     }
 }

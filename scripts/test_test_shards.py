@@ -78,6 +78,18 @@ class ResumeTasksTest(unittest.TestCase):
                 ["ltp-batch:musl:later", "ltp-batch:musl:last"],
             )
 
+    def test_timeout_before_first_case_preserves_failed_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "boot.log"
+            log.write_text("QEMU did not reach the LTP runner\n", encoding="utf-8")
+
+            for cases in ("open10", "open10,openat01"):
+                with self.subTest(cases=cases):
+                    selector = f"ltp-batch:glibc:{cases}"
+                    task = test_shards.Task("la", selector, "la-boot", log)
+                    self.assertEqual(test_shards.unstarted_ltp_tasks(task, root), [])
+
     def test_resume_requeues_only_cases_not_started_in_timed_out_batch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

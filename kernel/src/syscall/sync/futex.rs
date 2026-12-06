@@ -1,10 +1,9 @@
-use core::sync::atomic::Ordering;
-
-use axerrno::{AxError, AxResult, LinuxError};
+use axerrno::{AxError, AxResult};
+use axhal::time::{monotonic_time, wall_time};
 use axtask::current;
 use linux_raw_sys::general::{
-    FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
-    FUTEX_WAKE_BITSET, robust_list_head, timespec,
+    FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_PRIVATE_FLAG, FUTEX_REQUEUE,
+    FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, robust_list_head, timespec,
 };
 use starry_vm::{VmMutPtr, VmPtr};
 
@@ -34,58 +33,63 @@ pub fn sys_futex(
          value3: {value3}",
     );
 
-    let key = FutexKey::new_current(uaddr.addr());
+    let command = futex_op & FUTEX_CMD_MASK as u32;
+    let realtime = futex_op & FUTEX_CLOCK_REALTIME != 0;
+    if realtime && command != FUTEX_WAIT_BITSET {
+        return Err(AxError::Unsupported);
+    }
+    let bitset = if matches!(command, FUTEX_WAIT_BITSET | FUTEX_WAKE_BITSET) {
+        if value3 == 0 {
+            return Err(AxError::InvalidInput);
+        }
+        value3
+    } else {
+        u32::MAX
+    };
 
+    let key_for = |address: usize| {
+        if !address.is_multiple_of(align_of::<u32>()) {
+            return Err(AxError::InvalidInput);
+        }
+        Ok(if futex_op & FUTEX_PRIVATE_FLAG != 0 {
+            FutexKey::Private { address }
+        } else {
+            FutexKey::new_current(address)
+        })
+    };
+    let key = key_for(uaddr.addr())?;
     let futex_table = futex_table_for(&key);
-
-    let command = futex_op & (FUTEX_CMD_MASK as u32);
     match command {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
-            // Fast path
+            let deadline = if let Some(ts) = timeout.nullable() {
+                // FIXME: AnyBitPattern
+                let ts = unsafe { ts.vm_read_uninit()?.assume_init() }.try_into_time_value()?;
+                Some(if command == FUTEX_WAIT {
+                    wall_time().saturating_add(ts)
+                } else if realtime {
+                    ts
+                } else {
+                    wall_time().saturating_add(ts.saturating_sub(monotonic_time()))
+                })
+            } else {
+                None
+            };
             if uaddr.vm_read()? != value {
                 return Err(AxError::WouldBlock);
             }
 
-            let timeout = if let Some(ts) = timeout.nullable() {
-                // FIXME: AnyBitPattern
-                let ts = unsafe { ts.vm_read_uninit()?.assume_init() }.try_into_time_value()?;
-                Some(ts)
-            } else {
-                None
-            };
-
-            let futex = futex_table.get_or_insert(&key);
-
-            let bitset = if command == FUTEX_WAIT_BITSET {
-                value3
-            } else {
-                u32::MAX
-            };
-
-            if !futex
-                .wq
-                .wait_if(bitset, timeout, || uaddr.vm_read() == Ok(value))?
+            if !futex_table
+                .get_or_insert(&key)
+                .wait_if(bitset, deadline, || Ok(uaddr.vm_read()? == value))?
             {
                 return Err(AxError::WouldBlock);
             }
-
-            if futex.owner_dead.swap(false, Ordering::SeqCst) {
-                Err(AxError::from(LinuxError::EOWNERDEAD))
-            } else {
-                Ok(0)
-            }
+            Ok(0)
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
-            let futex = futex_table.get(&key);
-            let mut count = 0;
-            if let Some(futex) = futex {
-                let bitset = if command == FUTEX_WAKE_BITSET {
-                    value3
-                } else {
-                    u32::MAX
-                };
-                count = futex.wq.wake(value as _, bitset);
-            }
+            let count = futex_table
+                .get(&key)
+                .map_or(0, |futex| futex.wake(value as usize, bitset));
             axtask::yield_now();
             Ok(count as _)
         }
@@ -95,17 +99,15 @@ pub fn sys_futex(
                 return Err(AxError::WouldBlock);
             }
             let value2 = assert_unsigned(timeout.addr() as u32)?;
-
-            let futex = futex_table.get(&key);
-            let key2 = FutexKey::new_current(uaddr2.addr());
-            let table2 = futex_table_for(&key2);
-            let futex2 = table2.get_or_insert(&key2);
+            let key2 = key_for(uaddr2.addr())?;
 
             let mut count = 0;
-            if let Some(futex) = futex {
-                count = futex.wq.wake(value as _, u32::MAX);
-                if count == value as usize {
-                    count += futex.wq.requeue(value2 as _, &futex2.wq) as usize;
+            if let Some(futex) = futex_table.get(&key) {
+                count = futex.wake(value as usize, u32::MAX);
+                if count == value as usize && value2 != 0 {
+                    let table2 = futex_table_for(&key2);
+                    let futex2 = table2.get_or_insert(&key2);
+                    count += futex.requeue(value2 as usize, &futex2);
                 }
             }
             Ok(count as _)

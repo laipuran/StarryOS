@@ -69,11 +69,10 @@ impl TcpSocket {
             rx_closed: AtomicBool::new(false),
             poll_rx_closed: PollSet::new(),
         };
-        result.with_smol_socket(|socket| {
-            result
-                .general
-                .set_device_mask(get_service().device_mask_for(&socket.get_bound_endpoint()));
-        });
+        let endpoint = result.with_smol_socket(|socket| socket.get_bound_endpoint());
+        result
+            .general
+            .set_device_mask(get_service().device_mask_for(&endpoint));
         result
     }
 }
@@ -228,23 +227,23 @@ impl SocketOps for TcpSocket {
                     SOCKET_SET.bind_check(local_addr.ip().into(), local_addr.port())?;
                 }
 
+                let endpoint = IpListenEndpoint {
+                    addr: if local_addr.ip().is_unspecified() {
+                        None
+                    } else {
+                        Some(local_addr.ip().into())
+                    },
+                    port: local_addr.port(),
+                };
                 self.with_smol_socket(|socket| {
                     if socket.get_bound_endpoint().port != 0 {
                         return Err(AxError::InvalidInput);
                     }
-                    let endpoint = IpListenEndpoint {
-                        addr: if local_addr.ip().is_unspecified() {
-                            None
-                        } else {
-                            Some(local_addr.ip().into())
-                        },
-                        port: local_addr.port(),
-                    };
                     socket.set_bound_endpoint(endpoint);
-                    self.general
-                        .set_device_mask(get_service().device_mask_for(&endpoint));
                     Ok(())
                 })?;
+                self.general
+                    .set_device_mask(get_service().device_mask_for(&endpoint));
                 debug!("TCP socket {}: binding to {}", self.handle, local_addr);
                 Ok(())
             })
@@ -268,9 +267,9 @@ impl SocketOps for TcpSocket {
                 let remote_endpoint = IpEndpoint::from(remote_addr);
                 let mut bound_endpoint =
                     self.with_smol_socket(|socket| socket.get_bound_endpoint());
+                let mut service = get_service();
                 if bound_endpoint.addr.is_none() {
-                    bound_endpoint.addr =
-                        Some(get_service().get_source_address(&remote_endpoint.addr));
+                    bound_endpoint.addr = Some(service.get_source_address(&remote_endpoint.addr));
                 }
                 if bound_endpoint.port == 0 {
                     bound_endpoint.port = get_ephemeral_port()?;
@@ -280,16 +279,12 @@ impl SocketOps for TcpSocket {
                     bound_endpoint, remote_endpoint
                 );
 
+                let device_mask = service.device_mask_for(&bound_endpoint);
                 self.with_smol_socket(|socket| {
                     socket.set_bound_endpoint(bound_endpoint);
-                    self.general
-                        .set_device_mask(get_service().device_mask_for(&bound_endpoint));
+                    self.general.set_device_mask(device_mask);
                     socket
-                        .connect(
-                            get_service().iface.context(),
-                            remote_endpoint,
-                            bound_endpoint,
-                        )
+                        .connect(service.iface.context(), remote_endpoint, bound_endpoint)
                         .map_err(|e| match e {
                             smol::ConnectError::InvalidState => {
                                 ax_err_type!(AlreadyConnected)

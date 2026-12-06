@@ -236,9 +236,13 @@ impl TaskInner {
     #[inline]
     pub fn poll_interrupt(&self, cx: &Context) -> Poll<()> {
         if self.interrupted.swap(false, Ordering::AcqRel) {
+            return Poll::Ready(());
+        }
+        self.interrupt_waker.register(cx.waker());
+        // An interrupt before registration may have had no waker to notify.
+        if self.interrupted.swap(false, Ordering::AcqRel) {
             Poll::Ready(())
         } else {
-            self.interrupt_waker.register(cx.waker());
             Poll::Pending
         }
     }

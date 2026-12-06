@@ -89,7 +89,7 @@ contest-build-rv: $(AXCONFIG_GEN)
 	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(RUN_DIR)/rv/axconfig.toml OUT_DIR=$(RUN_DIR)/rv/app TARGET_DIR=$(RUN_DIR)/rv/cargo-target MEM=$(MEM) SMP=$(SMP) BUS=mmio ELF_ONLY=y RUN_MODE="$(RUN_MODE)" TEST_ONLY="$(TEST_ONLY)" build
 
 contest-run-la: contest-build-la
-	@MEM="$(MEM)" SMP="$(SMP)" CI_TEST="$(CI_TEST)" QEMU_ARGS="$(QEMU_ARGS)" bash scripts/run-contest.sh la "$(RUN_DIR)/la/app/starryos_loongarch64-qemu-virt.elf" "$(TEST_IMAGE_LA)" "$(SNAPSHOT)"
+	@MEM="$(MEM)" SMP="$(SMP)" CI_TEST="$(CI_TEST)" QEMU_ARGS="$(QEMU_ARGS)" TEST_ONLY="$(TEST_ONLY)" RUN_MODE="$(RUN_MODE)" bash scripts/run-contest.sh la "$(RUN_DIR)/la/app/starryos_loongarch64-qemu-virt.elf" "$(TEST_IMAGE_LA)" "$(SNAPSHOT)"
 
 contest-build-la: $(AXCONFIG_GEN)
 	@$(MAKE) -C make ARCH=loongarch64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(RUN_DIR)/la/axconfig.toml OUT_DIR=$(RUN_DIR)/la/app TARGET_DIR=$(RUN_DIR)/la/cargo-target MEM=$(MEM) SMP=$(SMP) ELF_ONLY=y RUN_MODE="$(RUN_MODE)" TEST_ONLY="$(TEST_ONLY)" build
