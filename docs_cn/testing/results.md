@@ -14,7 +14,7 @@
 
 | 脚本 | RV 状态 | LA 状态 | 当前发现的问题／结论 |
 |---|---|---|---|
-| `basic_testcode.sh` | 双 libc 挂载、卸载通过 | 双 libc 各 60/102 断言通过 | VFAT 挂载后可读、卸载后不可见。 |
+| `basic_testcode.sh` | 双 libc 单盘布局 mount 返回 `-19`、umount 未执行；`test_pipe` 输出成功文本 | 双 libc 各 60/102 断言通过 | RV VFAT fixture 下 mount/umount 曾通过；平台 basic 分值中 RV mount/umount 为 0、pipe 为 `1/4`，pipe 分值仍待解释。 |
 | `busybox_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 30 分钟超时跳过 | RV glibc 出现 robust-list `BadAddress` 内核日志但无对应 `FAIL` 标记；LA 无完整结果，超时本身不能判定具体用例失败。 |
 | `cyclictest_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 原单过滤器 rc=0；并行全量分片 30 分钟超时 | 最新并行日志停在 `start hackbench`；rc=0 不等于每个断言通过。 |
 | `iozone_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
@@ -54,6 +54,16 @@
 以下列出失败和阻塞的详细证据；各脚本的完成状态以 checklist 为准。模块归类是排查方向，不代表已确认根因。
 
 ### RV
+
+#### basic 官方分值与本地设备布局差异
+
+2026-12-06 官方 RV basic 中，glibc、musl 各得 89 分；`test_mount`、`test_umount` 均为 0，`test_pipe` 均为 `1/4`，见[平台评测结果](contest-results.md)。本地 VFAT fixture 另挂载带 MBR 的 FAT16 磁盘为 `/dev/vda`，并将测试 EXT4 镜像挂为 `/dev/vdb`；这验证了 VFAT 分区挂载能力，不代表平台启动布局。
+
+赛题说明将无分区表的 EXT4 测试镜像作为总线 0 的唯一测试盘，RV basic 的 mount/umount 用例则指定 `/dev/vda2` 和 `vfat`。使用官方评测源码构建的 ELF，在固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot` 下仅挂载公开 EXT4 镜像时，glibc、musl 的 mount 均返回 `-19`（`ENODEV`）；umount 的前置 mount 也失败，因此没有调用 umount。该结果与缺少 VFAT 分区设备的布局相符，不能作为内核修复回归证据。平台内部镜像未提供给本地复现，且平台 QEMU 版本与本地不同，仍需以平台实际镜像确认。
+
+同一单盘运行中，glibc、musl 的 `test_pipe` 均输出 `Write to pipe successfully.` 并到达 `END test_pipe`。本地证据不能解释平台为何只计 `1/4`，也不能据此认定内核缺陷。
+
+**下一步：**取得平台实际测试镜像版本或摘要、`test_pipe` 原始串口输出及评分条件，再按相同镜像和 QEMU 环境重放 glibc、musl basic。此前重跑本地 VFAT fixture 时 glibc 测试停在 `test_fork` 后被手动停止，musl 未启动；该次未复核 mount/umount，不覆盖此前 fixture 通过记录。详见[本地测试结果](local-test-results.md)。
 
 `libctest` 中 musl 未见 `FAIL` 标记；glibc 记录 45 次失败执行、涉及 24 个不同样例：
 

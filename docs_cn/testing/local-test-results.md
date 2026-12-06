@@ -5,6 +5,9 @@
 - 2026-12-05 RV 定向命令：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:accept03 ltp:bind01 ltp:capget01`；补充边界回归：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:faccessat201 ltp:faccessat202`。每个过滤用例分别运行 musl 与 glibc。
 - 2026-12-05 追加 RV `basic_testcode.sh` 定向复测：使用固定 Dev Container、1 GiB、单核、`-snapshot`，临时构造 MBR/FAT16 `vda` 并将原 EXT4 测试盘置于 `vdb`。glibc、musl 的 mount/umount 均通过；独立检查确认挂载后可读到 VFAT 标记、卸载后标记不可见。
 - 2026-12-06 验证本地检查隔离：固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`；RV `basic_testcode.sh` 及 `musl:basic_testcode.sh` 均退出 0。musl/glibc 的 basic 测试组 mount/umount 均报告成功；独立脚本确认 VFAT 标记可读且卸载后不可见。启动器通过 `debugfs` 修改测试盘临时副本，原始公开测试盘不变；检查代码未编入评测 ELF。
+- 2026-12-06 RV 单盘布局对照：固定 Dev Container 中以 `make kernel-rv` 构建 RV ELF，SHA-256 为 `c99c94ae9dd45823d65d12b3fe7976e40b248ed7e5ba8b7ffb2cf831d3b6abc3`；源码对应官方评测提交 `27615990860e827ee5ab72ac498c344cc86360fa`。使用公开 EXT4 测试盘作为唯一 `/dev/vda`，QEMU 10.0.2、1 GiB、单核、`-snapshot`，分别运行 glibc/musl basic。两种 libc 的 mount 均返回 `-19`（`ENODEV`）；umount 的前置 mount 同样失败，因此未执行卸载。两种 libc 的 `test_pipe` 均输出成功文本并到达结束标记，官方 `1/4` 分值仍未解释。公开测试盘和 QEMU 版本与平台环境不同；原始日志保存在 `/tmp/opencode/T-20261206-001/`。
+- 2026-12-06 曾尝试重跑 VFAT fixture：glibc 过滤组停在 `test_fork` 超过 14 分钟后由宿主停止临时容器，musl 组未启动；本次未验证 mount/umount，不能替代此前 fixture 通过记录。日志保存在 `/tmp/opencode/T-20261206-001/vfat-fixture-basic.log`。
+- 本轮 RV basic 结论同时区分单盘评测式布局和 VFAT fixture 布局；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
 - LA 集成结果（含 VFAT）：Basic 双 libc 各 60/102，合入前各 56/102；实际挂载、卸载均成功。
 - LA UnixBench：musl 缺 `sort.src`。
 - LA 并行 LTP（最多 5 路）：逐项数据见集成工作树 `target/la-full-parallel-1g/20261205-160828-629105/ltp-cases.csv`。
@@ -14,7 +17,7 @@
 
 | 测试点 | glibc-LA | glibc-RV | musl-LA | musl-RV |
 | --- | --- | --- | --- | --- |
-| basic | 60/102 断言通过 | mount、umount 均通过 | 60/102 断言通过 | mount、umount 均通过 |
+| basic | 60/102 断言通过 | VFAT fixture 下 mount/umount 通过；单盘布局 mount 返回 `-19` | 60/102 断言通过 | VFAT fixture 下 mount/umount 通过；单盘布局 mount 返回 `-19` |
 | busybox | 54/55，`busybox kill 10` 未通过 | 部分完成 | 54/55，`busybox kill 10` 未通过 | 逐项见下表 |
 | cyclictest | 存在明确失败 | 已运行；逐项状态见下表 | 存在明确失败 | 已运行；逐项状态见下表 |
 | iozone | 测试组结束，但测量子进程报告 Segmentation fault | 已运行；逐项状态见下表 | 测试组结束，但测量子进程报告 Segmentation fault | 已运行；逐项状态见下表 |
@@ -47,15 +50,15 @@
 | test_gettimeofday | 通过| 部分通过（1/3） |  |
 | test_mkdir | 通过| 通过（3/3） |  |
 | test_mmap | 通过| 部分通过（2/3） |  |
-| test_mount | 通过| 部分通过（2/5） | VFAT 功能检查：RV、LA 均成功。 |
+| test_mount | VFAT fixture 下通过；单盘布局下失败（`-19`）| 部分通过（2/5） | RV：fixture 下挂载成功，单盘公开 EXT4 镜像下 glibc/musl 均返回 `-19`。LA：VFAT 功能检查成功。 |
 | test_munmap | 通过| 部分通过（2/4） |  |
 | test_open | 通过| 部分通过（1/3） |  |
 | test_openat | 通过| 部分通过（3/4） |  |
-| test_pipe | 通过| 部分通过（1/4） |  |
+| test_pipe | 本地单盘运行输出成功文本并结束；官方分值 `1/4` 未解释| 部分通过（1/4） | RV：glibc/musl 均输出 `Write to pipe successfully.` 并到达 `END test_pipe`。 |
 | test_read | 通过| 部分通过（1/3） |  |
 | test_sleep | 通过| 部分通过（1/2） |  |
 | test_times | 通过| 部分通过（1/6） |  |
-| test_umount | 通过| 部分通过（2/5） | VFAT 功能检查：RV、LA 均成功。 |
+| test_umount | VFAT fixture 下通过；单盘布局未执行卸载| 部分通过（2/5） | RV：fixture 下卸载成功；单盘布局的前置 mount 均返回 `-19`，未调用 umount。LA：VFAT 功能检查成功。 |
 | test_uname | 通过| 通过（2/2） |  |
 | test_unlink | 通过| 部分通过（1/2） |  |
 | test_wait | 通过| 部分通过（1/4） |  |
@@ -84,15 +87,15 @@
 | test_gettimeofday | 通过| 部分通过（1/3） |  |
 | test_mkdir | 通过| 通过（3/3） |  |
 | test_mmap | 通过| 部分通过（2/3） |  |
-| test_mount | 通过| 部分通过（2/5） | VFAT 功能检查：RV、LA 均成功。 |
+| test_mount | VFAT fixture 下通过；单盘布局下失败（`-19`）| 部分通过（2/5） | RV：fixture 下挂载成功，单盘公开 EXT4 镜像下 glibc/musl 均返回 `-19`。LA：VFAT 功能检查成功。 |
 | test_munmap | 通过| 部分通过（2/4） |  |
 | test_open | 通过| 部分通过（1/3） |  |
 | test_openat | 通过| 部分通过（3/4） |  |
-| test_pipe | 通过| 部分通过（1/4） |  |
+| test_pipe | 本地单盘运行输出成功文本并结束；官方分值 `1/4` 未解释| 部分通过（1/4） | RV：glibc/musl 均输出 `Write to pipe successfully.` 并到达 `END test_pipe`。 |
 | test_read | 通过| 部分通过（1/3） |  |
 | test_sleep | 通过| 部分通过（1/2） |  |
 | test_times | 通过| 部分通过（1/6） |  |
-| test_umount | 通过| 部分通过（2/5） | VFAT 功能检查：RV、LA 均成功。 |
+| test_umount | VFAT fixture 下通过；单盘布局未执行卸载| 部分通过（2/5） | RV：fixture 下卸载成功；单盘布局的前置 mount 均返回 `-19`，未调用 umount。LA：VFAT 功能检查成功。 |
 | test_uname | 通过| 通过（2/2） |  |
 | test_unlink | 通过| 部分通过（1/2） |  |
 | test_wait | 通过| 部分通过（1/4） |  |
