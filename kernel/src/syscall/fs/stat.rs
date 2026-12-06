@@ -2,16 +2,17 @@ use core::ffi::{c_char, c_int};
 
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
-use axfs_ng_vfs::Location;
+use axfs_ng_vfs::{Location, path::MAX_NAME_LEN};
 use axtask::current;
 use linux_raw_sys::general::{
     __kernel_fsid_t, AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE,
-    AT_SYMLINK_NOFOLLOW, R_OK, STATX__RESERVED, W_OK, X_OK, stat, statfs, statx,
+    AT_SYMLINK_NOFOLLOW, PIPEFS_MAGIC, R_OK, STATX__RESERVED, W_OK, X_OK, stat, statfs, statx,
 };
+use memory_addr::PAGE_SIZE_4K;
 use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::{
-    file::{File, FileLike, resolve_at, resolve_at_with_check},
+    file::{Directory, File, Pipe, get_file_like, resolve_at, resolve_at_with_check},
     mm::vm_load_string,
     task::AsThread,
 };
@@ -139,21 +140,8 @@ pub fn sys_faccessat2(dirfd: c_int, path: *const c_char, mode: u32, flags: u32) 
         (credentials.real_uid, credentials.real_gid)
     };
     let groups = proc_data.supplementary_groups();
-    let mut check_search = |directory: &Location| {
-        if uid == 0 {
-            return Ok(());
-        }
-        let metadata = directory.metadata()?;
-        check_access_mode(
-            metadata.mode.bits(),
-            metadata.uid,
-            metadata.gid,
-            uid,
-            gid,
-            &groups,
-            X_OK,
-        )
-    };
+    let mut check_search =
+        |directory: &Location| check_directory_search(directory, uid, gid, &groups);
     let file = resolve_at_with_check(dirfd, path.as_deref(), flags, &mut check_search)?;
     let stat = file.stat()?;
     check_access_mode(
@@ -166,6 +154,27 @@ pub fn sys_faccessat2(dirfd: c_int, path: *const c_char, mode: u32, flags: u32) 
         mode,
     )?;
     Ok(0)
+}
+
+fn check_directory_search(
+    directory: &Location,
+    uid: u32,
+    gid: u32,
+    groups: &[u32],
+) -> AxResult<()> {
+    if uid == 0 {
+        return Ok(());
+    }
+    let metadata = directory.metadata()?;
+    check_access_mode(
+        metadata.mode.bits(),
+        metadata.uid,
+        metadata.gid,
+        uid,
+        gid,
+        groups,
+        X_OK,
+    )
 }
 
 fn check_access_mode(
@@ -222,19 +231,41 @@ pub fn sys_statfs(path: *const c_char, buf: *mut statfs) -> AxResult<isize> {
     let path = vm_load_string(path)?;
     debug!("sys_statfs <= path: {path:?}");
 
-    buf.vm_write(statfs(
-        &FS_CONTEXT
-            .lock()
-            .resolve(path)?
-            .mountpoint()
-            .root_location(),
-    )?)?;
+    let task = current();
+    let proc_data = &task.as_thread().proc_data;
+    let credentials = proc_data.credentials();
+    let uid = credentials.effective_uid;
+    let groups = (uid != 0).then(|| proc_data.supplementary_groups());
+    let loc = FS_CONTEXT.lock().resolve_with_check(path, &mut |dir| {
+        check_directory_search(
+            dir,
+            uid,
+            credentials.effective_gid,
+            groups.as_deref().unwrap_or_default(),
+        )
+    })?;
+    buf.vm_write(statfs(&loc)?)?;
     Ok(0)
 }
 
 pub fn sys_fstatfs(fd: i32, buf: *mut statfs) -> AxResult<isize> {
     debug!("sys_fstatfs <= fd: {fd}");
 
-    buf.vm_write(statfs(File::from_fd(fd)?.inner().location())?)?;
+    let file = get_file_like(fd)?;
+    let result = if let Some(file) = file.downcast_ref::<File>() {
+        statfs(file.inner().location())?
+    } else if let Some(dir) = file.downcast_ref::<Directory>() {
+        statfs(dir.inner())?
+    } else if file.is::<Pipe>() {
+        let mut result: statfs = unsafe { core::mem::zeroed() };
+        result.f_type = PIPEFS_MAGIC as _;
+        result.f_bsize = PAGE_SIZE_4K as _;
+        result.f_frsize = PAGE_SIZE_4K as _;
+        result.f_namelen = MAX_NAME_LEN as _;
+        result
+    } else {
+        return Err(AxError::InvalidInput);
+    };
+    buf.vm_write(result)?;
     Ok(0)
 }

@@ -712,8 +712,10 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `bind01` 定向回归 | 修复前 6 pass、1 fail、状态码 1；修复后 7 pass、0 fail、状态码 0 | 未运行 | 基线绑定非本地地址成功，预期 `EADDRNOTAVAIL (99)`；修复后相关 errno 断言覆盖 `EINVAL (22)`、`ENOTSOCK (88)`、`EAFNOSUPPORT (97)`、`EADDRNOTAVAIL (99)`、`EBADF (9)`、`ENOTDIR (20)`。只见启动期 `No vsock device found!` 警告，无 panic |
 | `capget01` 定向回归 | 修复前 3 pass、3 fail、状态码 1；修复后 6 pass、0 fail、状态码 0 | 未运行 | 基线 capget v1/v2 返回 `EINVAL (22)`，丢弃后 `CAP_NET_RAW` 仍出现在有效集合；修复后 v1/v2/v3 均通过且 `CAP_NET_RAW` 已从有效集合移除。无用例相关内核错误或 panic |
 | `getdents01/02`、`rename01/03/06`、`rmdir01` 定向回归 | 各用例 0 fail、状态码 0；`getdents02` 8 pass、2 skip | 各用例 0 fail、状态码 0；`getdents02` 8 pass、2 skip | LA `getdents02` 修复前 6 pass、2 fail，修复后通过打开的 fd 枚举已删除的 tmpfs 目录返回 `ENOENT`。固定 Dev Container，1 GiB、单核、`-snapshot` |
-| `faccessat201` 定向回归 | 通过（7 pass、0 fail；LTP 状态码 0） | 未运行 | `flags=0`、`AT_EACCESS (512)`、`AT_SYMLINK_NOFOLLOW (256)` 的路径检查断言均通过；无 panic |
-| `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 未运行 | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
+| `statfs03` / `statfs03_64` | 各 1 通过 | 各 1 通过 | 固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`。LA `statfs03` 修复前错误接受缺少目录搜索权限的路径，修复后返回 `EACCES`。 |
+| `fstatfs01` / `fstatfs01_64` / `fstatfs02` / `statfs02` | 分别 2、2、2、6 通过，0 失败 | 分别 2、2、2、6 通过，0 失败 | LA `fstatfs01` 修复前普通文件通过、管道失败；修复后两项通过。另用 LA 探针确认普通文件及目录的 `O_PATH` fd、管道读写端及 `PIPEFS_MAGIC`。 |
+| `faccessat201` 定向回归 | 通过（7 pass、0 fail；LTP 状态码 0） | 通过（7 项） | `flags=0`、`AT_EACCESS (512)`、`AT_SYMLINK_NOFOLLOW (256)` 的路径检查断言均通过；无 panic |
+| `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 通过（6 项） | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
 | `ftruncate01`、`ftruncate01_64` 定向回归 | 均 2 pass、0 fail | 均 2 pass、0 fail | 固定 Dev Container，1 GiB、单核、`-snapshot`；每个变体的 LTP 状态码为 0 |
 | `ftruncate03`、`ftruncate03_64` 定向回归 | 均 4 pass、0 fail | 均 4 pass、0 fail | LA `ftruncate03` 修复前 1 pass、3 fail；修复后 socket、只读 fd、负长度均为 `EINVAL`，无效 fd 为 `EBADF`。每个变体的 LTP 状态码为 0 |
 | `fcntl02` / `fcntl02_64` | 两用例各 6 通过、0 失败 | 修复前各 6 通过、2 失败；修复后各 6 通过、0 失败 | 2026-12-06 固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot` 定向复测。LA 原先在下限 10、100 时均返回 4；修复后分别返回 10、100。各用例退出 0。 |
@@ -737,8 +739,10 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `bind01` 定向回归 | 修复前 6 pass、1 fail、状态码 1；修复后 7 pass、0 fail、状态码 0 | 未运行 | 基线绑定非本地地址成功，预期 `EADDRNOTAVAIL (99)`；修复后相关 errno 断言覆盖 `EINVAL (22)`、`ENOTSOCK (88)`、`EAFNOSUPPORT (97)`、`EADDRNOTAVAIL (99)`、`EBADF (9)`、`ENOTDIR (20)`。只见启动期 `No vsock device found!` 警告，无 panic |
 | `capget01` 定向回归 | 修复前 3 pass、3 fail、状态码 1；修复后 6 pass、0 fail、状态码 0 | 未运行 | 基线 capget v1/v2 返回 `EINVAL (22)`，丢弃后 `CAP_NET_RAW` 仍出现在有效集合；修复后 v1/v2/v3 均通过且 `CAP_NET_RAW` 已从有效集合移除。无用例相关内核错误或 panic |
 | `getdents01/02`、`rename01/03/06`、`rmdir01` 定向回归 | 各用例 0 fail、状态码 0；`getdents02` 12 pass、1 skip | 各用例 0 fail、状态码 0；`getdents02` 8 pass、2 skip | LA `getdents02` 修复前 6 pass、2 fail，修复后通过打开的 fd 枚举已删除的 tmpfs 目录返回 `ENOENT`。固定 Dev Container，1 GiB、单核、`-snapshot` |
-| `faccessat201` 定向回归 | 通过（7 pass、0 fail；LTP 状态码 0） | 未运行 | `flags=0`、`AT_EACCESS (512)`、`AT_SYMLINK_NOFOLLOW (256)` 的路径检查断言均通过；无 panic |
-| `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 未运行 | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
+| `statfs03` / `statfs03_64` | 各 1 通过 | 各 1 通过 | 与 glibc 同轮同配置，LA `statfs03` 修复前 1 项失败；修复后禁访问路径返回 `EACCES`。 |
+| `fstatfs01` / `fstatfs01_64` / `fstatfs02` / `statfs02` | 分别 2、2、2、6 通过，0 失败 | 分别 2、2、2、6 通过，0 失败 | LA `fstatfs01` 管道项由失败变为通过。边界覆盖无效 fd 和无效输出指针。 |
+| `faccessat201` 定向回归 | 通过（7 pass、0 fail；LTP 状态码 0） | 通过（7 项） | `flags=0`、`AT_EACCESS (512)`、`AT_SYMLINK_NOFOLLOW (256)` 的路径检查断言均通过；无 panic |
+| `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 通过（6 项） | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
 | `ftruncate01`、`ftruncate01_64` 定向回归 | 均 2 pass、0 fail | 均 2 pass、0 fail | 固定 Dev Container，1 GiB、单核、`-snapshot`；每个变体的 LTP 状态码为 0 |
 | `ftruncate03`、`ftruncate03_64` 定向回归 | 均 4 pass、0 fail | 均 4 pass、0 fail | LA `ftruncate03` 修复前 1 pass、3 fail；修复后 socket、只读 fd、负长度均为 `EINVAL`，无效 fd 为 `EBADF`。每个变体的 LTP 状态码为 0 |
 | `fcntl02` / `fcntl02_64` | 两用例各 6 通过、0 失败 | 修复前各 6 通过、2 失败；修复后各 6 通过、0 失败 | 与 glibc 同轮同配置。LA 最小 fd 10、100 均按请求返回；各用例退出 0。 |
