@@ -9,11 +9,7 @@ mod timer;
 mod user;
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::{
-    cell::RefCell,
-    ops::Deref,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering},
-};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
 use axpoll::PollSet;
 use axsync::{Mutex, spin::SpinNoIrq};
@@ -29,20 +25,6 @@ use starry_signal::{
 
 pub use self::{futex::*, ops::*, resources::*, signal::*, stat::*, timer::*, user::*};
 use crate::{file::FdTable, mm::AddrSpace};
-
-///  A wrapper type that assumes the inner type is `Sync`.
-#[repr(transparent)]
-pub struct AssumeSync<T>(pub T);
-
-unsafe impl<T> Sync for AssumeSync<T> {}
-
-impl<T> Deref for AssumeSync<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
 
 /// The inner data of a thread.
 pub struct Thread {
@@ -66,11 +48,8 @@ pub struct Thread {
     /// The thread-level signal manager
     pub signal: Arc<ThreadSignalManager>,
 
-    /// Time manager
-    ///
-    /// This is assumed to be `Sync` because it's only borrowed mutably during
-    /// context switches, which is exclusive to the current thread.
-    pub time: AssumeSync<RefCell<TimeManager>>,
+    /// Time accounting and timers, also read from other tasks through procfs.
+    pub time: SpinNoIrq<TimeManager>,
 
     /// The OOM score adjustment value.
     oom_score_adj: AtomicI32,
@@ -94,7 +73,7 @@ impl Thread {
             files: RwLock::new(files),
             clear_child_tid: AtomicUsize::new(0),
             robust_list_head: AtomicUsize::new(0),
-            time: AssumeSync(RefCell::new(TimeManager::new())),
+            time: SpinNoIrq::new(TimeManager::new()),
             exit: Arc::new(AtomicBool::new(false)),
             oom_score_adj: AtomicI32::new(200),
             accessing_user_memory: AtomicBool::new(false),

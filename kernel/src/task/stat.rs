@@ -84,6 +84,9 @@ impl TaskStat {
         let ppid = proc.parent().map_or(0, |p| p.pid());
         let pgrp = proc.group().pgid();
         let session = proc.group().session().sid();
+        let (utime, stime) = thread.time.lock().output();
+        // Linux exports procfs CPU times in USER_HZ units (100 ticks per second).
+        const TICK_MILLIS: u128 = 10;
         Ok(Self {
             pid,
             comm: comm.to_owned(),
@@ -91,6 +94,8 @@ impl TaskStat {
             ppid,
             pgrp,
             session,
+            utime: (utime.as_millis() / TICK_MILLIS) as u64,
+            stime: (stime.as_millis() / TICK_MILLIS) as u64,
             num_threads: proc.threads().len() as u32,
             exit_signal: proc_data.exit_signal.unwrap_or(Signo::SIGCHLD) as u8,
             exit_code: proc.exit_code(),

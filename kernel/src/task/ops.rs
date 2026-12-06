@@ -10,7 +10,7 @@ use bytemuck::AnyBitPattern;
 use linux_raw_sys::general::{FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS, ROBUST_LIST_LIMIT};
 use spin::RwLock;
 use starry_process::{Pid, ProcessGroup, Session};
-use starry_signal::{SignalInfo, Signo};
+use starry_signal::{SignalInfo, SignalSet, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
 use weak_map::WeakMap;
 
@@ -106,33 +106,36 @@ pub fn get_process_group(pgid: Pid) -> AxResult<Arc<ProcessGroup>> {
         .ok_or(AxError::NoSuchProcess)
 }
 
-/// Poll the timer
+/// Poll the timer.
 pub fn poll_timer(task: &TaskInner) {
-    let Some(thr) = task.try_as_thread() else {
-        return;
-    };
-    let Ok(mut time) = thr.time.try_borrow_mut() else {
-        // reentrant borrow, likely IRQ
-        return;
-    };
-    time.poll(|signo| {
-        send_signal_thread_inner(task, thr, SignalInfo::new_kernel(signo));
-    });
+    update_timer(task, None);
 }
 
 /// Sets the timer state.
 pub fn set_timer_state(task: &TaskInner, state: TimerState) {
+    update_timer(task, Some(state));
+}
+
+fn update_timer(task: &TaskInner, state: Option<TimerState>) {
     let Some(thr) = task.try_as_thread() else {
         return;
     };
-    let Ok(mut time) = thr.time.try_borrow_mut() else {
-        // reentrant borrow, likely IRQ
-        return;
-    };
-    time.poll(|signo| {
+    let mut expired = SignalSet::default();
+    {
+        let mut time = thr.time.lock();
+        time.poll(|signo| {
+            expired.add(signo);
+        });
+        if let Some(state) = state {
+            time.set_state(state);
+        }
+    }
+
+    // Signal delivery can wake tasks; do not hold the time lock across it.
+    let all = !SignalSet::default();
+    while let Some(signo) = expired.dequeue(&all) {
         send_signal_thread_inner(task, thr, SignalInfo::new_kernel(signo));
-    });
-    time.set_state(state);
+    }
 }
 
 #[repr(C)]

@@ -699,6 +699,8 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
 | 全量执行状态 | 部分运行；续跑 692/731 个分片进程结束、39 个超时 | 部分运行；续跑 451/571 个分片进程结束、120 个超时 | LA：首轮触发内存保护；RV/LA 的 `finished` 均仅表示进程结束，不代表测试通过 |
+| `clock_gettime01` | 16 通过、0 失败 | 修复前准备阶段超时；修复后 16 通过、0 失败 | 固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`。修复前 LA 双 libc 各在 30 秒后被停止；修复后 `/proc/self/stat` 可报告非零 `utime`，测试进入并完成两种调用变体。 |
+| `getitimer01` / `setitimer01` / `getrusage01` / `times01` | 分别 30、18、2、1 通过，0 失败 | 分别 30、18、2、1 通过，0 失败 | 同配置验证计时器读写、到期信号与 CPU 时间调用；未复测 `times03` 或多线程进程的 CPU 时间聚合。 |
 | `close_range02` 定向回归 | 11 pass、0 fail、状态码 0 | 11 pass、0 fail、状态码 0 | LA 基线以 `UINT_MAX` 为上下界返回 `EINVAL`，`CLOSE_RANGE_UNSHARE` 后挂起。修复后两者均通过，子任务关闭 fd 不影响共享原表的父任务；单独探针同时验证同进程线程、`exec` 和自身 `pidfd_getfd`。固定 Dev Container，1 GiB、单核、`-snapshot` |
 | `access01` 定向回归 | 修复前 150 pass、49 fail、状态码 1；修复后 199 pass、0 fail、状态码 0 | 未运行 | 基线中 root 访问权限允许的文件错误返回 `EACCES (13)`，nobody 对缺少目录搜索权限的路径访问却成功；修复后拒绝项为预期 `EACCES (13)`。无 panic 或用例相关内核错误 |
 | `clock_nanosleep02` | 本轮未运行 | 7 通过、0 失败、0 跳过（退出 0） | 固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`，在默认分支 `daf7bd56` 上单路定向复测，未包含开放 PR。1 ms 请求中位耗时 1.193 ms，历史 LA glibc 分片为 1.993 ms；本轮 1 ms 至 1 s 的七档均在 LTP 阈值内。 |
@@ -719,6 +721,8 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
 | 全量执行状态 | 部分运行；续跑 412/453 个分片进程结束、41 个超时 | 部分运行；续跑 313/379 个分片进程结束、66 个超时 | LA：首轮触发内存保护；RV/LA 的 `finished` 均仅表示进程结束，不代表测试通过 |
+| `clock_gettime01` | 16 通过、0 失败 | 修复前准备阶段超时；修复后 16 通过、0 失败 | 与 glibc 同轮同配置；LA 的两个调用变体均完成，无失败或跳过。 |
+| `getitimer01` / `setitimer01` / `getrusage01` / `times01` | 分别 30、18、2、1 通过，0 失败 | 分别 30、18、2、1 通过，0 失败 | 同轮定向回归，包含 `SIGALRM`、`SIGVTALRM` 和 `SIGPROF` 的交付。 |
 | `close_range02` 定向回归 | 11 pass、0 fail、状态码 0 | 11 pass、0 fail、状态码 0 | LA 基线以 `UINT_MAX` 为上下界返回 `EINVAL`，`CLOSE_RANGE_UNSHARE` 后挂起。修复后两者均通过，子任务关闭 fd 不影响共享原表的父任务；单独探针同时验证同进程线程、`exec` 和自身 `pidfd_getfd`。固定 Dev Container，1 GiB、单核、`-snapshot` |
 | `access01` 定向回归 | 修复前 150 pass、49 fail、状态码 1；修复后 199 pass、0 fail、状态码 0 | 未运行 | 基线中 root 访问权限允许的文件错误返回 `EACCES (13)`，nobody 对缺少目录搜索权限的路径访问却成功；修复后拒绝项为预期 `EACCES (13)`。另一次运行在 79 pass 后记录 `Test timeouted, sending SIGKILL!`、`TBROK: Test killed! (timeout?)`，1 `TBROK`、状态码 2；隔离复跑和本轮回归通过。超时原因未确认，日志未见 panic 或内核故障 |
 | `clock_nanosleep02` | 本轮未运行 | 7 通过、0 失败、0 跳过（退出 0） | 同配置单路定向复测。1 ms 请求中位耗时 1.192 ms，七档均在 LTP 阈值内；未验证并发分片或线上环境。 |
