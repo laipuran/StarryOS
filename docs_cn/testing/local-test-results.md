@@ -692,6 +692,8 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 
 固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`。LA/RV 的 glibc 和 musl 四组中，`flock01/02/03/04/06` 各组分别为 3、3、3、6、4 pass；均无失败或跳过，状态码均为 0。LA 基线 `flock02` 把坏 fd 和无效操作当作成功，`flock04` 的冲突锁也错误成功。双架构独立探针确认：硬链接指向同一把 inode 锁，关闭一个 dup 引用不解锁，最后一次关闭会唤醒阻塞调用，等待可被信号打断（`EINTR`）。
 
+合并前在包含 `close_range` 修复的默认分支上重新验证：LA/RV × glibc/musl 四组均为 `flock01/02/03/04/06` 19 pass、`close_range02` 11 pass，无失败或跳过。固定 Dev Container 从独立输出目录重建竞赛 ELF，QEMU 使用 `-snapshot`，未生成裸内核 `.bin`。
+
 ## ltp-glibc
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
