@@ -5,8 +5,8 @@ use axfs::FS_CONTEXT;
 use axfs_ng_vfs::Location;
 use axtask::current;
 use linux_raw_sys::general::{
-    __kernel_fsid_t, AT_EACCESS, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, R_OK, W_OK, X_OK, stat,
-    statfs, statx,
+    __kernel_fsid_t, AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE,
+    AT_SYMLINK_NOFOLLOW, R_OK, STATX__RESERVED, W_OK, X_OK, stat, statfs, statx,
 };
 use starry_vm::{VmMutPtr, VmPtr};
 
@@ -15,6 +15,8 @@ use crate::{
     mm::vm_load_string,
     task::AsThread,
 };
+
+const STAT_FLAGS: u32 = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE;
 
 /// Get the file metadata by `path` and write into `statbuf`.
 ///
@@ -49,6 +51,9 @@ pub fn sys_fstatat(
     statbuf: *mut stat,
     flags: u32,
 ) -> AxResult<isize> {
+    if flags & !STAT_FLAGS != 0 {
+        return Err(AxError::InvalidInput);
+    }
     let path = path.nullable().map(vm_load_string).transpose()?;
 
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
@@ -63,9 +68,15 @@ pub fn sys_statx(
     dirfd: c_int,
     path: *const c_char,
     flags: u32,
-    _mask: u32,
+    mask: u32,
     statxbuf: *mut statx,
 ) -> AxResult<isize> {
+    if flags & !STAT_FLAGS != 0
+        || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE
+        || mask & STATX__RESERVED != 0
+    {
+        return Err(AxError::InvalidInput);
+    }
     // `statx()` uses pathname, dirfd, and flags to identify the target
     // file in one of the following ways:
 
