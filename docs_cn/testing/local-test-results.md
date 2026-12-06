@@ -688,6 +688,10 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | lmbench fs latency 4k remove | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
 | lmbench lat_mmap:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
 
+## LTP flock 定向回归
+
+固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`。LA/RV 的 glibc 和 musl 四组中，`flock01/02/03/04/06` 各组分别为 3、3、3、6、4 pass；均无失败或跳过，状态码均为 0。LA 基线 `flock02` 把坏 fd 和无效操作当作成功，`flock04` 的冲突锁也错误成功。双架构独立探针确认：硬链接指向同一把 inode 锁，关闭一个 dup 引用不解锁，最后一次关闭会唤醒阻塞调用，等待可被信号打断（`EINTR`）。
+
 ## ltp-glibc
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |

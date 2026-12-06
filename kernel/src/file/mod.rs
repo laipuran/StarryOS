@@ -1,5 +1,6 @@
 pub mod epoll;
 pub mod event;
+pub(crate) mod flock;
 mod fs;
 pub(crate) mod locks;
 mod net;
