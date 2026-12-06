@@ -2,10 +2,11 @@
 
 ## 复现范围
 
-- 内核源码：`4e229923`，Rust `nightly-2025-05-20`。
+- 历史全量基线：内核 `4e229923`、Rust `nightly-2025-05-20`；后续集成和定向结果分别注明范围。
 - 测试盘：[pre-20250615](https://github.com/oscomp/testsuits-for-oskernel/releases/tag/pre-20250615) 的 RV / LA EXT4 镜像，见[下载与运行说明](README.md)。
 - 全量验证日期：2026-12-04。固定 Dev Container 内使用 QEMU 10.0.2、1 GiB、单核、VirtIO PCI 网卡和块设备、`-snapshot`。代表用例定向回归日期：2026-12-05；使用相同容器、QEMU 与资源配置，并设置 `SNAPSHOT=y`。
 - 2026-12-04 全量/分片基线矩阵在临时构建副本中为 init 加了本地用例列表入口，串行调用测试盘原始程序；该轮未修改内核实现与测试盘。2026-12-05 定向复测使用本工作树内核和 `-snapshot` 测试盘。过滤入口为 `just test <rv|la> <testcode过滤器>`，单个过滤组最长运行 30 分钟。
+- 2026-12-06 LA/RV 定向回归使用固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`SNAPSHOT=y`，直接启动修正加载地址的竞赛 ELF。只更新逐项重测的结论，不重算历史全量统计或平台分数。
 - 本页维护当前仍需处理的测试发现和覆盖缺口；失败项经验证修复后从清单移除。
 
 ## RV / LA 测试脚本 checklist
@@ -15,19 +16,19 @@
 | 脚本 | RV 状态 | LA 状态 | 当前发现的问题／结论 |
 |---|---|---|---|
 | `basic_testcode.sh` | 双 libc 挂载、卸载通过 | 双 libc 各 60/102 断言通过 | VFAT 挂载后可读、卸载后不可见。 |
-| `busybox_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 30 分钟超时跳过 | RV glibc 出现 robust-list `BadAddress` 内核日志但无对应 `FAIL` 标记；LA 无完整结果，超时本身不能判定具体用例失败。 |
-| `cyclictest_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 原单过滤器 rc=0；并行全量分片 30 分钟超时 | 最新并行日志停在 `start hackbench`；rc=0 不等于每个断言通过。 |
+| `busybox_testcode.sh` | 双 libc 已运行；逐项见本地表 | 双 libc 各 54/55 | 没有 `kill 10` 的同名结果行；动态 PID 的 kill 用例报告 success。 |
+| `cyclictest_testcode.sh` | 双 libc 均结束，日志未见 `FAIL` 标记 | glibc 四项 success；musl 四项失败 | LA 的公开 musl 调度包装函数直接返回 `ENOSYS`，不进入内核。 |
 | `iozone_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
-| `iperf_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 原单过滤器 rc=0；并行全量分片 30 分钟超时 | 最新并行日志已连接本地服务但未结束；rc=0 不等于每个断言通过。 |
+| `iperf_testcode.sh` | 双 libc 已执行，逐项见本地表 | 双 libc 六项均报告 success | LA 串行回归的日志明确输出各项 success；未重新测平台分值。 |
 | `libcbench_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
-| `libctest_testcode.sh` | [x] musl 未见 `FAIL`；glibc 有 45 条失败、24 个不同样例 | [x] 30 分钟超时；musl 217 个已启动、110 个样例段错误；glibc 17 个已启动、观察到 6 个失败 | Locale/宽字符、stdio/转换、正则、pthread/futex、DNS 展开及 daemon errno；详见下方失败分类。 |
+| `libctest_testcode.sh` | musl 未见 `FAIL`；glibc 有明确失败 | 集成检查器结果：musl 215/220、glibc 177/220 | 按下方区分公开盘缺少依赖、Linux 同样失败和仍需内核定位的用例。 |
 | `lmbench_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 在 musl `latency measurements` 阶段达到 30 分钟上限 | LA 后续 libc 阶段及完整结果未确认。 |
-| `ltp_testcode.sh` | [x] 原全量运行至 `cgroup_fj_proc` 后达到 30 分钟上限；2026-12-05 已定向复测代表用例，逐项结果见[本地测试结果](local-test-results.md#ltp-glibc) | [x] musl 前段启动 106 个 case 后达到 30 分钟上限 | RV 原全量日志有 `TFAIL` 65、`TBROK` 24、`TCONF` 61；LA 105 个 case 状态行中 97 个为 139，并有 `/proc/1258/stat` 缺失错误。均为部分结果。 |
-| `lua_testcode.sh` | [x] musl/glibc 均结束，日志未见 `FAIL` 标记 | [x] 过滤器 rc=0 | 未记录具体失败样例；rc=0 不等于每个断言通过。 |
-| `netperf_testcode.sh` | [x] musl/glibc 的测试段均报告 success | [x] 过滤器 rc=0 | RV 有 `enable_enobufs` 失败提示（errno 92 / `getprotobyname`）及不支持的 ioctl 日志，但各 netperf 测试段报告 success。 |
+| `ltp_testcode.sh` | 原全量未结束；代表用例已定向复测 | 集成分片仍不完整，定向复测结果见本地表 | 分片结束不代表所有断言通过；仍需逐项区分 `TFAIL`、`TBROK` 和 `TCONF`。 |
+| `lua_testcode.sh` | 通过 | 双 libc 各 9/9 | 本地检查器结果；平台尚未用本轮改动重测。 |
+| `netperf_testcode.sh` | 双 libc 各测试段报告 success | 双 libc 各测试段报告 success | LA 有 `enable_enobufs` / `getprotobyname` 提示；不能用本地 success 代替平台分值。 |
 | `unixbench_testcode.sh` | musl 缺 `sort.src`；glibc 未运行 | musl 缺 `sort.src` | 核对公开盘文件及 `tst.sh` 工作目录。 |
 
-RV 的全量脚本未运行到 UnixBench glibc 和集成 LTP。LA 的 glibc `libctest`、完整 `lmbench` 和全量 LTP 覆盖仍不完整。
+RV 原全量未运行到 UnixBench glibc 和集成 LTP；LA 未完成覆盖主要在完整 `lmbench` 的可比复测、UnixBench 和 LTP。
 
 ### 超时与未覆盖项
 
@@ -80,22 +81,9 @@ RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟�
 
 ### LA
 
-- **LA 集成复测：**Basic 双 libc 从 56/102 提升至 60/102；LTP musl/glibc 分别有 465/454 个 `TFAIL`、105/147 个未完成。逐项判定见[本地测试结果](local-test-results.md)。
-
-LA `libctest` 在超时前，musl 启动 217 个样例并报告 110 个不同样例失败，失败输出均为段错误；glibc 启动 17 个样例，已观察到 6 个失败：`clocale_mbfuncs`, `fnmatch`, `fscanf`, `fwscanf`, `mbc`, `pthread_cancel_points`。由于过滤组超时，glibc 结果只代表超时前已观察部分。musl 失败名称按相近模块归类如下：
-
-- Locale、多字节和宽字符：`clocale_mbfuncs`, `mbc`, `fgetwc_buffering`, `iswspace_null`, `mbsrtowcs_overflow`, `strptime`, `strftime`, `swprintf`, `uselocale_0`, `wcsncpy_read_overflow`, `wcsstr`, `wcsstr_false_negative`。
-- stdio、格式化、扫描和数值转换：`fdopen`, `fflush_exit`, `fgets_eof`, `fscanf`, `ftello_unflushed_append`, `fwscanf`, `printf_1e9_oob`, `printf_fmt_g_round`, `printf_fmt_g_zeros`, `printf_fmt_n`, `rewind_clear_error`, `scanf_bytes_consumed`, `scanf_match_literal_eof`, `scanf_nullbyte_char`, `setvbuf_unget`, `snprintf`, `sscanf`, `sscanf_eof`, `sscanf_long`, `strtod`, `strtod_simple`, `strtof`, `strtold`, `strtol`, `ungetc`, `wcstol`。
-- 字符串、内存与搜索：`basename`, `dirname`, `memmem_oob`, `memmem_oob_read`, `memstream`, `qsort`, `search_hsearch`, `search_insque`, `search_lsearch`, `search_tsearch`, `string`, `string_memcpy`, `string_memmem`, `string_memset`, `string_strchr`, `string_strcspn`, `string_strstr`, `strverscmp`。
-- 正则与匹配：`fnmatch`, `regex_backref_0`, `regex_bracket_icase`, `regex_ere_backref`, `regex_escaped_high_byte`, `regex_negated_range`, `regexec_nosub`。
-- pthread、信号和同步：`pthread_cancel`, `pthread_cancel_points`, `pthread_cond`, `pthread_cond_smasher`, `pthread_condattr_setclock`, `pthread_exit_cancel`, `pthread_once_deadlock`, `pthread_rwlock_ebusy`, `pthread_tsd`, `pthread_robust_detach`, `sem_init`, `sigprocmask_internal`。
-- 网络、DNS、文件与进程接口：`clock_gettime`, `daemon_failure`, `dlopen`, `dn_expand_empty`, `dn_expand_ptr_0`, `getpwnam_r_crash`, `getpwnam_r_errno`, `inet_ntop_v4mapped`, `inet_pton`, `inet_pton_empty_last_field`, `lseek_large`, `socket`, `stat`, `statvfs`, `time`, `utime`。
-- 其他运行库与边界用例：`argv`, `env`, `iconv_open`, `iconv_roundtrips`, `lrand48_signextend`, `malloc_0`, `mkdtemp_failure`, `mkstemp_failure`, `putenv_doublefree`, `random`, `setjmp`, `tgmath`, `tls_init`, `tls_local_exec`, `tls_get_new_dtv`, `udiv`, `rlimit_open_files`, `fpclassify_invalid_ld80`, `syscall_sign_extend`。
-
-以上分类从失败名称归纳，类别存在交叉，且不替代完整日志；同类样例在 RV glibc 和 LA musl/glibc 均有出现，适合作为 libc、locale、正则及 pthread 路径的共同排查入口。
-
-**下一步排查：**先选取不同类别的少量样例单独复现，确认 110 个段错误是否共享启动器或 musl 运行环境故障；再按单项运行库行为分类处理，避免把系统性异常误判成 110 个独立内核缺陷。
-
-LA 的 LTP 过滤组只运行到 musl 前段，启动 106 个 case；105 个 case 输出结束状态，其中 97 个状态为 `139`、4 个为 `32`、3 个为 `0`、1 个为 `2`，第 106 个 `cgroup_fj_function.sh` 在超时前没有结束状态。该输出中 `TPASS=0`、`TFAIL=0`、`TBROK=1`、`TCONF=3`；运行期间反复出现 `cut: /proc/1258/stat: No such file or directory`。`cgroup_fj_common.sh` 报 `TBROK`（缺少 `tst_run`）；`ar01` 因缺少 `ar`、`binfmt_misc01/02` 因驱动不可用报告 `TCONF`。`ask_password.sh`、`assign_password.sh`、`binfmt_misc_lib.sh` 虽显示 `FAIL LTP CASE`，退出状态却为 0，因此这些脚本状态行不能当作 LTP 断言统计或通过数。该组大量 `139` 横跨多类 case，当前输出不足以据此归因到单一 syscall 模块。
-
-**下一步排查：**先检查 `ltp_testcode.sh` 对 `/proc/<pid>/stat` 的读取及 case 启动/回收流程；修复脚本状态采集问题后再分组复测，避免将 `139` 汇总直接归因到各 syscall。对 `ar`、binfmt_misc 和 `tst_run` 分别确认镜像工具、内核配置与脚本版本。
+- **线上差异：**[已有 LA 平台成绩](contest-results.md)对应 `27615990`，不是本轮代码。默认分支 `daf7bd56` 的 LA 评测模式 ELF（入口 `0x200040`）在本地 QEMU 10.0.2、公开盘上运行至双 libc 的 Basic 结束标记；不能用它判断平台得分。需要同一提交的 `kernel-la`、平台 QEMU 9.2.1 和首个测试组前后的串口输出，才能区分启动、用例执行和评分解析。
+- **Basic：**集成检查器双 libc 各 60/102，组内挂载、卸载已成功。归档 LA/RV 的 `test_dup2` 串口片段相同，均输出 `from fd 100`；本地评分差异不能直接归因于 LA `dup2`。应先核对公开检查器对测试标记和输出的解析，再复测剩余断言。
+- **Cyclictest musl：**公开盘复测四个子项均报 `unable to get scheduler parameters`。同一盘内 `libc.so` 的 `sched_getparam`、`sched_getscheduler` 和 `sched_setscheduler` 均直接返回 `-ENOSYS`，无 syscall 指令。下一步用单独测试盘验证修正工具链编出的 musl，保持原盘和平台测例不变。
+- **Libctest glibc：**公开盘缺少 UTF-8 locale 和动态 `pthread_cancel` 依赖的 `libgcc_s.so.1`，应按 [LA glibc 补充依赖](README.md#la-glibc-测试盘补充依赖)单独复测。比对相同 LA ELF 的 Linux 输出：`pthread_cancel_points` 动态用例同样在非阻塞 `pthread_join` 的退出状态断言失败，不能单独归因于 StarryOS。`pthread_condattr_setclock` 和 `pthread_robust_detach` 的静态、动态探针已经输出 `Pass!`；后者仍有 `BadAddress` 内核日志，尚未确认来源，不等同于测试失败。
+- **UnixBench：**公开盘的 `/musl/sort.src`、`/glibc/sort.src` 均不存在；musl 运行日志明确报 `./sort.src` 缺失。原组完整结果仍未验证，先核对赛方测试产物，不在内核中构造输入。
+- **LTP：**集成结果中 musl/glibc 分别有 465/454 个 `TFAIL`、105/147 个未完成，这些是原分片统计，不能从中扣除定向结果。新验证的结果分别记录在 [ftruncate](https://github.com/laipuran/StarryOS/pull/28)、[getdents](https://github.com/laipuran/StarryOS/pull/29)、[close_range](https://github.com/laipuran/StarryOS/pull/30)、[getrandom](https://github.com/laipuran/StarryOS/pull/31) 和 [flock](https://github.com/laipuran/StarryOS/pull/32) 的独立 PR。`close_range01` 仍因 `/proc/sys/kernel/tainted` 缺失报告 `TBROK`；`getpgid01` 的 PID 1 和 `/proc/1/stat`、计时类用例的误差阈值仍待分别定位。优先定向复现明确断言，随后以 `TEST_RESUME_FROM` 续跑未完成分片。

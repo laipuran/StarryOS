@@ -6,7 +6,8 @@
 - 2026-12-05 追加 RV `basic_testcode.sh` 定向复测：使用固定 Dev Container、1 GiB、单核、`-snapshot`，临时构造 MBR/FAT16 `vda` 并将原 EXT4 测试盘置于 `vdb`。glibc、musl 的 mount/umount 均通过；独立检查确认挂载后可读到 VFAT 标记、卸载后标记不可见。
 - 2026-12-06 验证本地检查隔离：固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`；RV `basic_testcode.sh` 及 `musl:basic_testcode.sh` 均退出 0。musl/glibc 的 basic 测试组 mount/umount 均报告成功；独立脚本确认 VFAT 标记可读且卸载后不可见。启动器通过 `debugfs` 修改测试盘临时副本，原始公开测试盘不变；检查代码未编入评测 ELF。
 - LA 集成结果（含 VFAT）：Basic 双 libc 各 60/102，合入前各 56/102；实际挂载、卸载均成功。
-- LA UnixBench：musl 缺 `sort.src`。
+- 2026-12-06 LA 评测模式启动复核：默认分支 `daf7bd56`，`make contest-build-la MEM=1G SMP=1 RUN_MODE= TEST_ONLY=`，校验 LoongArch ELF 入口 `0x200040`；QEMU 10.0.2 以 `-kernel` 直接加载 ELF 和公开 EXT4 盘，`-snapshot`，不接本地 VFAT 测试夹具。日志出现两组 Basic 的开始、结束标记及 `from fd 100`；本轮限时启动检查不重新计算断言或平台分数。
+- LA UnixBench：musl 脚本运行报告缺 `sort.src`；在公开盘确认 `/musl/sort.src` 和 `/glibc/sort.src` 均不存在。未重新运行完整组。
 - LA 并行 LTP（最多 5 路）：逐项数据见集成工作树 `target/la-full-parallel-1g/20261205-160828-629105/ltp-cases.csv`。
 - 本轮 RV 验证范围为 glibc、musl basic 的 mount/umount 及独立 VFAT 标记可见性检查；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
 
@@ -15,10 +16,10 @@
 | 测试点 | glibc-LA | glibc-RV | musl-LA | musl-RV |
 | --- | --- | --- | --- | --- |
 | basic | 60/102 断言通过 | mount、umount 均通过 | 60/102 断言通过 | mount、umount 均通过 |
-| busybox | 54/55，`busybox kill 10` 未通过 | 部分完成 | 54/55，`busybox kill 10` 未通过 | 逐项见下表 |
-| cyclictest | 存在明确失败 | 已运行；逐项状态见下表 | 存在明确失败 | 已运行；逐项状态见下表 |
+| busybox | 54/55；未见 `busybox kill 10` 同名结果行 | 部分完成 | 54/55；未见 `busybox kill 10` 同名结果行 | 逐项见下表 |
+| cyclictest | 四项均报告 success | 已运行；逐项状态见下表 | 四项失败；公开盘 musl 包装函数返回 `ENOSYS` | 已运行；逐项状态见下表 |
 | iozone | 测试组结束，但测量子进程报告 Segmentation fault | 已运行；逐项状态见下表 | 测试组结束，但测量子进程报告 Segmentation fault | 已运行；逐项状态见下表 |
-| iperf | glibc 六项均通过；musl 部分完成 | 已运行；逐项状态见下表 | BASIC_TCP/UDP 通过，其余项未结束 | 已运行；逐项状态见下表 |
+| iperf | 六项报告 success | 已运行；逐项状态见下表 | 六项报告 success | 已运行；逐项状态见下表 |
 | libcbench | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 |
 | libctest | 177/220 | 有明确 FAIL 记录 | 215/220 | 部分完成 |
 | lmbench | 已启动但测试组超时 | 已运行；逐项状态见下表 | 已启动但测试组超时 | 已运行；逐项状态见下表 |
@@ -235,6 +236,8 @@
 | cyclictest NO_STRESS_P8 (microseconds) | 通过 | 失败 | 盘内 musl 调度接口返回 ENOSYS |
 | cyclictest STRESS_P1 (microseconds) | 通过 | 失败 | 盘内 musl 调度接口返回 ENOSYS |
 | cyclictest STRESS_P8 (microseconds) | 通过 | 失败 | 盘内 musl 调度接口返回 ENOSYS |
+
+2026-12-06 在固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot` 定向复测。四项均报 `unable to get scheduler parameters`。反汇编公开盘 `/musl/lib/libc.so`，三个 `sched_getparam`、`sched_getscheduler`、`sched_setscheduler` 包装函数直接返回 `-38`（`ENOSYS`），没有执行 syscall；本次定位不改变上表失败状态。
 
 ## iozone-glibc
 
