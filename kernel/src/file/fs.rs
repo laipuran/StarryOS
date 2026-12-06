@@ -15,7 +15,7 @@ use axsync::Mutex;
 use axtask::future::{block_on, poll_io};
 use linux_raw_sys::general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 
-use super::{FileLike, Kstat, get_file_like};
+use super::{FileLike, Kstat, flock::Flock, get_file_like};
 use crate::file::{IoDst, IoSrc};
 
 pub fn with_fs<R>(dirfd: c_int, f: impl FnOnce(&mut FsContext) -> AxResult<R>) -> AxResult<R> {
@@ -151,6 +151,7 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
 
 /// File wrapper for `axfs::fops::File`.
 pub struct File {
+    pub(super) flock: Flock,
     inner: axfs::File,
     nonblock: AtomicBool,
     no_atime: bool,
@@ -164,6 +165,7 @@ impl File {
 
     pub fn new_with_noatime(inner: axfs::File, no_atime: bool) -> Self {
         Self {
+            flock: Flock::default(),
             inner,
             nonblock: AtomicBool::new(false),
             no_atime,
@@ -288,6 +290,7 @@ impl Pollable for File {
 
 /// Directory wrapper for `axfs::fops::Directory`.
 pub struct Directory {
+    pub(super) flock: Flock,
     inner: Location,
     pub offset: Mutex<u64>,
     path_only: bool,
@@ -297,6 +300,7 @@ impl Directory {
     /// Creates a directory descriptor, recording whether it was opened with `O_PATH`.
     pub fn new(inner: Location, path_only: bool) -> Self {
         Self {
+            flock: Flock::default(),
             inner,
             offset: Mutex::new(0),
             path_only,

@@ -24,7 +24,10 @@ use ringbuf::{
 use starry_signal::{SignalInfo, Signo};
 use starry_vm::VmMutPtr;
 
-use super::{FileLike, Kstat};
+use super::{
+    FileLike, Kstat,
+    flock::{Flock, LockKey},
+};
 use crate::{
     file::{IoDst, IoSrc},
     task::{AsThread, send_signal_to_process},
@@ -40,6 +43,7 @@ struct Shared {
 }
 
 pub struct Pipe {
+    pub(super) flock: Flock,
     read_side: bool,
     shared: Arc<Shared>,
     non_blocking: AtomicBool,
@@ -59,16 +63,22 @@ impl Pipe {
             poll_close: PollSet::new(),
         });
         let read_end = Pipe {
+            flock: Flock::default(),
             read_side: true,
             shared: shared.clone(),
             non_blocking: AtomicBool::new(false),
         };
         let write_end = Pipe {
+            flock: Flock::default(),
             read_side: false,
             shared,
             non_blocking: AtomicBool::new(false),
         };
         (read_end, write_end)
+    }
+
+    pub(super) fn lock_key(&self) -> LockKey {
+        LockKey::Pipe(Arc::as_ptr(&self.shared).addr())
     }
 
     pub const fn is_read(&self) -> bool {
