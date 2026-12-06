@@ -696,6 +696,8 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `capget01` 定向回归 | 修复前 3 pass、3 fail、状态码 1；修复后 6 pass、0 fail、状态码 0 | 未运行 | 基线 capget v1/v2 返回 `EINVAL (22)`，丢弃后 `CAP_NET_RAW` 仍出现在有效集合；修复后 v1/v2/v3 均通过且 `CAP_NET_RAW` 已从有效集合移除。无用例相关内核错误或 panic |
 | `faccessat201` 定向回归 | 通过（7 pass、0 fail；LTP 状态码 0） | 未运行 | `flags=0`、`AT_EACCESS (512)`、`AT_SYMLINK_NOFOLLOW (256)` 的路径检查断言均通过；无 panic |
 | `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 未运行 | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
+| `ftruncate01`、`ftruncate01_64` 定向回归 | 均 2 pass、0 fail | 均 2 pass、0 fail | 固定 Dev Container，1 GiB、单核、`-snapshot`；每个变体的 LTP 状态码为 0 |
+| `ftruncate03`、`ftruncate03_64` 定向回归 | 均 4 pass、0 fail | 均 4 pass、0 fail | LA `ftruncate03` 修复前 1 pass、3 fail；修复后 socket、只读 fd、负长度均为 `EINVAL`，无效 fd 为 `EBADF`。每个变体的 LTP 状态码为 0 |
 
 ## ltp-musl
 
@@ -708,6 +710,8 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `capget01` 定向回归 | 修复前 3 pass、3 fail、状态码 1；修复后 6 pass、0 fail、状态码 0 | 未运行 | 基线 capget v1/v2 返回 `EINVAL (22)`，丢弃后 `CAP_NET_RAW` 仍出现在有效集合；修复后 v1/v2/v3 均通过且 `CAP_NET_RAW` 已从有效集合移除。无用例相关内核错误或 panic |
 | `faccessat201` 定向回归 | 通过（7 pass、0 fail；LTP 状态码 0） | 未运行 | `flags=0`、`AT_EACCESS (512)`、`AT_SYMLINK_NOFOLLOW (256)` 的路径检查断言均通过；无 panic |
 | `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 未运行 | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
+| `ftruncate01`、`ftruncate01_64` 定向回归 | 均 2 pass、0 fail | 均 2 pass、0 fail | 固定 Dev Container，1 GiB、单核、`-snapshot`；每个变体的 LTP 状态码为 0 |
+| `ftruncate03`、`ftruncate03_64` 定向回归 | 均 4 pass、0 fail | 均 4 pass、0 fail | LA `ftruncate03` 修复前 1 pass、3 fail；修复后 socket、只读 fd、负长度均为 `EINVAL`，无效 fd 为 `EBADF`。每个变体的 LTP 状态码为 0 |
 
 ## lua-glibc
 

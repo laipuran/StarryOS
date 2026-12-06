@@ -6,6 +6,7 @@ use core::{
 
 use axerrno::{AxError, AxResult};
 use axfs::{FS_CONTEXT, FileFlags, OpenOptions};
+use axfs_ng_vfs::NodeType;
 use axio::SeekFrom;
 use axpoll::{IoEvents, Pollable};
 use axtask::current;
@@ -110,8 +111,23 @@ pub fn sys_truncate(path: UserConstPtr<c_char>, length: __kernel_off_t) -> AxRes
 
 pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> AxResult<isize> {
     debug!("sys_ftruncate <= {fd} {length}");
-    let f = File::from_fd(fd)?;
-    f.inner().access(FileFlags::WRITE)?.set_len(length as _)?;
+    if length < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let file = get_file_like(fd)?;
+    if file.is_path_only() {
+        return Err(AxError::BadFileDescriptor);
+    }
+    let file = file
+        .downcast_ref::<File>()
+        .ok_or(AxError::InvalidInput)?
+        .inner();
+    if file.location().node_type() != NodeType::RegularFile
+        || !file.flags().contains(FileFlags::WRITE)
+    {
+        return Err(AxError::InvalidInput);
+    }
+    file.access(FileFlags::WRITE)?.set_len(length as _)?;
     Ok(0)
 }
 
