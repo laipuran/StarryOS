@@ -5,6 +5,7 @@ use core::{
     hint::unlikely,
     mem::{MaybeUninit, transmute},
     ptr, slice, str,
+    sync::atomic::AtomicU32,
 };
 
 use axerrno::{AxError, AxResult};
@@ -57,6 +58,25 @@ fn check_region(start: VirtAddr, layout: Layout, access_flags: MappingFlags) -> 
     aspace.populate_area(page_start, page_end - page_start, access_flags)?;
 
     Ok(())
+}
+
+pub(crate) fn with_writable_futex<R>(
+    address: usize,
+    f: impl FnOnce(&AtomicU32) -> R,
+) -> AxResult<R> {
+    if !address.is_multiple_of(align_of::<AtomicU32>()) {
+        return Err(AxError::InvalidInput);
+    }
+    let address = VirtAddr::from_usize(address);
+    let task = current();
+    let mut aspace = task.as_thread().proc_data.aspace.lock();
+    let flags = MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE;
+    if !aspace.can_access_range(address, size_of::<u32>(), flags) {
+        return Err(AxError::BadAddress);
+    }
+    aspace.populate_area(address.align_down_4k(), PAGE_SIZE_4K, flags)?;
+    // The mapped word is aligned and live for the duration of the aspace lock.
+    Ok(f(unsafe { &*address.as_ptr_of::<AtomicU32>() }))
 }
 
 fn check_null_terminated<T: PartialEq + Default>(

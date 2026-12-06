@@ -27,11 +27,11 @@
 | `netperf_testcode.sh` | [x] musl/glibc 的测试段均报告 success | [x] 过滤器 rc=0 | RV 有 `enable_enobufs` 失败提示（errno 92 / `getprotobyname`）及不支持的 ioctl 日志，但各 netperf 测试段报告 success。 |
 | `unixbench_testcode.sh` | musl 缺 `sort.src`；glibc 未运行 | musl 缺 `sort.src` | 核对公开盘文件及 `tst.sh` 工作目录。 |
 
-本轮 RV 的全量脚本未运行到 UnixBench glibc 和集成 LTP；RV LTP、LA 的 busybox/libctest/lmbench/ltp 也未完成，因此这些项保持部分或超时状态，不按“通过”统计。
+RV 的全量脚本未运行到 UnixBench glibc 和集成 LTP。LA 的 glibc `libctest`、完整 `lmbench` 和全量 LTP 覆盖仍不完整。
 
 ### 超时与未覆盖项
 
-- 并行分片续跑使用 8 路 QEMU、每 VM 1 GiB、LTP 批大小 32、LTP 时限 5 分钟、普通脚本时限 30 分钟和 2 GiB 可用内存保护。三次结果如下；续跑仅调度前次未完成项，原始日志和清单保存在 `/tmp/opencode/starryos-shards/`：
+- 历史并行续跑上限为 8 路 QEMU、每 VM 1 GiB、LTP 批大小 32、LTP 时限 5 分钟、普通脚本时限 30 分钟和 2 GiB 可用内存保护。续跑仅调度前次未完成项，原始日志和清单保存在 `/tmp/opencode/starryos-shards/`：
 
   | 运行目录 | 选择 shard | 完成 | 超时 | 资源保护停止 | 未运行 | 最低可用内存 |
   |---|---:|---:|---:|---:|---:|---:|
@@ -43,10 +43,9 @@
   | `20261204-092903-502286` | 525 | 6 | 0 | 6 | 513 | 1.986 GiB |
   | `20261204-110043-537466` | 513 | 8 | 0 | 8 | 497 | 1.990 GiB |
 
-  `20261204-085502-860357` 启动时没有其他活动 QEMU，可用内存从 7.707 GiB 降至保护线附近；`20261204-090410-222419` 从 7.678 GiB 降至 2.018 GiB，约 75 秒触发保护，停止 VM 后回升至 9.4 GiB。最后一轮被停止的 8 个任务都是 LA musl `fs_bind08.sh` 至 `fs_bind15.sh`。单项隔离运行 `20261204-090628-304094` 中，LA musl `fs_bind08.sh` 在 300 秒后超时，最低可用内存 5.438 GiB，未触发资源保护；日志出现 `timeout need to be >= 1` 和反复读取不存在的 `/proc/450/stat`。`20261204-092903-502286` 改为 6 路时，启动可用内存为 5.667 GiB，宿主同时有两个外部 RV QEMU（RSS 合计约 2.1 GiB）；59 秒后可用内存降至 2.059 GiB 并触发保护。最新 `20261204-110043-537466` 在没有其他活动 QEMU 时以 8 路启动，可用内存从 6.845 GiB 降到 2.086 GiB；被停止的 8 个任务均为 LA musl 后续 `fs_bind` case。**下一步：**采用并发上限 8 的内存自适应调度，从 `20261204-110043-537466/results.csv` 恢复，并保留 2 GiB 硬下限。
+  最近一次历史续跑 `20261204-110043-537466` 无其他活动 QEMU，可用内存由 6.845 GiB 降至 2.086 GiB；8 个 LA musl `fs_bind` 分片被停止。**下一步：**用当前内核从该 `results.csv` 显式恢复未启动分片，并保留 2 GiB 硬下限；本轮并发 2 的定向复测未触发资源保护。
 - RV `unixbench-musl`：运行输出显示 `./sort.src` 缺失并出现 `Bad wait status: 0xfc00`，之后达到时限；glibc 阶段未运行。下一步先确认测试盘文件是否存在、运行目录是否正确，再复测该过滤组。
-- LA `busybox`：过滤组达到 30 分钟上限，现有记录没有确定卡住的子用例。下一步需从完整运行输出定位最后一个活动项，再决定是否拆分定向运行。
-- LA `lmbench`：停在 musl `latency measurements` 并达到时限，glibc 阶段未确认。下一步定位具体 latency 子测试的停滞点后复测。
+- LA `lmbench`：双 libc 的缩小规模 syscall 开销检查在默认标定时超时，Linux 上运行同一 LA ELF 也超时；在 StarryOS 上，仅设 `ENOUGH=10000` 就能测得 `null` 和 `read`。完整脚本仍未验证，固定标定参数的测量不计作原始测试通过。
 - RV 和 LA 的 LTP 均为部分结果，分别按下方 LTP 记录继续补齐；当前计数不代表全量 LTP 通过率。
 
 ## 当前待处理问题与覆盖缺口

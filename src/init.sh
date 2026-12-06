@@ -1,6 +1,7 @@
 #!/bin/sh
 
 export HOME=/root
+test_arch=$(/musl/busybox uname -m)
 
 prepare_libc() {
 	prepared_libc="$1"
@@ -11,13 +12,11 @@ prepare_libc() {
 		return 1
 	fi
 
-	for applet in $("$libc_busybox" --list); do
-		[ -e "$prepared_libc/$applet" ] || "$libc_busybox" ln -s "$libc_busybox" "$prepared_libc/$applet"
-	done
+	"$libc_busybox" --install -s "$prepared_libc"
 	if [ "$prepared_libc" = /musl ]; then
-		case $("$libc_busybox" uname -m) in
+		case "$test_arch" in
 			riscv64) musl_loaders='ld-musl-riscv64.so.1 ld-musl-riscv64-sf.so.1' ;;
-			loongarch64) musl_loaders='ld-musl-loongarch64.so.1' ;;
+			loongarch64) musl_loaders='ld-musl-loongarch-lp64d.so.1 ld-musl-loongarch64.so.1' ;;
 			*) musl_loaders= ;;
 		esac
 		for musl_loader in $musl_loaders; do
@@ -44,10 +43,28 @@ activate_libc() {
 			> /etc/group
 	fi
 	"$libc_busybox" ln -sf "$libc_busybox" /bin/busybox
-	"$libc_busybox" ln -sf "$libc_busybox" /bin/sh
+	if [ "$test_arch" = loongarch64 ]; then
+		# LA BusyBox defaults to Hush, which hides caller locals used by LTP.
+		# Use its Ash applet for both PATH lookups and /bin/sh shebangs.
+		printf '#!/bin/busybox ash\nexec /bin/busybox ash "$@"\n' > /bin/.test-sh
+		"$libc_busybox" chmod +x /bin/.test-sh
+		"$libc_busybox" ln -sf /bin/.test-sh /bin/sh
+		"$libc_busybox" ln -sf /bin/.test-sh "$activated_libc/sh"
+	else
+		"$libc_busybox" ln -sf "$libc_busybox" /bin/sh
+	fi
 	"$libc_busybox" ln -sf "$libc_busybox" /busybox
 	"$libc_busybox" ln -sf "$libc_busybox" /usr/bin/env
 	"$libc_busybox" ln -sfn "$activated_libc/lib" /lib
+	# LA binaries use /lib64 for PT_INTERP; glibc searches /usr/lib64.
+	# Point both at /lib so a libc switch updates both paths.
+	if [ "$test_arch" = loongarch64 ]; then
+		for lib_dir in /lib64 /usr/lib64; do
+			if [ ! -e "$lib_dir" ] && [ ! -L "$lib_dir" ]; then
+				"$libc_busybox" ln -s /lib "$lib_dir"
+			fi
+		done
+	fi
 	if [ -x "$activated_libc/lmbench_all" ]; then
 		compat_dirs_ready=1
 		for compat_dir in /code /code/lmbench_src /code/lmbench_src/bin /code/lmbench_src/bin/build; do

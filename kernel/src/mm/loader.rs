@@ -192,9 +192,6 @@ impl ElfLoader {
             }
         }
 
-        uspace.clear();
-        map_trampoline(uspace)?;
-
         let entry = self.0.front().unwrap();
         let ldso = if let Some(header) = entry
             .borrow_elf()
@@ -231,6 +228,10 @@ impl ElfLoader {
         } else {
             (entry, None)
         };
+
+        // A missing or unreadable interpreter must leave the caller's image intact.
+        uspace.clear();
+        map_trampoline(uspace)?;
 
         let elf = map_elf(uspace, crate::config::USER_SPACE_BASE, elf)?;
         let ldso = ldso

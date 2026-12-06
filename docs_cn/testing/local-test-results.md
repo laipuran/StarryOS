@@ -198,7 +198,7 @@
 | busybox more test.txt | 通过 | 通过 |  |
 | busybox mv test_dir test | 通过 | 通过 |  |
 | busybox od test.txt | 通过 | 通过 |  |
-| busybox printf "abcn" | 通过 | 无法判定（未见同名测试点的 success/fail 行） | RV：musl 与 glibc 日志均报告该命令 success |
+| busybox printf "abcn" | 通过 | 通过 | LA musl 复测报告该命令 success |
 | busybox ps | 通过 | 通过 |  |
 | busybox pwd | 通过 | 通过 |  |
 | busybox rm busybox_cmd.bak | 通过 | 通过 |  |
@@ -222,19 +222,19 @@
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
-| cyclictest NO_STRESS_P1 (microseconds) | 通过 | 失败（日志标记 fail） | LA：cyclictest NO_STRESS_P1 end: fail |
-| cyclictest NO_STRESS_P8 (microseconds) | 通过 | 失败（日志标记 fail） | LA：cyclictest NO_STRESS_P8 end: fail |
-| cyclictest STRESS_P1 (microseconds) | 通过 | 失败（日志标记 fail） | LA：cyclictest STRESS_P1 end: fail |
-| cyclictest STRESS_P8 (microseconds) | 通过 | 失败（日志标记 fail） | LA：cyclictest STRESS_P8 end: fail |
+| cyclictest NO_STRESS_P1 (microseconds) | 通过 | 通过 | LA glibc 复测报告 success |
+| cyclictest NO_STRESS_P8 (microseconds) | 通过 | 通过 | LA glibc 复测报告 success |
+| cyclictest STRESS_P1 (microseconds) | 通过 | 通过 | LA glibc 复测报告 success |
+| cyclictest STRESS_P8 (microseconds) | 通过 | 通过 | LA glibc 复测报告 success |
 
 ## cyclictest-musl
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
-| cyclictest NO_STRESS_P1 (microseconds) | 通过 | 失败（日志标记 fail） | LA：cyclictest NO_STRESS_P1 end: fail |
-| cyclictest NO_STRESS_P8 (microseconds) | 通过 | 失败（日志标记 fail） | LA：cyclictest NO_STRESS_P8 end: fail |
-| cyclictest STRESS_P1 (microseconds) | 通过 | 失败（日志标记 fail） | LA：cyclictest STRESS_P1 end: fail |
-| cyclictest STRESS_P8 (microseconds) | 通过 | 失败（日志标记 fail） | LA：cyclictest STRESS_P8 end: fail |
+| cyclictest NO_STRESS_P1 (microseconds) | 通过 | 失败 | 盘内 musl 调度接口返回 ENOSYS |
+| cyclictest NO_STRESS_P8 (microseconds) | 通过 | 失败 | 盘内 musl 调度接口返回 ENOSYS |
+| cyclictest STRESS_P1 (microseconds) | 通过 | 失败 | 盘内 musl 调度接口返回 ENOSYS |
+| cyclictest STRESS_P8 (microseconds) | 通过 | 失败 | 盘内 musl 调度接口返回 ENOSYS |
 
 ## iozone-glibc
 
@@ -261,7 +261,7 @@
 | iozone write/read 4 readers (kb/sec) | 测试组已结束（单项不作通过判定；未计算分值） | 测试组已结束（单项不作通过判定；未计算分值） |  |
 | iozone write/read 4 rewriters (kb/sec) | 测试组已结束（单项不作通过判定；未计算分值） | 测试组已结束（单项不作通过判定；未计算分值） |  |
 
-LA：本次 ELF 运行中各测量子进程均报告 `Segmentation fault`；组结束不表示测量通过。
+LA 复测：两进程、64 KiB、4 KiB 记录的写入、重写、读取、重读均输出吞吐数据，无段错误。未复测上表的赛题四进程配置。
 
 ## iozone-musl
 
@@ -288,7 +288,7 @@ LA：本次 ELF 运行中各测量子进程均报告 `Segmentation fault`；组�
 | iozone write/read 4 readers (kb/sec) | 测试组已结束（单项不作通过判定；未计算分值） | 测试组已结束（单项不作通过判定；未计算分值） |  |
 | iozone write/read 4 rewriters (kb/sec) | 测试组已结束（单项不作通过判定；未计算分值） | 测试组已结束（单项不作通过判定；未计算分值） |  |
 
-LA：本次 ELF 运行中各测量子进程均报告 `Segmentation fault`；组结束不表示测量通过。
+LA 复测：两进程、64 KiB、4 KiB 记录的写入、重写、读取、重读均输出吞吐数据，无段错误。未复测上表的赛题四进程配置。
 
 ## iperf-glibc
 
@@ -307,10 +307,10 @@ LA：本次 ELF 运行中各测量子进程均报告 `Segmentation fault`；组�
 | --- | --- | --- | --- |
 | iperf BASIC_TCP (Mbits/sec) | 通过 | 通过 |  |
 | iperf BASIC_UDP (Mbits/sec) | 通过 | 通过 |  |
-| iperf PARALLEL_TCP (Mbits/sec) | 通过 | 已启动但未见该项结束标记 |  |
-| iperf PARALLEL_UDP (Mbits/sec) | 通过 | 已启动但未见该项结束标记 |  |
-| iperf REVERSE_TCP (Mbits/sec) | 通过 | 已启动但未见该项结束标记 |  |
-| iperf REVERSE_UDP (Mbits/sec) | 通过 | 已启动但未见该项结束标记 |  |
+| iperf PARALLEL_TCP (Mbits/sec) | 通过 | 通过 | LA musl 复测报告 success |
+| iperf PARALLEL_UDP (Mbits/sec) | 通过 | 通过 | LA musl 复测报告 success |
+| iperf REVERSE_TCP (Mbits/sec) | 通过 | 通过 | LA musl 复测报告 success |
+| iperf REVERSE_UDP (Mbits/sec) | 通过 | 通过 | LA musl 复测报告 success |
 
 ## libcbench-glibc
 
@@ -378,119 +378,121 @@ LA：本次 ELF 运行中各测量子进程均报告 `Segmentation fault`；组�
 
 ## libctest-musl
 
+LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）；两个 `pthread_robust_detach` 变体仍伴随内核 `BadAddress` 日志。
+
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
-| libctest dynamic argv | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic basename | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic clocale_mbfuncs | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic clock_gettime | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
+| libctest dynamic argv | 通过 | 通过 |  |
+| libctest dynamic basename | 通过 | 通过 |  |
+| libctest dynamic clocale_mbfuncs | 通过 | 通过 |  |
+| libctest dynamic clock_gettime | 通过 | 通过 |  |
 | libctest dynamic crypt | 未见该变体的单项输出 | 未见该变体的单项输出 |  |
-| libctest dynamic daemon_failure | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic dirname | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic dlopen | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic dn_expand_empty | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic dn_expand_ptr_0 | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic env | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic fdopen | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic fflush_exit | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic fgets_eof | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic fgetwc_buffering | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic fnmatch | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic fpclassify_invalid_ld80 | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic fscanf | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic ftello_unflushed_append | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic fwscanf | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic getpwnam_r_crash | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic getpwnam_r_errno | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic iconv_open | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic iconv_roundtrips | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic inet_ntop_v4mapped | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic inet_pton | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic inet_pton_empty_last_field | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic iswspace_null | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic lrand48_signextend | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic lseek_large | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic malloc_0 | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic mbc | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic mbsrtowcs_overflow | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic memmem_oob | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic memmem_oob_read | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic memstream | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic mkdtemp_failure | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic mkstemp_failure | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic printf_1e9_oob | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic printf_fmt_g_round | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic printf_fmt_g_zeros | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic printf_fmt_n | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic pthread_cancel | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic pthread_cancel_points | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic pthread_cond | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic pthread_cond_smasher | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic pthread_condattr_setclock | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic pthread_exit_cancel | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic pthread_once_deadlock | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic pthread_robust_detach | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic pthread_rwlock_ebusy | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic pthread_tsd | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic putenv_doublefree | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic qsort | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic random | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic regex_backref_0 | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic regex_bracket_icase | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic regex_ere_backref | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic regex_escaped_high_byte | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic regex_negated_range | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic regexec_nosub | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic rewind_clear_error | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic rlimit_open_files | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic scanf_bytes_consumed | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic scanf_match_literal_eof | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic scanf_nullbyte_char | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic search_hsearch | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic search_insque | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic search_lsearch | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic search_tsearch | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic sem_init | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic setjmp | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic setvbuf_unget | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic sigprocmask_internal | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic snprintf | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic socket | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic sscanf | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic sscanf_eof | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic sscanf_long | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic stat | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic statvfs | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic strftime | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic string | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic string_memcpy | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic string_memmem | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic string_memset | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic string_strchr | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic string_strcspn | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic string_strstr | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic strptime | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic strtod | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic strtod_simple | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic strtof | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic strtol | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic strtold | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic strverscmp | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic swprintf | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic syscall_sign_extend | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic tgmath | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic time | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic tls_get_new_dtv | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic tls_init | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic tls_local_exec | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic udiv | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic ungetc | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic uselocale_0 | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic utime | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic wcsncpy_read_overflow | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic wcsstr | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic wcsstr_false_negative | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
-| libctest dynamic wcstol | 通过 | 失败（本地日志有 FAIL） | LA：FAIL [signal Segmentation fault] |
+| libctest dynamic daemon_failure | 通过 | 通过 |  |
+| libctest dynamic dirname | 通过 | 通过 |  |
+| libctest dynamic dlopen | 通过 | 通过 |  |
+| libctest dynamic dn_expand_empty | 通过 | 通过 |  |
+| libctest dynamic dn_expand_ptr_0 | 通过 | 通过 |  |
+| libctest dynamic env | 通过 | 通过 |  |
+| libctest dynamic fdopen | 通过 | 通过 |  |
+| libctest dynamic fflush_exit | 通过 | 通过 |  |
+| libctest dynamic fgets_eof | 通过 | 通过 |  |
+| libctest dynamic fgetwc_buffering | 通过 | 通过 |  |
+| libctest dynamic fnmatch | 通过 | 通过 |  |
+| libctest dynamic fpclassify_invalid_ld80 | 通过 | 通过 |  |
+| libctest dynamic fscanf | 通过 | 通过 |  |
+| libctest dynamic ftello_unflushed_append | 通过 | 通过 |  |
+| libctest dynamic fwscanf | 通过 | 通过 |  |
+| libctest dynamic getpwnam_r_crash | 通过 | 通过 |  |
+| libctest dynamic getpwnam_r_errno | 通过 | 通过 |  |
+| libctest dynamic iconv_open | 通过 | 通过 |  |
+| libctest dynamic iconv_roundtrips | 通过 | 通过 |  |
+| libctest dynamic inet_ntop_v4mapped | 通过 | 通过 |  |
+| libctest dynamic inet_pton | 通过 | 通过 |  |
+| libctest dynamic inet_pton_empty_last_field | 通过 | 通过 |  |
+| libctest dynamic iswspace_null | 通过 | 通过 |  |
+| libctest dynamic lrand48_signextend | 通过 | 通过 |  |
+| libctest dynamic lseek_large | 通过 | 通过 |  |
+| libctest dynamic malloc_0 | 通过 | 通过 |  |
+| libctest dynamic mbc | 通过 | 通过 |  |
+| libctest dynamic mbsrtowcs_overflow | 通过 | 通过 |  |
+| libctest dynamic memmem_oob | 通过 | 通过 |  |
+| libctest dynamic memmem_oob_read | 通过 | 通过 |  |
+| libctest dynamic memstream | 通过 | 通过 |  |
+| libctest dynamic mkdtemp_failure | 通过 | 通过 |  |
+| libctest dynamic mkstemp_failure | 通过 | 通过 |  |
+| libctest dynamic printf_1e9_oob | 通过 | 通过 |  |
+| libctest dynamic printf_fmt_g_round | 通过 | 通过 |  |
+| libctest dynamic printf_fmt_g_zeros | 通过 | 通过 |  |
+| libctest dynamic printf_fmt_n | 通过 | 通过 |  |
+| libctest dynamic pthread_cancel | 通过 | 通过 |  |
+| libctest dynamic pthread_cancel_points | 通过 | 通过 |  |
+| libctest dynamic pthread_cond | 通过 | 通过 |  |
+| libctest dynamic pthread_cond_smasher | 通过 | 通过 |  |
+| libctest dynamic pthread_condattr_setclock | 通过 | 通过 |  |
+| libctest dynamic pthread_exit_cancel | 通过 | 通过 |  |
+| libctest dynamic pthread_once_deadlock | 通过 | 通过 |  |
+| libctest dynamic pthread_robust_detach | 通过 | 通过 | LA 复测：Pass!；仍有 robust-list BadAddress 日志 |
+| libctest dynamic pthread_rwlock_ebusy | 通过 | 通过 |  |
+| libctest dynamic pthread_tsd | 通过 | 通过 |  |
+| libctest dynamic putenv_doublefree | 通过 | 通过 |  |
+| libctest dynamic qsort | 通过 | 通过 |  |
+| libctest dynamic random | 通过 | 通过 |  |
+| libctest dynamic regex_backref_0 | 通过 | 通过 |  |
+| libctest dynamic regex_bracket_icase | 通过 | 通过 |  |
+| libctest dynamic regex_ere_backref | 通过 | 通过 |  |
+| libctest dynamic regex_escaped_high_byte | 通过 | 通过 |  |
+| libctest dynamic regex_negated_range | 通过 | 通过 |  |
+| libctest dynamic regexec_nosub | 通过 | 通过 |  |
+| libctest dynamic rewind_clear_error | 通过 | 通过 |  |
+| libctest dynamic rlimit_open_files | 通过 | 通过 |  |
+| libctest dynamic scanf_bytes_consumed | 通过 | 通过 |  |
+| libctest dynamic scanf_match_literal_eof | 通过 | 通过 |  |
+| libctest dynamic scanf_nullbyte_char | 通过 | 通过 |  |
+| libctest dynamic search_hsearch | 通过 | 通过 |  |
+| libctest dynamic search_insque | 通过 | 通过 |  |
+| libctest dynamic search_lsearch | 通过 | 通过 |  |
+| libctest dynamic search_tsearch | 通过 | 通过 |  |
+| libctest dynamic sem_init | 通过 | 通过 |  |
+| libctest dynamic setjmp | 通过 | 通过 |  |
+| libctest dynamic setvbuf_unget | 通过 | 通过 |  |
+| libctest dynamic sigprocmask_internal | 通过 | 通过 |  |
+| libctest dynamic snprintf | 通过 | 通过 |  |
+| libctest dynamic socket | 通过 | 通过 |  |
+| libctest dynamic sscanf | 通过 | 通过 |  |
+| libctest dynamic sscanf_eof | 通过 | 通过 |  |
+| libctest dynamic sscanf_long | 通过 | 通过 |  |
+| libctest dynamic stat | 通过 | 通过 |  |
+| libctest dynamic statvfs | 通过 | 通过 |  |
+| libctest dynamic strftime | 通过 | 通过 |  |
+| libctest dynamic string | 通过 | 通过 |  |
+| libctest dynamic string_memcpy | 通过 | 通过 |  |
+| libctest dynamic string_memmem | 通过 | 通过 |  |
+| libctest dynamic string_memset | 通过 | 通过 |  |
+| libctest dynamic string_strchr | 通过 | 通过 |  |
+| libctest dynamic string_strcspn | 通过 | 通过 |  |
+| libctest dynamic string_strstr | 通过 | 通过 |  |
+| libctest dynamic strptime | 通过 | 通过 |  |
+| libctest dynamic strtod | 通过 | 通过 |  |
+| libctest dynamic strtod_simple | 通过 | 通过 |  |
+| libctest dynamic strtof | 通过 | 通过 |  |
+| libctest dynamic strtol | 通过 | 通过 |  |
+| libctest dynamic strtold | 通过 | 通过 |  |
+| libctest dynamic strverscmp | 通过 | 通过 |  |
+| libctest dynamic swprintf | 通过 | 通过 |  |
+| libctest dynamic syscall_sign_extend | 通过 | 通过 |  |
+| libctest dynamic tgmath | 通过 | 通过 |  |
+| libctest dynamic time | 通过 | 通过 |  |
+| libctest dynamic tls_get_new_dtv | 通过 | 通过 |  |
+| libctest dynamic tls_init | 通过 | 通过 |  |
+| libctest dynamic tls_local_exec | 通过 | 通过 |  |
+| libctest dynamic udiv | 通过 | 通过 |  |
+| libctest dynamic ungetc | 通过 | 通过 |  |
+| libctest dynamic uselocale_0 | 通过 | 通过 |  |
+| libctest dynamic utime | 通过 | 通过 |  |
+| libctest dynamic wcsncpy_read_overflow | 通过 | 通过 |  |
+| libctest dynamic wcsstr | 通过 | 通过 |  |
+| libctest dynamic wcsstr_false_negative | 通过 | 通过 |  |
+| libctest dynamic wcstol | 通过 | 通过 |  |
 | libctest static argv | 通过 | 通过 |  |
 | libctest static basename | 通过 | 通过 |  |
 | libctest static clocale_mbfuncs | 通过 | 通过 |  |
@@ -536,12 +538,12 @@ LA：本次 ELF 运行中各测量子进程均报告 `Segmentation fault`；组�
 | libctest static pthread_cancel | 通过 | 通过 |  |
 | libctest static pthread_cancel_points | 通过 | 通过 |  |
 | libctest static pthread_cancel_sem_wait | 通过 | 通过 |  |
-| libctest static pthread_cond | 通过 | 有 Pass! 记录；后续运行未结束 | LA：Pass!；另一次运行未结束 |
+| libctest static pthread_cond | 通过 | 通过 |  |
 | libctest static pthread_cond_smasher | 通过 | 通过 |  |
-| libctest static pthread_condattr_setclock | 通过 | 有 Pass! 记录；后续运行未结束 | LA：Pass!；另一次运行未结束 |
+| libctest static pthread_condattr_setclock | 通过 | 通过 |  |
 | libctest static pthread_exit_cancel | 通过 | 通过 |  |
 | libctest static pthread_once_deadlock | 通过 | 通过 |  |
-| libctest static pthread_robust_detach | 通过 | 通过 |  |
+| libctest static pthread_robust_detach | 通过 | 通过 | LA 复测：Pass!；仍有 robust-list BadAddress 日志 |
 | libctest static pthread_rwlock_ebusy | 通过 | 通过 |  |
 | libctest static pthread_tsd | 通过 | 通过 |  |
 | libctest static putenv_doublefree | 通过 | 通过 |  |
@@ -614,11 +616,11 @@ LA：本次 ELF 运行中各测量子进程均报告 `Segmentation fault`；组�
 | lmbench Select on 100 fd's:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 未运行 |  |
 | lmbench Signal handler installation:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 未运行 |  |
 | lmbench Signal handler overhead:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 未运行 |  |
-| lmbench Simple fstat:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 未运行 |  |
+| lmbench Simple fstat:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 缩小检查输出测量；原组未验证 | LA 复测：显式固定标定参数；默认标定未在检查时限内结束 |
 | lmbench Simple open/close:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 未运行 |  |
 | lmbench Simple read:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 未运行 |  |
 | lmbench Simple stat:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 未运行 |  |
-| lmbench Simple syscall:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 已输出一次测量值；测试组超时，不作评分 | LA：日志输出 `0.8424 microseconds` 后未见组结束标记 |
+| lmbench Simple syscall:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 缩小检查输出测量；原组未验证 | LA 复测：显式固定标定参数；默认标定未在检查时限内结束 |
 | lmbench Simple write:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 未运行 |  |
 | lmbench bw_file_rd io_only | 测试组已结束（单项不作通过判定；未计算分值） | 未运行 |  |
 | lmbench bw_file_rd open2close | 测试组已结束（单项不作通过判定；未计算分值） | 未运行 |  |
@@ -655,11 +657,11 @@ LA：本次 ELF 运行中各测量子进程均报告 `Segmentation fault`；组�
 | lmbench Select on 100 fd's:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
 | lmbench Signal handler installation:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
 | lmbench Signal handler overhead:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
-| lmbench Simple fstat:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
+| lmbench Simple fstat:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 缩小检查输出测量；原组未验证 | LA 复测：显式固定标定参数；默认标定未在检查时限内结束 |
 | lmbench Simple open/close:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
 | lmbench Simple read:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
 | lmbench Simple stat:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
-| lmbench Simple syscall:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
+| lmbench Simple syscall:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 缩小检查输出测量；原组未验证 | LA 复测：显式固定标定参数；默认标定未在检查时限内结束 |
 | lmbench Simple write:(microseconds) | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
 | lmbench bw_file_rd io_only | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
 | lmbench bw_file_rd open2close | 测试组已结束（单项不作通过判定；未计算分值） | 已启动但测试组未结束（单项状态无法判定） | LA：停在 latency measurements，未见测试组结束标记 |
@@ -739,18 +741,18 @@ LA：本次 ELF 运行中各测量子进程均报告 `Segmentation fault`；组�
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
-| netperf TCP_CRR (Trans. Rate/sec) | 通过 | 失败（日志标记 fail） | LA：netperf TCP_CRR end: fail |
-| netperf TCP_RR (Trans. Rate/sec) | 通过 | 失败（日志标记 fail） | LA：netperf TCP_RR end: fail |
-| netperf TCP_STREAM (Throughput 10^6bits/sec) | 通过 | 失败（日志标记 fail） | LA：netperf TCP_STREAM end: fail |
-| netperf UDP_RR (Trans. Rate/sec) | 通过 | 失败（日志标记 fail） | LA：netperf UDP_RR end: fail |
-| netperf UDP_STREAM (Trans. Rate/sec) | 通过 | 失败（日志标记 fail） | LA：netperf UDP_STREAM end: fail |
+| netperf TCP_CRR (Trans. Rate/sec) | 通过 | 通过 | LA glibc 复测报告 success |
+| netperf TCP_RR (Trans. Rate/sec) | 通过 | 通过 | LA glibc 复测报告 success |
+| netperf TCP_STREAM (Throughput 10^6bits/sec) | 通过 | 通过 | LA glibc 复测报告 success |
+| netperf UDP_RR (Trans. Rate/sec) | 通过 | 通过 | LA glibc 复测报告 success |
+| netperf UDP_STREAM (Trans. Rate/sec) | 通过 | 通过 | LA glibc 复测报告 success |
 
 ## netperf-musl
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
-| netperf TCP_CRR (Trans. Rate/sec) | 通过 | 失败（日志标记 fail） | LA：netperf TCP_CRR end: fail |
-| netperf TCP_RR (Trans. Rate/sec) | 通过 | 失败（日志标记 fail） | LA：netperf TCP_RR end: fail |
-| netperf TCP_STREAM (Throughput 10^6bits/sec) | 通过 | 失败（日志标记 fail） | LA：netperf TCP_STREAM end: fail |
-| netperf UDP_RR (Trans. Rate/sec) | 通过 | 失败（日志标记 fail） | LA：netperf UDP_RR end: fail |
-| netperf UDP_STREAM (Trans. Rate/sec) | 通过 | 失败（日志标记 fail） | LA：netperf UDP_STREAM end: fail |
+| netperf TCP_CRR (Trans. Rate/sec) | 通过 | 通过 | LA musl 原脚本三轮均报告 success |
+| netperf TCP_RR (Trans. Rate/sec) | 通过 | 通过 | LA musl 复测报告 success |
+| netperf TCP_STREAM (Throughput 10^6bits/sec) | 通过 | 通过 | LA musl 复测报告 success |
+| netperf UDP_RR (Trans. Rate/sec) | 通过 | 通过 | LA musl 复测报告 success |
+| netperf UDP_STREAM (Trans. Rate/sec) | 通过 | 通过 | LA musl 复测报告 success |

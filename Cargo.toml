@@ -90,4 +90,7 @@ all-features = true
 # Keep the kernel's permission-aware path walk in the VFS package used at build time.
 axfatfs = { path = "vendor/axfatfs-0.1.0-pre.0" }
 axfs-ng = { path = "vendor/axfs-ng-0.3.0-preview.2" }
+axfs-ng-vfs = { path = "vendor/axfs-ng-vfs-0.1.1" }
 axnet-ng = { path = "vendor/axnet-ng-0.3.0-preview.2" }
+axplat-loongarch64-qemu-virt = { path = "vendor/axplat-loongarch64-qemu-virt-0.3.1-pre.6" }
+axtask = { path = "vendor/axtask-0.3.0-preview.2" }

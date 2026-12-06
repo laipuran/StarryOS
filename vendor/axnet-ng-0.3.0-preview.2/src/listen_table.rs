@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec};
+use alloc::{boxed::Box, collections::VecDeque, vec};
 use core::ops::DerefMut;
 
 use axerrno::{AxError, AxResult};
@@ -38,7 +38,7 @@ impl Drop for ListenTableEntryInner {
     }
 }
 
-type ListenTableEntry = Arc<Mutex<Option<Box<ListenTableEntryInner>>>>;
+type ListenTableEntry = Mutex<Option<Box<ListenTableEntryInner>>>;
 
 pub struct ListenTable {
     tcp: Box<[ListenTableEntry]>,
@@ -49,7 +49,7 @@ impl ListenTable {
         let tcp = unsafe {
             let mut buf = Box::new_uninit_slice(PORT_NUM);
             for i in 0..PORT_NUM {
-                buf[i].write(Arc::default());
+                buf[i].write(Mutex::default());
             }
             buf.assume_init()
         };
@@ -75,16 +75,23 @@ impl ListenTable {
 
     pub fn unlisten(&self, port: u16) {
         debug!("TCP socket unlisten on {}", port);
-        *self.tcp[port as usize].lock() = None;
+        // Removing pending sockets acquires the socket-set lock, so drop the
+        // detached entry after releasing the listener lock.
+        let entry = self.listen_entry(port).lock().take();
+        drop(entry);
     }
 
-    fn listen_entry(&self, port: u16) -> Arc<Mutex<Option<Box<ListenTableEntryInner>>>> {
-        self.tcp[port as usize].clone()
+    fn listen_entry(&self, port: u16) -> &ListenTableEntry {
+        &self.tcp[port as usize]
     }
 
     pub fn can_accept(&self, port: u16) -> AxResult<bool> {
+        let sockets = SOCKET_SET.inner.lock();
         if let Some(entry) = self.listen_entry(port).lock().as_ref() {
-            Ok(entry.syn_queue.iter().any(|&handle| is_connected(handle)))
+            Ok(entry
+                .syn_queue
+                .iter()
+                .any(|&handle| is_connected(&sockets, handle)))
         } else {
             warn!("accept before listen");
             Err(AxError::InvalidInput)
@@ -92,8 +99,8 @@ impl ListenTable {
     }
 
     pub fn accept(&self, port: u16) -> AxResult<SocketHandle> {
-        let entry = self.listen_entry(port);
-        let mut table = entry.lock();
+        let mut sockets = SOCKET_SET.inner.lock();
+        let mut table = self.listen_entry(port).lock();
         let Some(entry) = table.deref_mut() else {
             warn!("accept before listen");
             return Err(AxError::InvalidInput);
@@ -103,7 +110,7 @@ impl ListenTable {
         let idx = syn_queue
             .iter()
             .enumerate()
-            .find_map(|(idx, &handle)| is_connected(handle).then_some(idx))
+            .find_map(|(idx, &handle)| is_connected(&sockets, handle).then_some(idx))
             .ok_or(AxError::WouldBlock)?; // wait for connection
         if idx > 0 {
             warn!(
@@ -115,7 +122,8 @@ impl ListenTable {
         let handle = syn_queue.swap_remove_front(idx).unwrap();
         // If the connection is reset, return ConnectionReset error
         // Otherwise, return the handle and the address tuple
-        if is_closed(handle) {
+        if sockets.get::<tcp::Socket>(handle).state() == State::Closed {
+            sockets.remove(handle);
             warn!("accept failed: connection reset");
             Err(AxError::ConnectionReset)
         } else {
@@ -158,13 +166,9 @@ impl ListenTable {
     }
 }
 
-fn is_connected(handle: SocketHandle) -> bool {
-    SOCKET_SET.with_socket::<tcp::Socket, _, _>(handle, |socket| {
-        !matches!(socket.state(), State::Listen | State::SynReceived)
-    })
-}
-
-fn is_closed(handle: SocketHandle) -> bool {
-    SOCKET_SET
-        .with_socket::<tcp::Socket, _, _>(handle, |socket| matches!(socket.state(), State::Closed))
+fn is_connected(sockets: &SocketSet<'_>, handle: SocketHandle) -> bool {
+    !matches!(
+        sockets.get::<tcp::Socket>(handle).state(),
+        State::Listen | State::SynReceived,
+    )
 }

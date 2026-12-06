@@ -2,6 +2,10 @@ use core::ffi::{c_char, c_void};
 
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
+use axfs_ng_vfs::MountPropagation;
+use linux_raw_sys::general::{
+    MS_BIND, MS_PRIVATE, MS_REC, MS_SHARED, MS_SILENT, MS_SLAVE, MS_UNBINDABLE,
+};
 
 use crate::{mm::vm_load_string, pseudofs::MemoryFs};
 
@@ -9,9 +13,15 @@ pub fn sys_mount(
     source: *const c_char,
     target: *const c_char,
     fs_type: *const c_char,
-    _flags: i32,
+    flags: i32,
     _data: *const c_void,
 ) -> AxResult<isize> {
+    let flags = flags as u32;
+    let propagation = flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE);
+    if propagation != 0 || flags & MS_BIND != 0 {
+        return mount_view(source, target, flags, propagation);
+    }
+
     let source = vm_load_string(source)?;
     let target = vm_load_string(target)?;
     let fs_type = vm_load_string(fs_type)?;
@@ -25,6 +35,38 @@ pub fn sys_mount(
 
     let target = FS_CONTEXT.lock().resolve(target)?;
     target.mount(&fs)?;
+
+    Ok(0)
+}
+
+fn mount_view(
+    source: *const c_char,
+    target: *const c_char,
+    flags: u32,
+    propagation: u32,
+) -> AxResult<isize> {
+    let target = vm_load_string(target)?;
+    let ctx = FS_CONTEXT.lock();
+    let target = ctx.resolve(target)?;
+    if propagation != 0 {
+        if flags & !(propagation | MS_REC | MS_SILENT) != 0 {
+            return Err(AxError::InvalidInput);
+        }
+        let kind = match propagation {
+            MS_SHARED => MountPropagation::Shared,
+            MS_PRIVATE => MountPropagation::Private,
+            MS_SLAVE => MountPropagation::Slave,
+            MS_UNBINDABLE => MountPropagation::Unbindable,
+            _ => return Err(AxError::InvalidInput),
+        };
+        target.set_mount_propagation(kind, flags & MS_REC != 0)?;
+        return Ok(0);
+    }
+    if flags & !(MS_BIND | MS_REC | MS_SILENT) != 0 {
+        return Err(AxError::Unsupported);
+    }
+    let source = ctx.resolve(vm_load_string(source)?)?;
+    target.bind(&source, flags & MS_REC != 0)?;
 
     Ok(0)
 }

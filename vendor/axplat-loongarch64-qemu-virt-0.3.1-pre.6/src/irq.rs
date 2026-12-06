@@ -133,9 +133,8 @@ impl IrqIf for IrqIfImpl {
 
     /// Handles the IRQ.
     ///
-    /// It is called by the common interrupt handler. It should look up in the
-    /// IRQ handler table and calls the corresponding handler. If necessary, it
-    /// also acknowledges the interrupt controller after handling.
+    /// Looks up the handler and acknowledges the interrupt in the order
+    /// required by its controller.
     fn handle(irq: usize) -> Option<usize> {
         let mut irq = IrqType::new(irq);
 
@@ -148,6 +147,12 @@ impl IrqIf for IrqIfImpl {
         }
 
         trace!("IRQ {irq:?}");
+
+        // The timer callback rearms the one-shot timer. Acknowledge the old
+        // interrupt first so an immediate expiry cannot be cleared afterward.
+        if irq == IrqType::Timer {
+            ticlr::clear_timer_interrupt();
+        }
 
         if let IrqType::Ipi = irq {
             let mut status = iocsr_read_w(IOCSR_IPI_STATUS);
@@ -169,14 +174,8 @@ impl IrqIf for IrqIfImpl {
             }
         }
 
-        match irq {
-            IrqType::Timer => {
-                ticlr::clear_timer_interrupt();
-            }
-            IrqType::Ex(irq) => {
-                eiointc::complete_irq(irq);
-            }
-            _ => {}
+        if let IrqType::Ex(irq) = irq {
+            eiointc::complete_irq(irq);
         }
 
         Some(irq.as_usize())
