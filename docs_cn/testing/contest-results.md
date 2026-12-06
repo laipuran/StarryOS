@@ -1,10 +1,52 @@
 # 2026 年操作系统设计赛中西部与华南区域赛（内核实现赛道）初赛评测结果
 
 - 来源：[希冀平台初赛评测页](https://course.educg.net//pages/contest/contest_submit.jsp?contestID=z0ZUSt-KKQQ&my=false&contestCID=0#contestSubAn)，赛事：[2026 年全国大学生计算机系统能力大赛-操作系统设计赛-中西部与华南区域赛-内核实现赛道](https://os.educg.com)。
-- 评测状态：Accpted / 评测完成；最后提交时间：2026-12-04 11:57:45；评测开始：2026-12-04 12:13:16.037668+08:00；结束：2026-12-04 14:16:11.716023+08:00；总分：224.0。
-- 以下包含得分汇总及全部测试点明细，共 606 条样例结果行，零分结果照常保留。页面未提供 glibc libctest 的单项表格；glibc 与 musl 的 LTP 表格均只有总分行。数据按页面原值抄录。
+- 最新评测状态：Accpted / 评测完成；最后提交时间：2026-12-06 02:09:11；评测开始：2026-12-06 02:12:00.297268+08:00；结束：2026-12-06 04:15:44.722961+08:00；总分：746.0413100656845。
+- 版本范围：本轮提交发生在 PR #6 合并并同步到竞赛分支之后；提交前核验 GitHub 默认分支与 contest 分支均指向 `27615990860e827ee5ab72ac498c344cc86360fa`。平台得分按本轮评测页原值抄录。
 
-## 得分详情
+## 得分详情（2026-12-06）
+
+| 测试点 | glibc-la | glibc-rv | musl-la | musl-rv | 总分 |
+| --- | --- | --- | --- | --- | --- |
+| basic | 0 | 89 | 0 | 89 | 178 |
+| busybox | 0 | 54 | 24 | 54 | 132 |
+| cyclictest | 0.0 | 4.0 | 0.0 | 4.0 | 8.0 |
+| iozone | 0.0 | 20.0 | 0.0 | 20.0 | 40.0 |
+| iperf | 0.0 | 6.0 | 0.0 | 6.0 | 12.0 |
+| libcbench | 0.0 | 28.47897455854873 | 0.0 | 27.0 | 55.47897455854873 |
+| libctest | - | - | 0 | 215 | 215 |
+| lmbench | 0.0 | 41.81175121326087 | 0.0 | 41.75058429387484 | 83.56233550713571 |
+| ltp | 0 | 0 | 0 | 0 | 0 |
+| lua | 0 | 9 | 0 | 9 | 18 |
+| netperf | 0.0 | 0.0 | 0.0 | 4.0 | 4.0 |
+| 总分 | 0.0 | 252.2907257718096 | 24.0 | 469.75058429387485 | 746.0413100656845 |
+
+## 历史得分汇总（2026-12-05，T1/T2/T3 合并前）
+
+- 评测状态：Accpted / 评测完成；最后提交时间：2026-12-05 15:03:22；评测开始：2026-12-05 16:28:22.325255+08:00；结束：2026-12-05 18:31:28.062095+08:00；总分：656.5279731685218。
+- 此次评测发生在 T1、T2、T3 合并前，不代表这些改动合并后的线上成绩。
+
+| 测试点 | glibc-la | glibc-rv | musl-la | musl-rv | 总分 |
+| --- | --- | --- | --- | --- | --- |
+| basic | 0 | 92 | 0 | 92 | 184 |
+| busybox | 0 | 54 | 24 | 54 | 132 |
+| cyclictest | 0.0 | 4.0 | 0.0 | 4.0 | 8.0 |
+| iozone | 0.0 | 20.0 | 0.0 | 20.0 | 40.0 |
+| iperf | 0.0 | 6.0 | 0.0 | 6.0 | 12.0 |
+| libcbench | 0.0 | 28.11011789759484 | 0.0 | 27.0 | 55.11011789759484 |
+| libctest | - | - | 0 | 214 | 214 |
+| lmbench | 0.0 | 0.0 | 0.0 | 11.417855270927074 | 11.417855270927074 |
+| ltp | 0 | 0 | 0 | 0 | 0 |
+| lua | 0 | 0 | 0 | 0 | 0 |
+| netperf | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
+| 总分 | 0.0 | 204.11011789759485 | 24.0 | 428.4178552709271 | 656.5279731685218 |
+
+## 历史评测逐项明细（2026-12-04）
+
+- 评测状态：Accpted / 评测完成；最后提交时间：2026-12-04 11:57:45；评测开始：2026-12-04 12:13:16.037668+08:00；结束：2026-12-04 14:16:11.716023+08:00；总分：224.0。
+- 以下包含该次评测的得分汇总及全部测试点明细，共 606 条样例结果行，零分结果照常保留。页面未提供 glibc libctest 的单项表格；glibc 与 musl 的 LTP 表格均只有总分行。数据按页面原值抄录。
+
+### 得分详情
 
 | 测试点 | glibc-la | glibc-rv | musl-la | musl-rv | 总分 |
 | --- | --- | --- | --- | --- | --- |
@@ -21,7 +63,7 @@
 | netperf | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 |
 | 总分 | 0.0 | 92.0 | 0.0 | 132.0 | 224.0 |
 
-## basic-glibc
+### basic-glibc
 
 | 测试点 | rv pass | rv all | rv score | la pass | la all | la score | 总分 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -59,7 +101,7 @@
 | test_yield | 4 | 4 | 4 | 0 | 4 | 0 | 4 |
 | 总分 |  |  | 92 |  |  | 0 | 92 |
 
-## basic-musl
+### basic-musl
 
 | 测试点 | rv pass | rv all | rv score | la pass | la all | la score | 总分 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -97,7 +139,7 @@
 | test_yield | 4 | 4 | 4 | 0 | 4 | 0 | 4 |
 | 总分 |  |  | 92 |  |  | 0 | 92 |
 
-## busybox-glibc
+### busybox-glibc
 
 | 测试点 | rv pass | rv all | rv score | la pass | la all | la score | 总分 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -156,7 +198,7 @@
 | busybox which ls | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | 总分 |  |  | 0 |  |  | 0 | 0 |
 
-## busybox-musl
+### busybox-musl
 
 | 测试点 | rv pass | rv all | rv score | la pass | la all | la score | 总分 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -217,7 +259,7 @@
 | busybox which ls | 1 | 1 | 1 | 0 | 1 | 0 | 1 |
 | 总分 |  |  | 40 |  |  | 0 | 40 |
 
-## cyclictest-glibc
+### cyclictest-glibc
 
 | 测试点 | rv baseline | rv score | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- |
@@ -227,7 +269,7 @@
 | cyclictest STRESS_P8 (microseconds) | 13842.75 | 0.0 | 13842.75 | 0.0 | 0.0 |
 | 总分 |  | 0.0 |  | 0.0 | 0.0 |
 
-## cyclictest-musl
+### cyclictest-musl
 
 | 测试点 | rv baseline | rv score | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- |
@@ -237,7 +279,7 @@
 | cyclictest STRESS_P8 (microseconds) | 13842.75 | 0.0 | 13842.75 | 0.0 | 0.0 |
 | 总分 |  | 0.0 |  | 0.0 | 0.0 |
 
-## iozone-glibc
+### iozone-glibc
 
 | 测试点 | rv result | rv baseline | rv score | la result | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -263,7 +305,7 @@
 | iozone write/read 4 rewriters (kb/sec) | 0 | 7471.07 | 0.0 | 0 | 7471.07 | 0.0 | 0.0 |
 | 总分 |  |  | 0.0 |  |  | 0.0 | 0.0 |
 
-## iozone-musl
+### iozone-musl
 
 | 测试点 | rv result | rv baseline | rv score | la result | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -289,7 +331,7 @@
 | iozone write/read 4 rewriters (kb/sec) | 0 | 7471.07 | 0.0 | 0 | 7471.07 | 0.0 | 0.0 |
 | 总分 |  |  | 0.0 |  |  | 0.0 | 0.0 |
 
-## iperf-glibc
+### iperf-glibc
 
 | 测试点 | rv baseline | rv score | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- |
@@ -301,7 +343,7 @@
 | iperf REVERSE_UDP (Mbits/sec) | 381.0 | 0.0 | 381.0 | 0.0 | 0.0 |
 | 总分 |  | 0.0 |  | 0.0 | 0.0 |
 
-## iperf-musl
+### iperf-musl
 
 | 测试点 | rv baseline | rv score | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- |
@@ -313,7 +355,7 @@
 | iperf REVERSE_UDP (Mbits/sec) | 381.0 | 0.0 | 381.0 | 0.0 | 0.0 |
 | 总分 |  | 0.0 |  | 0.0 | 0.0 |
 
-## libcbench-glibc
+### libcbench-glibc
 
 | 测试点 | rv baseline | rv score | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- |
@@ -346,7 +388,7 @@
 | libc-bench b_utf8_onebyone (0) (seconds) | 0.109599811 | 0.0 | 0.109599811 | 0.0 | 0.0 |
 | 总分 |  | 0.0 |  | 0.0 | 0.0 |
 
-## libcbench-musl
+### libcbench-musl
 
 | 测试点 | rv baseline | rv score | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- |
@@ -379,7 +421,7 @@
 | libc-bench b_utf8_onebyone (0) (seconds) | 0.109599811 | 0.0 | 0.109599811 | 0.0 | 0.0 |
 | 总分 |  | 0.0 |  | 0.0 | 0.0 |
 
-## libctest-musl
+### libctest-musl
 
 | 测试点 | rv pass | rv score | la pass | la score | 总分 |
 | --- | --- | --- | --- | --- | --- |
@@ -605,7 +647,7 @@
 | libctest static wcstol | 0 | 0 | 0 | 0 | 0 |
 | 总分 |  | 0 |  | 0 | 0 |
 
-## lmbench-glibc
+### lmbench-glibc
 
 | 测试点 | rv baseline | rv score | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- |
@@ -647,7 +689,7 @@
 | lmbench lat_mmap:(microseconds) | 4109.0 | 0.0 | 4109.0 | 0.0 | 0.0 |
 | 总分 |  | 0.0 |  | 0.0 | 0.0 |
 
-## lmbench-musl
+### lmbench-musl
 
 | 测试点 | rv baseline | rv score | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- |
@@ -689,7 +731,7 @@
 | lmbench lat_mmap:(microseconds) | 4109.0 | 0.0 | 4109.0 | 0.0 | 0.0 |
 | 总分 |  | 0.0 |  | 0.0 | 0.0 |
 
-## ltp-glibc
+### ltp-glibc
 
 页面没有列出单项样例，只显示总分：
 
@@ -697,7 +739,7 @@
 | --- | --- |
 | 总分 | 0 |
 
-## ltp-musl
+### ltp-musl
 
 页面没有列出单项样例，只显示总分：
 
@@ -705,7 +747,7 @@
 | --- | --- |
 | 总分 | 0 |
 
-## lua-glibc
+### lua-glibc
 
 | 测试点 | rv pass | rv all | rv score | la pass | la all | la score | 总分 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -720,7 +762,7 @@
 | lua strings.lua | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | 总分 |  |  | 0 |  |  | 0 | 0 |
 
-## lua-musl
+### lua-musl
 
 | 测试点 | rv pass | rv all | rv score | la pass | la all | la score | 总分 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -735,7 +777,7 @@
 | lua strings.lua | 0 | 1 | 0 | 0 | 1 | 0 | 0 |
 | 总分 |  |  | 0 |  |  | 0 | 0 |
 
-## netperf-glibc
+### netperf-glibc
 
 | 测试点 | rv baseline | rv score | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- |
@@ -746,7 +788,7 @@
 | netperf UDP_STREAM (Trans. Rate/sec) | 27.5 | 0.0 | 27.5 | 0.0 | 0.0 |
 | 总分 |  | 0.0 |  | 0.0 | 0.0 |
 
-## netperf-musl
+### netperf-musl
 
 | 测试点 | rv baseline | rv score | la baseline | la score | 总分 |
 | --- | --- | --- | --- | --- | --- |
