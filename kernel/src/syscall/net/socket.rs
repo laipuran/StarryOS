@@ -69,7 +69,15 @@ pub fn sys_bind(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> AxResult
     let addr = SocketAddrEx::read_from_user(addr, addrlen)?;
     debug!("sys_bind <= fd: {fd}, addr: {addr:?}");
 
-    Socket::from_fd(fd)?.bind(addr)?;
+    let socket = Socket::from_fd(fd)?;
+    // UID transitions leave capability masks unchanged, so only euid 0 is trusted here.
+    // Port 0 remains an ephemeral-port request.
+    if matches!(&addr, SocketAddrEx::Ip(addr) if addr.port() != 0 && addr.port() < 1024)
+        && current().as_thread().proc_data.credentials().effective_uid != 0
+    {
+        return Err(AxError::from(LinuxError::EACCES));
+    }
+    socket.bind(addr)?;
 
     Ok(0)
 }
