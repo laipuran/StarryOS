@@ -711,6 +711,8 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 未运行 | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
 | `ftruncate01`、`ftruncate01_64` 定向回归 | 均 2 pass、0 fail | 均 2 pass、0 fail | 固定 Dev Container，1 GiB、单核、`-snapshot`；每个变体的 LTP 状态码为 0 |
 | `ftruncate03`、`ftruncate03_64` 定向回归 | 均 4 pass、0 fail | 均 4 pass、0 fail | LA `ftruncate03` 修复前 1 pass、3 fail；修复后 socket、只读 fd、负长度均为 `EINVAL`，无效 fd 为 `EBADF`。每个变体的 LTP 状态码为 0 |
+| `fcntl02` / `fcntl02_64` | 两用例各 6 通过、0 失败 | 修复前各 6 通过、2 失败；修复后各 6 通过、0 失败 | 2026-12-06 固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot` 定向复测。LA 原先在下限 10、100 时均返回 4；修复后分别返回 10、100。各用例退出 0。 |
+| `fcntl29` / `dup01` | 分别 3、2 通过，0 失败 | 分别 3、2 通过，0 失败 | 同轮验证 `F_DUPFD_CLOEXEC` 设置 `FD_CLOEXEC`，普通 `dup` 通过。 |
 
 ## ltp-musl
 
@@ -729,6 +731,8 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 未运行 | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
 | `ftruncate01`、`ftruncate01_64` 定向回归 | 均 2 pass、0 fail | 均 2 pass、0 fail | 固定 Dev Container，1 GiB、单核、`-snapshot`；每个变体的 LTP 状态码为 0 |
 | `ftruncate03`、`ftruncate03_64` 定向回归 | 均 4 pass、0 fail | 均 4 pass、0 fail | LA `ftruncate03` 修复前 1 pass、3 fail；修复后 socket、只读 fd、负长度均为 `EINVAL`，无效 fd 为 `EBADF`。每个变体的 LTP 状态码为 0 |
+| `fcntl02` / `fcntl02_64` | 两用例各 6 通过、0 失败 | 修复前各 6 通过、2 失败；修复后各 6 通过、0 失败 | 与 glibc 同轮同配置。LA 最小 fd 10、100 均按请求返回；各用例退出 0。 |
+| `fcntl29` / `dup01` | 分别 3、2 通过，0 失败 | 分别 3、2 通过，0 失败 | 同轮验证 `FD_CLOEXEC` 和普通 `dup`。LA 另用独立用户态探针确认空槽复用、软上限、`EINVAL` / `EBADF` / `EMFILE`，未运行其他 `fcntl` 用例。 |
 
 ### LTP getrandom 定向回归
 

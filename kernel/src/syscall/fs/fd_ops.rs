@@ -410,15 +410,30 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> AxResult<isize> {
     Ok(0)
 }
 
-fn dup_fd(old_fd: c_int, cloexec: bool) -> AxResult<isize> {
-    let f = get_file_like(old_fd)?;
-    let new_fd = add_file_like(f, cloexec)?;
-    Ok(new_fd as _)
+fn fcntl_dupfd(old_fd: c_int, min_fd: u32, cloexec: bool) -> AxResult<isize> {
+    let limit = current().as_thread().proc_data.rlim.read()[RLIMIT_NOFILE].current;
+    let files = current_fd_table();
+    let mut table = files.write();
+    let file = table
+        .get(old_fd as usize)
+        .ok_or(AxError::BadFileDescriptor)?;
+    if u64::from(min_fd) >= limit {
+        return Err(AxError::InvalidInput);
+    }
+    let end = limit.min(table.capacity() as u64) as usize;
+    let new_fd = (min_fd as usize..end)
+        .find(|&fd| !table.is_assigned(fd))
+        .ok_or(AxError::TooManyOpenFiles)?;
+    let mut file = file.clone();
+    file.cloexec = cloexec;
+    Ok(table
+        .add_at(new_fd, file)
+        .map_err(|_| AxError::TooManyOpenFiles)? as _)
 }
 
 pub fn sys_dup(old_fd: c_int) -> AxResult<isize> {
     debug!("sys_dup <= {old_fd}");
-    dup_fd(old_fd, false)
+    Ok(add_file_like(get_file_like(old_fd)?, false)? as _)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -465,8 +480,7 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> AxResult<isize> {
     debug!("sys_fcntl <= fd: {fd} cmd: {cmd} arg: {arg}");
 
     match cmd as u32 {
-        F_DUPFD => dup_fd(fd, false),
-        F_DUPFD_CLOEXEC => dup_fd(fd, true),
+        F_DUPFD | F_DUPFD_CLOEXEC => fcntl_dupfd(fd, arg as u32, cmd as u32 == F_DUPFD_CLOEXEC),
         F_SETLK | F_SETLKW | F_GETLK => {
             let file = get_file_like(fd)?;
             let arg = UserPtr::<flock64>::from(arg);
