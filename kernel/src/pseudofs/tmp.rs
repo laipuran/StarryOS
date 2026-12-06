@@ -343,16 +343,12 @@ impl Pollable for MemoryNode {
 
 impl DirNodeOps for MemoryNode {
     fn read_dir(&self, offset: u64, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
+        let entries = self.inode.as_dir()?.entries.lock();
+        if entries.is_empty() {
+            return Err(VfsError::NotFound);
+        }
         let mut count = 0;
-        for (i, (name, entry)) in self
-            .inode
-            .as_dir()?
-            .entries
-            .lock()
-            .iter()
-            .enumerate()
-            .skip(offset as usize)
-        {
+        for (i, (name, entry)) in entries.iter().enumerate().skip(offset as usize) {
             if !sink.accept(
                 &name.0,
                 entry.ino,
@@ -385,6 +381,9 @@ impl DirNodeOps for MemoryNode {
         let dir = self.inode.as_dir()?;
         let mut entries = dir.entries.lock();
 
+        if entries.is_empty() {
+            return Err(VfsError::NotFound);
+        }
         if entries.contains_key(name) {
             return Err(VfsError::AlreadyExists);
         }
@@ -398,6 +397,9 @@ impl DirNodeOps for MemoryNode {
         let mut entries = dir.entries.lock();
 
         let target = target.downcast::<Self>()?;
+        if entries.is_empty() {
+            return Err(VfsError::NotFound);
+        }
 
         if entries.contains_key(name) {
             return Err(VfsError::AlreadyExists);
@@ -415,10 +417,14 @@ impl DirNodeOps for MemoryNode {
         let Some(entry) = entries.get(name) else {
             return Err(VfsError::NotFound);
         };
-        if let NodeContent::Dir(DirContent { entries }) = &entry.get().content
-            && entries.lock().len() > 2
-        {
-            return Err(VfsError::DirectoryNotEmpty);
+        if let NodeContent::Dir(dir) = &entry.get().content {
+            let mut children = dir.entries.lock();
+            if children.len() > 2 {
+                return Err(VfsError::DirectoryNotEmpty);
+            }
+            // Dropping "." and ".." removes their links. Existing handles can
+            // still stat the inode, but enumeration of this directory is dead.
+            children.clear();
         }
         entries.remove(name);
 
@@ -442,21 +448,29 @@ impl DirNodeOps for MemoryNode {
             .lock()
             .remove(src_name)
             .ok_or(VfsError::NotFound)?;
-        dst_node
+        if self.inode.ino != dst_node.inode.ino
+            && let NodeContent::Dir(dir) = &src_entry.get().content
+        {
+            *dir.entries.lock().get_mut("..").unwrap() =
+                InodeRef::new(self.fs.clone(), dst_node.inode.ino);
+        }
+        let replaced = dst_node
             .inode
             .as_dir()?
             .entries
             .lock()
             .insert(dst_name.into(), src_entry);
+        if let Some(replaced) = replaced
+            && let NodeContent::Dir(dir) = &replaced.get().content
+        {
+            dir.entries.lock().clear();
+        }
         Ok(())
     }
 }
 
 impl Drop for MemoryNode {
     fn drop(&mut self) {
-        if let NodeContent::Dir(dir) = &self.inode.content {
-            dir.entries.lock().clear();
-        }
         release_inode(&self.fs, &self.inode, 0);
     }
 }
