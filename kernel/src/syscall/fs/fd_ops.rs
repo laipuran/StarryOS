@@ -2,7 +2,6 @@ use alloc::{format, string::ToString, sync::Arc, vec};
 use core::{
     ffi::{c_char, c_int},
     mem::{self, MaybeUninit},
-    ops::{Deref, DerefMut},
 };
 
 use axerrno::{AxError, AxResult, LinuxError};
@@ -15,8 +14,8 @@ use starry_vm::{VmPtr, vm_read_slice};
 
 use crate::{
     file::{
-        Directory, FD_TABLE, File, FileLike, Pipe, add_file_like, close_file_like, get_file_like,
-        locks, with_fs_at,
+        Directory, File, FileLike, Pipe, add_file_like, close_file_like, current_fd_table,
+        get_file_like, locks, with_fs_at,
     },
     mm::{UserPtr, vm_load_string},
     pseudofs::{Device, dev::tty},
@@ -382,31 +381,28 @@ bitflags! {
     }
 }
 
-pub fn sys_close_range(first: i32, last: i32, flags: u32) -> AxResult<isize> {
-    if first < 0 || last < first {
+pub fn sys_close_range(first: u32, last: u32, flags: u32) -> AxResult<isize> {
+    if last < first {
         return Err(AxError::InvalidInput);
     }
     let flags = CloseRangeFlags::from_bits(flags).ok_or(AxError::InvalidInput)?;
     debug!("sys_close_range <= fds: [{first}, {last}], flags: {flags:?}");
-    if flags.contains(CloseRangeFlags::UNSHARE) {
-        // TODO: optimize
-        let curr = current();
-        let mut scope = curr.as_thread().proc_data.scope.write();
-        let mut guard = FD_TABLE.scope_mut(&mut scope);
-        let old_files = mem::take(guard.deref_mut());
-        old_files.write().clone_from(old_files.read().deref());
-    }
+    let files = if flags.contains(CloseRangeFlags::UNSHARE) {
+        current().as_thread().unshare_fd_table()
+    } else {
+        current_fd_table()
+    };
 
     let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
-    let mut fd_table = FD_TABLE.write();
+    let mut fd_table = files.write();
     if let Some(max_index) = fd_table.ids().next_back() {
-        for fd in first..=last.min(max_index as i32) {
+        for fd in first as usize..=(last as usize).min(max_index) {
             if cloexec {
-                if let Some(f) = fd_table.get_mut(fd as _) {
+                if let Some(f) = fd_table.get_mut(fd) {
                     f.cloexec = true;
                 }
             } else {
-                fd_table.remove(fd as _);
+                fd_table.remove(fd);
             }
         }
     }
@@ -449,7 +445,8 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
 
-    let mut fd_table = FD_TABLE.write();
+    let files = current_fd_table();
+    let mut fd_table = files.write();
     let mut f = fd_table
         .get(old_fd as _)
         .cloned()
@@ -513,7 +510,7 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> AxResult<isize> {
             Ok(ret as _)
         }
         F_GETFD => {
-            let cloexec = FD_TABLE
+            let cloexec = current_fd_table()
                 .read()
                 .get(fd as _)
                 .ok_or(AxError::BadFileDescriptor)?
@@ -522,7 +519,7 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> AxResult<isize> {
         }
         F_SETFD => {
             let cloexec = arg & FD_CLOEXEC as usize != 0;
-            FD_TABLE
+            current_fd_table()
                 .write()
                 .get_mut(fd as _)
                 .ok_or(AxError::BadFileDescriptor)?
