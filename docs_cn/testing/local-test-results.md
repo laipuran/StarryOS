@@ -709,6 +709,10 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `faccessat201` 定向回归 | 通过（7 pass、0 fail；LTP 状态码 0） | 未运行 | `flags=0`、`AT_EACCESS (512)`、`AT_SYMLINK_NOFOLLOW (256)` 的路径检查断言均通过；无 panic |
 | `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 未运行 | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
 
+### LTP getrandom 定向回归
+
+固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`。LA glibc/musl 的 `getrandom05` 从 1 pass、1 fail 提升至 2 pass、0 fail：无效标志返回 `EINVAL`，不可访问的缓冲区仍返回 `EFAULT`。LA/RV 公共盘的 glibc/musl 共四组，`getrandom01` 至 `getrandom05` 各组分别为 4、4、9、1、2 pass，均无失败或跳过，状态码均为 0。
+
 ## lua-glibc
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
