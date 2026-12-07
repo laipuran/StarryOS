@@ -85,5 +85,6 @@ pub fn sys_execve(
 
     uctx.set_ip(entry_point.as_usize());
     uctx.set_sp(user_stack_base.as_usize());
+    proc_data.mark_exec();
     Ok(0)
 }
