@@ -37,16 +37,24 @@ pub fn sys_setpgid(pid: Pid, pgid: Pid) -> AxResult<isize> {
     let _job = JOB_CONTROL.lock();
     let curr = current();
     let caller = &curr.as_thread().proc_data.proc;
-    let proc = &get_process_data(pid)?.proc;
-    if proc.pid() != caller.pid()
-        && !proc
+    let target = get_process_data(pid)?;
+    let proc = &target.proc;
+    let session = proc.group().session();
+    if proc.pid() != caller.pid() {
+        if !proc
             .parent()
             .is_some_and(|parent| parent.pid() == caller.pid())
-    {
-        return Err(AxError::NoSuchProcess);
+        {
+            return Err(AxError::NoSuchProcess);
+        }
+        if session.sid() != caller.group().session().sid() {
+            return Err(AxError::OperationNotPermitted);
+        }
+        if target.did_exec() {
+            return Err(AxError::PermissionDenied);
+        }
     }
-    let session = proc.group().session();
-    if session.sid() == proc.pid() || session.sid() != caller.group().session().sid() {
+    if session.sid() == proc.pid() {
         return Err(AxError::OperationNotPermitted);
     }
 
