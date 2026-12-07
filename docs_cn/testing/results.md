@@ -88,5 +88,5 @@ RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟�
 - **Cyclictest musl：**公开盘复测四个子项均报 `unable to get scheduler parameters`。同一盘内 `libc.so` 的 `sched_getparam`、`sched_getscheduler` 和 `sched_setscheduler` 均直接返回 `-ENOSYS`，无 syscall 指令。下一步用单独测试盘验证修正工具链编出的 musl，保持原盘和平台测例不变。
 - **Libctest glibc：**公开盘缺少 UTF-8 locale 和动态 `pthread_cancel` 依赖的 `libgcc_s.so.1`，应按 [LA glibc 补充依赖](README.md#la-glibc-测试盘补充依赖)单独复测。比对相同 LA ELF 的 Linux 输出：`pthread_cancel_points` 动态用例同样在非阻塞 `pthread_join` 的退出状态断言失败，不能单独归因于 StarryOS。`pthread_condattr_setclock` 和 `pthread_robust_detach` 的静态、动态探针已经输出 `Pass!`；后者仍有 `BadAddress` 内核日志，尚未确认来源，不等同于测试失败。
 - **UnixBench：**公开盘的 `/musl/sort.src`、`/glibc/sort.src` 均不存在；musl 运行日志明确报 `./sort.src` 缺失。原组完整结果仍未验证，先核对赛方测试产物，不在内核中构造输入。
-- **LTP：**历史集成结果中 musl/glibc 分别有 465/454 个 `TFAIL`、105/147 个未完成，不从中扣除[定向复测](local-test-results.md)。`close_range01` 双 libc 仍因 `/proc/sys/kernel/tainted` 缺失在前置阶段 `TBROK`；独立 LA 探针的四种 fd 操作均通过。先验证真实 taint 诊断及原用例挂载矩阵，不以固定零值代替内核诊断。
+- **LTP：**历史集成结果中 musl/glibc 分别有 465/454 个 `TFAIL`、105/147 个未完成，不从中扣除[定向复测](local-test-results.md)。
 - **LA 短睡眠延迟：**提高 tick 至 10 kHz 未改善；原地摘除到期事件也未能维持通过。默认 5 kHz 的无串口干扰单路 musl `clock_nanosleep02` 仍有 4 项超限；到期至扫描有 1148/1462 个样本低于 150 µs，到期至等待线程恢复只有 92/1462 个样本低于 150 µs（`20261207-142927-564705`）。下一步区分扫描后唤醒、就绪队列等待和实际切换开销，不调整测试阈值。

@@ -20,5 +20,6 @@ mod file;
 mod mm;
 mod pseudofs;
 mod syscall;
+mod taint;
 mod task;
 mod time;

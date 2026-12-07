@@ -75,6 +75,7 @@ impl FileBackendInner {
         match pt.cursor().unmap(vaddr) {
             Ok(_) | Err(PagingError::NotMapped) => {}
             Err(err) => {
+                crate::taint::mark_warning();
                 warn!("Failed to unmap page {vaddr:?}: {err:?}");
             }
         }
