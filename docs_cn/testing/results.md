@@ -89,4 +89,4 @@ RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟�
 - **Libctest glibc：**公开盘缺少 UTF-8 locale 和动态 `pthread_cancel` 依赖的 `libgcc_s.so.1`，应按 [LA glibc 补充依赖](README.md#la-glibc-测试盘补充依赖)单独复测。比对相同 LA ELF 的 Linux 输出：`pthread_cancel_points` 动态用例同样在非阻塞 `pthread_join` 的退出状态断言失败，不能单独归因于 StarryOS。`pthread_condattr_setclock` 和 `pthread_robust_detach` 的静态、动态探针已经输出 `Pass!`；后者仍有 `BadAddress` 内核日志，尚未确认来源，不等同于测试失败。
 - **UnixBench：**公开盘的 `/musl/sort.src`、`/glibc/sort.src` 均不存在；musl 运行日志明确报 `./sort.src` 缺失。原组完整结果仍未验证，先核对赛方测试产物，不在内核中构造输入。
 - **LTP：**历史集成结果中 musl/glibc 分别有 465/454 个 `TFAIL`、105/147 个未完成，不从中扣除[定向复测](local-test-results.md)。
-- **LA 短睡眠延迟：**单路配对探针的 1462 个样本显示，到期到执行 Waker、执行 Waker、Waker 返回到线程恢复的平均开销分别为 111、72、54 µs。提高 tick、单写 TCFG、idle 抢占、去除唤醒日志分配及追加最早截止时间中断均未让两种 libc 的目标用例稳定通过；候选未保留。优先比较单路同 ELF 在不同 QEMU/宿主配置下的分段开销，不修改阈值。
+- **LA 短睡眠延迟（复测环境敏感）：**同一竞赛 ELF 在固定 Dev Container 内交替试验：自由调度两轮均超限，固定容器 CPU 0、CPU 1 时目标用例均通过。使用 [`TEST_CPU_AFFINITY`](README.md) 单路复测，双 libc 的 `clock_nanosleep02`、`nanosleep01` 均各 7 项通过。保留现有内核定时器和测试阈值；尚未在平台或另一物理宿主上验证，不能把本地结果外推到平台。
