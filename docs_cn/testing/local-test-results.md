@@ -17,6 +17,8 @@
 - 2026-12-07 进程组与会话回归：LA 双 libc 的 `setsid01` 修复前各有 2 条 `TFAIL`，`setpgid` 返回 `ESRCH`，但测试程序仍以 0 退出（运行号 `20261207-134357-922750`）。修复后 LA/RV × musl/glibc 四组的 `setsid01` 均报告 2 条 `TPASS`，无失败；相关 `setpgid01`、`getsid01`、`getpgid01`、`tgkill01` 分片均结束且无 `TFAIL`、`TBROK` 或 `TCONF`（运行号 `20261207-134543-049749`）。使用固定 Dev Container、双架构竞赛 ELF 和快照测试盘，未产生裸内核 `.bin`。
 - 2026-12-07 `pidfd_open` 参数回归：LA 双 libc 的 `pidfd_open02` 修复前均为 2 `TPASS`、1 `TFAIL`（非法 PID 错误返回 `ESRCH`）；修复后 LA/RV × musl/glibc 各 3 `TPASS`，非法 PID 和非法 flags 返回 `EINVAL`，过期 PID 返回 `ESRCH`。`pidfd_open01/03` 四组均报告通过；RV musl `pidfd_open03` 首轮超时、单路重测通过（运行号 `20261207-134907-196860`、`20261207-135016-809579`、`20261207-135227-364122`）。
 - 2026-12-07 `setpgid03`：LA/RV 双 libc 修复前各通过两个 `EPERM` 断言，exec 后 checkpoint 超时。文件映射按共享缓存和文件偏移识别 futex 后，LA 双 libc 均越过 checkpoint 并复现第三项错误：预期 `EACCES`，实际 `EPERM`（运行号 `20261207-135547-164977`）。记录成功 exec 并修正权限检查后，LA/RV 双 libc 各通过全部 3 条断言；同轮 `setpgid02`、`setsid01`、`execve01`、`futex_wake01`、`futex_wait01` 均通过（24 分片，运行号 `20261207-135826-261246`）。固定 Dev Container，QEMU 快照直接启动双架构竞赛 ELF，未生成裸内核 `.bin`。
+- 2026-12-07 LA 计时与相邻 `close_range` 复测：两路运行中，glibc/musl 的 `close_range02` 各 11 项通过，`nanosleep02` 各 2 项通过；glibc `clock_nanosleep02` 7 项通过，musl 6 通过、1 失败；`nanosleep01` 的 glibc 为 6 通过、1 失败，musl 为 5 通过、2 失败（`20261207-140313-185809`）。单路复测中 glibc `nanosleep01`、musl `clock_nanosleep02` 均为 5 通过、2 失败，musl `nanosleep01` 7 项通过（`20261207-140444-140062`）。单路失败不能归因于并行调度；`close_range01` 未重新验证。
+- 同环境单路 10 kHz 临时对照（默认 5 kHz 不变）：glibc `nanosleep01` 4 项通过、3 项失败；musl `clock_nanosleep02` 在准备阶段超时，未取得计时断言（`target/timing-probe/20261207-140846-038794`）。
 - 本轮 RV 验证范围为 glibc、musl basic 的 mount/umount 及独立 VFAT 标记可见性检查；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
 
 ## 测试点状态一览
