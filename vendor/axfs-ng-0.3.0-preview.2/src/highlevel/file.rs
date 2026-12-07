@@ -460,6 +460,12 @@ impl CachedFile {
         Arc::ptr_eq(&self.shared, &other.shared)
     }
 
+    /// Returns a weak identity shared by all mappings of this file cache.
+    pub fn shared_identity(&self) -> Weak<dyn Send + Sync> {
+        let identity = Arc::downgrade(&self.shared);
+        identity
+    }
+
     /// Returns `true` if this file is backed by an in-memory filesystem (e.g. tmpfs).
     pub fn in_memory(&self) -> bool {
         self.in_memory

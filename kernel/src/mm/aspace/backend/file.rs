@@ -20,7 +20,6 @@ pub struct FileBackendInner {
     flags: FileFlags,
     offset_page: u32,
     handle: AtomicUsize,
-    futex_handle: Arc<()>,
 }
 impl Drop for FileBackendInner {
     fn drop(&mut self) {
@@ -101,8 +100,9 @@ impl FileBackend {
         Ok(())
     }
 
-    pub fn futex_handle(&self) -> Weak<()> {
-        Arc::downgrade(&self.0.futex_handle)
+    pub(crate) fn futex_key(&self, address: VirtAddr) -> (usize, Weak<dyn Send + Sync>) {
+        let offset = self.0.offset_page as usize * PAGE_SIZE_4K + (address - self.0.start);
+        (offset, self.0.cache.shared_identity())
     }
 }
 
@@ -223,7 +223,6 @@ impl BackendOps for FileBackend {
             flags: self.0.flags,
             offset_page: self.0.offset_page,
             handle: AtomicUsize::new(0),
-            futex_handle: self.0.futex_handle.clone(),
         });
         inner.register_listener(new_aspace);
         Ok(Backend::File(FileBackend(inner)))
@@ -245,7 +244,6 @@ impl Backend {
             flags,
             offset_page,
             handle: AtomicUsize::new(0),
-            futex_handle: Arc::new(()),
         });
         inner.register_listener(aspace);
         Self::File(FileBackend(inner))
