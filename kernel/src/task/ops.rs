@@ -71,19 +71,13 @@ pub fn add_task_to_table(task: &AxTaskRef) {
     }
     proc_table.insert(pid, proc_data);
 
-    let pg = proc.group();
-    let mut pg_table = PROCESS_GROUP_TABLE.write();
-    if pg_table.contains_key(&pg.pgid()) {
-        return;
-    }
-    pg_table.insert(pg.pgid(), &pg);
+    register_process_group(&proc.group());
+}
 
+pub(crate) fn register_process_group(pg: &Arc<ProcessGroup>) {
+    PROCESS_GROUP_TABLE.write().insert(pg.pgid(), pg);
     let session = pg.session();
-    let mut session_table = SESSION_TABLE.write();
-    if session_table.contains_key(&session.sid()) {
-        return;
-    }
-    session_table.insert(session.sid(), &session);
+    SESSION_TABLE.write().insert(session.sid(), &session);
 }
 
 /// Lists all tasks.
