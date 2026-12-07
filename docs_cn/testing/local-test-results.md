@@ -5,6 +5,7 @@
 - 2026-12-05 RV 定向命令：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:accept03 ltp:bind01 ltp:capget01`；补充边界回归：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:faccessat201 ltp:faccessat202`。每个过滤用例分别运行 musl 与 glibc。
 - 2026-12-05 追加 RV `basic_testcode.sh` 定向复测：使用固定 Dev Container、1 GiB、单核、`-snapshot`，临时构造 MBR/FAT16 `vda` 并将原 EXT4 测试盘置于 `vdb`。glibc、musl 的 mount/umount 均通过；独立检查确认挂载后可读到 VFAT 标记、卸载后标记不可见。
 - 2026-12-06 验证本地检查隔离：固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`；RV `basic_testcode.sh` 及 `musl:basic_testcode.sh` 均退出 0。musl/glibc 的 basic 测试组 mount/umount 均报告成功；独立脚本确认 VFAT 标记可读且卸载后不可见。启动器通过 `debugfs` 修改测试盘临时副本，原始公开测试盘不变；检查代码未编入评测 ELF。
+- 2026-12-07 在官方评测提交 `27615990860e827ee5ab72ac498c344cc86360fa` 上补跑 RV LTP `bpf_map01`、`bpf_prog03` 与 `adjtimex01/02/03`；固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`SNAPSHOT=y`，分别覆盖 glibc/musl。QEMU 直接加载修正后的 `.elf` 并使用快照模式；未生成裸内核 `.bin`。逐项证据见下方 LTP 表。
 - LA 集成结果（含 VFAT）：Basic 双 libc 各 60/102，合入前各 56/102；实际挂载、卸载均成功。
 - 2026-12-06 LA 评测模式启动复核：默认分支 `daf7bd56`，`make contest-build-la MEM=1G SMP=1 RUN_MODE= TEST_ONLY=`，校验 LoongArch ELF 入口 `0x200040`；QEMU 10.0.2 以 `-kernel` 直接加载 ELF 和公开 EXT4 盘，`-snapshot`，不接本地 VFAT 测试夹具。日志出现两组 Basic 的开始、结束标记及 `from fd 100`；本轮限时启动检查不重新计算断言或平台分数。
 - LA UnixBench：musl 脚本运行报告缺 `sort.src`；在公开盘确认 `/musl/sort.src` 和 `/glibc/sort.src` 均不存在。未重新运行完整组。
@@ -720,6 +721,11 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `ftruncate03`、`ftruncate03_64` 定向回归 | 均 4 pass、0 fail | 均 4 pass、0 fail | LA `ftruncate03` 修复前 1 pass、3 fail；修复后 socket、只读 fd、负长度均为 `EINVAL`，无效 fd 为 `EBADF`。每个变体的 LTP 状态码为 0 |
 | `fcntl02` / `fcntl02_64` | 两用例各 6 通过、0 失败 | 修复前各 6 通过、2 失败；修复后各 6 通过、0 失败 | 2026-12-06 固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot` 定向复测。LA 原先在下限 10、100 时均返回 4；修复后分别返回 10、100。各用例退出 0。 |
 | `fcntl29` / `dup01` | 分别 3、2 通过，0 失败 | 分别 3、2 通过，0 失败 | 同轮验证 `F_DUPFD_CLOEXEC` 设置 `FD_CLOEXEC`，普通 `dup` 通过。 |
+| `bpf_map01` 官方版本复测 | 5 pass、4 fail；LTP 状态码 1 | 未运行 | `bpf` syscall 被分派到 `sys_dummy_fd` 并为各命令伪造 fd/成功返回；因此部分创建、更新断言假通过。空 HASH 查询未返回 `ENOENT`，HASH/ARRAY 查询值不符，ARRAY 预分配值非零。 |
+| `bpf_prog03` 官方版本复测 | 0 pass、1 fail、1 broken；LTP 状态码 3 | 未运行 | map 命令与 `BPF_PROG_LOAD` 均返回伪造 fd，用例报告“Loaded bad eBPF”；随后 `SO_ATTACH_BPF` 返回 `ENOPROTOOPT (92)` 并中止。BPF verifier 未加载或执行该程序；该结果不证明漏洞可利用或安全通过。 |
+| `adjtimex01` 官方版本复测 | 0 pass、0 fail、1 broken；LTP 状态码 2 | 未运行 | glibc 路径调用 `clock_adjtime`，musl 路径调用 `adjtimex`；两者在保存当前参数时均返回 `ENOSYS (38)`，未执行调整断言。 |
+| `adjtimex02` 官方版本复测 | 0 pass、0 fail、1 broken；LTP 记录状态码 6 | 未运行 | glibc `clock_adjtime`、musl `adjtimex` 均在保存当前参数时返回 `ENOSYS (38)`；权限、无效地址和 tick 范围断言未执行。musl 另有恢复参数警告。 |
+| `adjtimex03` 官方版本复测 | 0 pass、0 fail、1 broken；LTP 状态码 2 | 未运行 | glibc `clock_adjtime`、musl `adjtimex` 对无效 mode 预期返回 `EINVAL`，实际均返回 `ENOSYS (38)`；泄漏检查未继续。 |
 
 ## ltp-musl
 
@@ -747,6 +753,11 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `ftruncate03`、`ftruncate03_64` 定向回归 | 均 4 pass、0 fail | 均 4 pass、0 fail | LA `ftruncate03` 修复前 1 pass、3 fail；修复后 socket、只读 fd、负长度均为 `EINVAL`，无效 fd 为 `EBADF`。每个变体的 LTP 状态码为 0 |
 | `fcntl02` / `fcntl02_64` | 两用例各 6 通过、0 失败 | 修复前各 6 通过、2 失败；修复后各 6 通过、0 失败 | 与 glibc 同轮同配置。LA 最小 fd 10、100 均按请求返回；各用例退出 0。 |
 | `fcntl29` / `dup01` | 分别 3、2 通过，0 失败 | 分别 3、2 通过，0 失败 | 同轮验证 `FD_CLOEXEC` 和普通 `dup`。LA 另用独立用户态探针确认空槽复用、软上限、`EINVAL` / `EBADF` / `EMFILE`，未运行其他 `fcntl` 用例。 |
+| `bpf_map01` 官方版本复测 | 5 pass、4 fail；LTP 状态码 1 | 未运行 | 与 glibc 结果相同：`sys_dummy_fd` 伪造 BPF 命令成功，造成部分假通过；空 HASH 查询 errno、HASH/ARRAY 数据和 ARRAY 初值断言失败。 |
+| `bpf_prog03` 官方版本复测 | 0 pass、1 fail、1 broken；LTP 状态码 3 | 未运行 | 与 glibc 结果相同：伪造 `BPF_PROG_LOAD` 成功后报告加载恶意程序；`SO_ATTACH_BPF` 返回 `ENOPROTOOPT (92)`，程序未由 verifier 加载或执行。 |
+| `adjtimex01` 官方版本复测 | 0 pass、0 fail、1 broken；LTP 状态码 2 | 未运行 | musl `adjtimex` 返回 `ENOSYS (38)`，保存当前参数时中止，未执行调整断言。 |
+| `adjtimex02` 官方版本复测 | 0 pass、0 fail、1 broken；LTP 记录状态码 6 | 未运行 | musl `adjtimex` 在保存当前参数时返回 `ENOSYS (38)`；权限、无效地址和 tick 范围断言未执行，并出现恢复参数警告。 |
+| `adjtimex03` 官方版本复测 | 0 pass、0 fail、1 broken；LTP 状态码 2 | 未运行 | musl `adjtimex` 对无效 mode 返回 `ENOSYS (38)`，预期 `EINVAL`；泄漏检查未继续。 |
 
 ### LTP getrandom 定向回归
 
