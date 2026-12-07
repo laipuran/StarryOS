@@ -89,4 +89,4 @@ RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟�
 - **Libctest glibc：**公开盘缺少 UTF-8 locale 和动态 `pthread_cancel` 依赖的 `libgcc_s.so.1`，应按 [LA glibc 补充依赖](README.md#la-glibc-测试盘补充依赖)单独复测。比对相同 LA ELF 的 Linux 输出：`pthread_cancel_points` 动态用例同样在非阻塞 `pthread_join` 的退出状态断言失败，不能单独归因于 StarryOS。`pthread_condattr_setclock` 和 `pthread_robust_detach` 的静态、动态探针已经输出 `Pass!`；后者仍有 `BadAddress` 内核日志，尚未确认来源，不等同于测试失败。
 - **UnixBench：**公开盘的 `/musl/sort.src`、`/glibc/sort.src` 均不存在；musl 运行日志明确报 `./sort.src` 缺失。原组完整结果仍未验证，先核对赛方测试产物，不在内核中构造输入。
 - **LTP：**历史集成结果中 musl/glibc 分别有 465/454 个 `TFAIL`、105/147 个未完成，不从中扣除[定向复测](local-test-results.md)。
-- **LA 短睡眠延迟：**提高 tick 至 10 kHz 未改善；原地摘除到期事件也未能维持通过。默认 5 kHz 的无串口干扰单路 musl `clock_nanosleep02` 仍有 4 项超限；到期至扫描有 1148/1462 个样本低于 150 µs，到期至等待线程恢复只有 92/1462 个样本低于 150 µs（`20261207-142927-564705`）。下一步区分扫描后唤醒、就绪队列等待和实际切换开销，不调整测试阈值。
+- **LA 短睡眠延迟：**单路配对探针的 1462 个样本显示，到期到执行 Waker、执行 Waker、Waker 返回到线程恢复的平均开销分别为 111、72、54 µs。提高 tick、单写 TCFG、idle 抢占、去除唤醒日志分配及追加最早截止时间中断均未让两种 libc 的目标用例稳定通过；候选未保留。优先比较单路同 ELF 在不同 QEMU/宿主配置下的分段开销，不修改阈值。
