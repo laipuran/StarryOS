@@ -451,6 +451,10 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
                 "core_pattern",
                 SimpleFile::new_regular(fs.clone(), || Ok("core\n")),
             );
+            kernel.add(
+                "tainted",
+                SimpleFile::new_regular(fs.clone(), || Ok(format!("{}\n", crate::taint::flags()))),
+            );
 
             SimpleDir::new_maker(fs.clone(), Arc::new(kernel))
         });

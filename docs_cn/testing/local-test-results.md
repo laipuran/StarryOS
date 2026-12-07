@@ -21,6 +21,7 @@
 - 同环境单路 10 kHz 临时对照（默认 5 kHz 不变）：glibc `nanosleep01` 4 项通过、3 项失败；musl `clock_nanosleep02` 在准备阶段超时，未取得计时断言（`target/timing-probe/20261207-140846-038794`）。
 - LA 短睡眠补测：定时器探针以 128 事件为一批，前几批到期至扫描均值约 84–103 µs；串口采样本身引入约 14–15 ms 的恢复离群值，不能拿它估算正常恢复延迟（`20261207-141849-959372`）。去掉探针并试验原地摘除到期事件后，目标两项首轮各 7 通过（`20261207-142100-179317`），后续矩阵 LA 两组 `clock_nanosleep02` 和两组 `nanosleep01` 仍超限（`20261207-142221-116497`）。未保留该内核改动。
 - LA `close_range01` 双 libc 原始用例仍在 taint 前置检查报 `TBROK`（`20261207-142100-179317`）。私有测试盘上的独立静态 glibc 探针验证了 `CLONE_FILES` 下普通关闭、`UNSHARE`、`CLOEXEC` 和组合四种模式，均通过；检查范围内 fd 1000、范围外 fd 42 和父表是否受影响。不覆盖 LTP 的挂载矩阵或 taint 检查。
+- `close_range01` 修复回归：原版 LTP 在 LA/RV × musl/glibc 四组均通过 tmpfs 上四种 fd 操作，各 4 `TPASS`、0 失败或中断。`close_range02` 四组各 11 项通过；RV musl 首轮 `waitpid` 被 `EINTR` 中断，单路重跑通过。`munmap01` 四组均报告通过。固定 Dev Container、快照测试盘直接加载竞赛 ELF，无裸内核 `.bin`（`20261207-144147-347742`、`20261207-144249-097205`、`20261207-144453-653978`）。新节点仅报告已接入的内核告警，不宣称覆盖 Linux 全部 taint 类型。
 - 本轮 RV 验证范围为 glibc、musl basic 的 mount/umount 及独立 VFAT 标记可见性检查；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
 
 ## 测试点状态一览
