@@ -9,6 +9,8 @@
 - 2026-12-06 LA 评测模式启动复核：默认分支 `daf7bd56`，`make contest-build-la MEM=1G SMP=1 RUN_MODE= TEST_ONLY=`，校验 LoongArch ELF 入口 `0x200040`；QEMU 10.0.2 以 `-kernel` 直接加载 ELF 和公开 EXT4 盘，`-snapshot`，不接本地 VFAT 测试夹具。日志出现两组 Basic 的开始、结束标记及 `from fd 100`；本轮限时启动检查不重新计算断言或平台分数。
 - LA UnixBench：musl 脚本运行报告缺 `sort.src`；在公开盘确认 `/musl/sort.src` 和 `/glibc/sort.src` 均不存在。未重新运行完整组。
 - LA 并行 LTP（最多 5 路）：逐项数据见集成工作树 `target/la-full-parallel-1g/20261205-160828-629105/ltp-cases.csv`。
+- 2026-12-07 LA 平台基线 `b5667e92` 定向复测：固定 Dev Container，`SNAPSHOT=y TEST_LTP_TIMEOUT=30 just test-shards la 2`，单次构建竞赛 ELF，选取 musl/glibc 的 `getpgid01`、`close_range01` 四个分片（运行号 `20261207-133346-931355`）。两种 libc 的 `getpgid01` 均为 6 `TPASS`、1 `TFAIL`、1 `TBROK`：`getpgid(1)` 返回 `ESRCH`，`/proc/1/stat` 不存在（状态 3）。两种 libc 的 `close_range01` 均在读取 `/proc/sys/kernel/tainted` 时因 `ENOENT` 报 `TBROK`（状态 2），未验证 `close_range` 断言。其余 LTP 用例未复测。
+- 2026-12-07 用户 PID/TID 修复回归：相同 Dev Container 和快照测试盘，LA 双 libc 的 `getpgid01`、`gettid01`、`clone01`、`pidfd_open01`、`tgkill01`、`set_tid_address01` 每个用例分别有 8、2、2、1、1、1 条 `TPASS`，无失败或中断（运行号 `20261207-133808-185723`、`20261207-134209-541033`）。`getpgid01` 实际读取 `/proc/1/stat`，并与 `getpgid(1)` 返回的组号 1 比较。共享代码在 RV 双 libc 复测了前四个用例，断言数与 LA 一致；其中 glibc `clone01` 首轮在用例开始前超时，单路限时 45 秒重测通过（`20261207-133935-085442`、`20261207-134154-232427`）。两架构均直接启动 ELF，构建输出目录无裸内核 `.bin`。未重跑 `close_range01` 或平台全量。
 - 本轮 RV 验证范围为 glibc、musl basic 的 mount/umount 及独立 VFAT 标记可见性检查；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
 
 ## 测试点状态一览

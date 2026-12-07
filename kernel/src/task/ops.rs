@@ -2,7 +2,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{ffi::c_long, sync::atomic::Ordering};
+use core::{
+    ffi::c_long,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use axerrno::{AxError, AxResult};
 use axtask::{AxTaskRef, TaskInner, WeakAxTaskRef, current};
@@ -28,6 +31,17 @@ static PROCESS_GROUP_TABLE: RwLock<WeakMap<Pid, Weak<ProcessGroup>>> = RwLock::n
 
 static SESSION_TABLE: RwLock<WeakMap<Pid, Weak<Session>>> = RwLock::new(WeakMap::new());
 
+// PID 1 belongs to init. User-visible TIDs must fit in the futex owner word.
+static NEXT_TID: AtomicU32 = AtomicU32::new(2);
+
+pub(crate) fn alloc_tid() -> AxResult<Pid> {
+    NEXT_TID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tid| {
+            (tid <= FUTEX_TID_MASK).then_some(tid + 1)
+        })
+        .map_err(|_| AxError::WouldBlock)
+}
+
 /// Cleanup expired entries in the task tables.
 ///
 /// This function is intended to be used during memory leak analysis to remove
@@ -43,7 +57,7 @@ pub fn cleanup_task_tables() {
 /// Add the task, the thread and possibly its process, process group and session
 /// to the corresponding tables.
 pub fn add_task_to_table(task: &AxTaskRef) {
-    let tid = task.id().as_u64() as Pid;
+    let tid = task.as_thread().tid();
 
     let mut task_table = TASK_TABLE.write();
     task_table.insert(tid, task);
@@ -161,7 +175,7 @@ fn handle_futex_death(entry: *mut RobustList, offset: i64, pending: bool) -> AxR
         .addr()
         .checked_add_signed(offset as isize)
         .ok_or(AxError::InvalidInput)?;
-    let tid = current().id().as_u64() as u32;
+    let tid = current().as_thread().tid();
     let wake = with_writable_futex(address, |word| {
         match word.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
             (value & FUTEX_TID_MASK == tid).then_some((value & FUTEX_WAITERS) | FUTEX_OWNER_DIED)
@@ -234,7 +248,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     }
 
     let process = &thr.proc_data.proc;
-    if process.exit_thread(curr.id().as_u64() as Pid, exit_code) {
+    if process.exit_thread(thr.tid(), exit_code) {
         crate::file::locks::release_process_locks(process.pid());
         process.exit();
         if let Some(parent) = process.parent() {
