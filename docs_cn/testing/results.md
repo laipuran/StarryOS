@@ -89,3 +89,4 @@ RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟�
 - **Libctest glibc：**公开盘缺少 UTF-8 locale 和动态 `pthread_cancel` 依赖的 `libgcc_s.so.1`，应按 [LA glibc 补充依赖](README.md#la-glibc-测试盘补充依赖)单独复测。比对相同 LA ELF 的 Linux 输出：`pthread_cancel_points` 动态用例同样在非阻塞 `pthread_join` 的退出状态断言失败，不能单独归因于 StarryOS。`pthread_condattr_setclock` 和 `pthread_robust_detach` 的静态、动态探针已经输出 `Pass!`；后者仍有 `BadAddress` 内核日志，尚未确认来源，不等同于测试失败。
 - **UnixBench：**公开盘的 `/musl/sort.src`、`/glibc/sort.src` 均不存在；musl 运行日志明确报 `./sort.src` 缺失。原组完整结果仍未验证，先核对赛方测试产物，不在内核中构造输入。
 - **LTP：**历史集成结果中 musl/glibc 分别有 465/454 个 `TFAIL`、105/147 个未完成，不从中扣除[定向复测](local-test-results.md)。`close_range01` 在 `b5667e92` 上的双 libc 分片都因 `/proc/sys/kernel/tainted` 缺失报告 `TBROK`，未执行 `close_range` 断言；计时类用例的误差阈值仍待定位。优先定向复现明确断言，随后以 `TEST_RESUME_FROM` 续跑未完成分片。
+- **LTP `setpgid03`：**LA/RV 双 libc 均通过 session leader 与跨 session 的两个 `EPERM` 断言，随后 exec 后的 checkpoint 超时；未执行“子进程 exec 后父进程不能改其进程组”的 `EACCES` 断言。LA 公开盘两份辅助程序均存在；下一步检查辅助程序是否启动以及 checkpoint 在 exec 前后的状态。
