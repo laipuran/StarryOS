@@ -904,6 +904,21 @@ def main() -> int:
             print(f"Invalid shard selector: {selector}", file=sys.stderr)
             return 2
 
+    cpu_affinity = os.getenv("TEST_CPU_AFFINITY")
+    if cpu_affinity:
+        if jobs != 1:
+            print("TEST_CPU_AFFINITY requires concurrency 1", file=sys.stderr)
+            return 2
+        try:
+            cpu = int(cpu_affinity)
+            if cpu not in os.sched_getaffinity(0):
+                raise ValueError("CPU is outside the container's allowed affinity")
+            os.sched_setaffinity(0, {cpu})
+        except (AttributeError, OSError, ValueError) as error:
+            print(f"Invalid TEST_CPU_AFFINITY={cpu_affinity!r}: {error}", file=sys.stderr)
+            return 2
+        print(f"Shard runner and QEMU pinned to container CPU {cpu}", flush=True)
+
     try:
         script_timeout_seconds = float(os.getenv("TEST_TIMEOUT", "1800"))
         ltp_timeout_seconds = float(os.getenv("TEST_LTP_TIMEOUT", "300"))

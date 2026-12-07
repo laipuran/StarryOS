@@ -14,6 +14,7 @@ test_timeout := env_var_or_default("TEST_TIMEOUT", "1800")
 test_ltp_timeout := env_var_or_default("TEST_LTP_TIMEOUT", "300")
 test_min_mem_gib := env_var_or_default("TEST_MIN_MEM_GIB", "2")
 test_batch_size := env_var_or_default("TEST_BATCH_SIZE", "32")
+test_cpu_affinity := env_var_or_default("TEST_CPU_AFFINITY", "")
 
 default:
     @just --list
@@ -169,6 +170,7 @@ test-shards arch="all" jobs="8" *selectors:
         "TEST_TIMEOUT={{test_timeout}}" "TEST_MIN_MEM_GIB={{test_min_mem_gib}}" \
         "TEST_LTP_TIMEOUT={{test_ltp_timeout}}" \
         "TEST_BATCH_SIZE={{test_batch_size}}" \
+        "TEST_CPU_AFFINITY={{test_cpu_affinity}}" \
         TEST_RESULTS_DIR=/test-results \
         python3 scripts/test-shards.py "$arch" "$jobs" "$@" "${resume_args[@]}"
 
