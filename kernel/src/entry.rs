@@ -44,7 +44,7 @@ pub fn init(args: &[String], envs: &[String]) {
     let mut task = new_user_task(name, uctx, 0);
     task.ctx_mut().set_page_table_root(uspace.page_table_root());
 
-    let pid = task.id().as_u64() as Pid;
+    let pid: Pid = 1;
     let proc = Process::new_init(pid);
     proc.add_thread(pid);
 

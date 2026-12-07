@@ -23,7 +23,8 @@ pub fn sys_pidfd_open(pid: u32, flags: u32) -> AxResult<isize> {
 
     let fd = if flags.contains(PidFdFlags::THREAD) {
         let task = get_task(pid)?;
-        PidFd::new_thread(task.id().as_u64() as _, task.as_thread())
+        let thread = task.as_thread();
+        PidFd::new_thread(thread.tid(), thread)
     } else {
         PidFd::new_process(&get_process_data(pid)?)
     };

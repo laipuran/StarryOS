@@ -28,6 +28,7 @@ use crate::{file::FdTable, mm::AddrSpace};
 
 /// The inner data of a thread.
 pub struct Thread {
+    tid: u32,
     /// The process data shared by all threads in the process.
     pub proc_data: Arc<ProcessData>,
 
@@ -68,6 +69,7 @@ impl Thread {
     /// Create a new [`Thread`].
     pub(crate) fn new(tid: u32, proc_data: Arc<ProcessData>, files: Arc<FdTable>) -> Box<Self> {
         Box::new(Thread {
+            tid,
             signal: ThreadSignalManager::new(tid, proc_data.signal.clone()),
             proc_data,
             files: RwLock::new(files),
@@ -79,6 +81,10 @@ impl Thread {
             accessing_user_memory: AtomicBool::new(false),
             exit_event: Arc::default(),
         })
+    }
+
+    pub(crate) fn tid(&self) -> u32 {
+        self.tid
     }
 
     pub(crate) fn fd_table(&self) -> Arc<FdTable> {
