@@ -29,6 +29,10 @@ fn validate_cap_header(
             return Err(AxError::InvalidInput);
         }
     };
+    if header.pid < 0 {
+        // A negative user PID is EINVAL, not an unsigned lookup yielding ESRCH.
+        return Err(AxError::InvalidInput);
+    }
     let process = get_process_data(header.pid as u32)?;
     Ok((words, process))
 }
