@@ -30,6 +30,7 @@
 - LA 独立 Debian 12 宿主对照：SHA-256 核验同一竞赛 ELF 与公开测试盘；使用固定镜像提取的 QEMU 10.0.2 和运行库，单核、1 GiB、快照直接启动 ELF。自由调度两轮中，musl `clock_nanosleep02` 分别为准备阶段中断、2 通过/5 失败，glibc `nanosleep01` 分别为 2/5、3/4；绑 CPU 0 时分别为 6/1、7/0，绑 CPU 1 时均为 7/0。未改内核、客体配置或 LTP 阈值。
 - Debian x86_64 原生时钟对照：同一宿主用 `clock_nanosleep(CLOCK_MONOTONIC)` 分别测 10 ms、25 ms，每档每轮 100 次，两轮自由调度各与一轮绑核运行交替。全部 800 个样本均未超出请求 450 µs，平均超时 138.2–151.6 µs、单样本最大 264.1 µs。原生路径不经过 QEMU 或 LA 客体，仅用于排除该采样期间宿主原生睡眠普遍超限，不能单独归因到 QEMU 或客体内核。
 - 同一 Debian 宿主、同一 QEMU 10.0.2、同一个静态 LoongArch 探针，用 Debian Linux `7.3.8+deb14-loong64` 和 StarryOS 客体交替各跑四轮，每轮每档 100 次。无绑核两轮，Linux/StarryOS 在 10 ms 档平均超时分别为 302–334/482–574 µs；25 ms 档为 382–400/614–678 µs，单样本超出 450 µs 的次数为 2/100、12/100 对 99/100、99/100。固定 CPU 0/1 后差距缩小，25 ms 平均超时分别为 346–354/400–404 µs。两客体均无提前唤醒；此为同探针诊断，不代替原版 LTP。
+- LA 空闲 deadline 候选：仅在进入 idle 时为最早等待事件重新编程，离开 idle 时恢复周期 tick。固定 Dev Container 单路中，`clock_nanosleep02` 和 `nanosleep01` 双 libc 仍分别各失败 2、3 项；`nanosleep02` 与 `futex_wait01` 通过（`20261208-041707-620241`）。同一 Debian 私有测试盘无绑核 ABBA 对照，25 ms 平均额外等待由基线 609–663 µs 增至候选 830–863 µs。已撤除候选，不调整内核参数和阈值。
 - 本轮 RV 验证范围为 glibc、musl basic 的 mount/umount 及独立 VFAT 标记可见性检查；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
 
 ## 测试点状态一览
