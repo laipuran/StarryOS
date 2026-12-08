@@ -31,6 +31,12 @@
 - Debian x86_64 原生时钟对照：同一宿主用 `clock_nanosleep(CLOCK_MONOTONIC)` 分别测 10 ms、25 ms，每档每轮 100 次，两轮自由调度各与一轮绑核运行交替。全部 800 个样本均未超出请求 450 µs，平均超时 138.2–151.6 µs、单样本最大 264.1 µs。原生路径不经过 QEMU 或 LA 客体，仅用于排除该采样期间宿主原生睡眠普遍超限，不能单独归因到 QEMU 或客体内核。
 - 同一 Debian 宿主、同一 QEMU 10.0.2、同一个静态 LoongArch 探针，用 Debian Linux `7.3.8+deb14-loong64` 和 StarryOS 客体交替各跑四轮，每轮每档 100 次。无绑核两轮，Linux/StarryOS 在 10 ms 档平均超时分别为 302–334/482–574 µs；25 ms 档为 382–400/614–678 µs，单样本超出 450 µs 的次数为 2/100、12/100 对 99/100、99/100。固定 CPU 0/1 后差距缩小，25 ms 平均超时分别为 346–354/400–404 µs。两客体均无提前唤醒；此为同探针诊断，不代替原版 LTP。
 - LA 空闲 deadline 候选：仅在进入 idle 时为最早等待事件重新编程，离开 idle 时恢复周期 tick。固定 Dev Container 单路中，`clock_nanosleep02` 和 `nanosleep01` 双 libc 仍分别各失败 2、3 项；`nanosleep02` 与 `futex_wait01` 通过（`20261208-041707-620241`）。同一 Debian 私有测试盘无绑核 ABBA 对照，25 ms 平均额外等待由基线 609–663 µs 增至候选 830–863 µs。已撤除候选，不调整内核参数和阈值。
+- 同一 Debian 探针期间读取 StarryOS `/proc/interrupts`：原 ELF 增加 19,194 次定时 IRQ，空闲 deadline 候选增加 976 次（降低约 95%）；25 ms 平均额外等待反而从 618 µs 增至 812 µs。候选确实抑制了周期中断，但不足以改善该环境中的延迟。
+- Debian CPU 0/1 是同一物理核的 SMT 线程；另选三个不同物理核（逻辑 CPU 2、4、6）各测一轮。StarryOS 原 ELF 的 25 ms 平均额外等待为 394–396 µs，每轮仍有 2–4/100 个样本超出 450 µs。绑核改善并非只发生在 CPU 0/1，但仍不能消除尾延迟。
+- Debian QEMU 线程 affinity 单轮拆分对照：25 ms 平均额外等待为自由调度 492 µs、仅主线程固定 CPU 2 为 512 µs、仅 vCPU 固定为 591 µs、进程全部线程固定为 399 µs；分别有 58、68、97、4 个样本超出 450 µs。单独绑 vCPU 不等价于绑定整个 QEMU；本轮不足以认定具体跨线程机制。
+- 固定 QEMU 主线程和 vCPU 到同一个逻辑 CPU（2:2），StarryOS 的 25 ms 档两轮平均额外等待 392–398 µs；固定到同物理核的不同 SMT 线程（2:3）增至 692 µs，分到不同物理核（2:4、4:2）为 572–596 µs。LA Linux 用同探针测同样放置，2:2 为 349–358 µs、2:3 为 312 µs、2:4 为 378 µs；未出现 StarryOS 同量级差异。
+- 不绑核测量时钟读取：LA Linux 的 libc `clock_gettime` 约 0.21 µs、直接 syscall 0.47–0.53 µs；StarryOS 两条路径约 1.39–1.53 µs。强制两客体使用同一个直接 syscall 计时，25 ms 睡眠平均额外等待仍为 Linux 373–409 µs、StarryOS 585–606 µs，差距不是读取时钟或 vDSO 的开销。
+- LA 硬件周期候选以原 5 kHz 自动重装替代每次 IRQ 从 vCPU 重装寄存器。正式接口下，本地无绑核 LA/RV `clock_nanosleep02`、`nanosleep01`、`nanosleep02` 四组各 7、7、2 通过；`clock_nanosleep01` 各 12 通过、2 个 libc 包装层 `TCONF`；LA musl `futex_wait01` 首轮 `waitpid EINTR`，单独重跑 4 项通过（`20261208-043147-349776`、`20261208-043546-601985`）。Debian 无绑核同探针的 10 ms 档平均额外等待改善（基线 590–601 µs，候选 330–357 µs），但 1 ms 档超过 450 µs 从 1–2/100 增至 59–60/100；Debian 原版 LTP 仍超限或中断。已撤回候选。
 - 本轮 RV 验证范围为 glibc、musl basic 的 mount/umount 及独立 VFAT 标记可见性检查；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
 
 ## 测试点状态一览
