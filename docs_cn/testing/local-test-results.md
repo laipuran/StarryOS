@@ -1,35 +1,3 @@
-# 2026 年操作系统设计赛中西部与华南区域赛（内核实现赛道）本地测试状态
-
-- 模板来源：[希冀平台初赛评测页](https://course.educg.net//pages/contest/contest_submit.jsp?contestID=z0ZUSt-KKQQ&my=false&contestCID=0#contestSubAn)；保留其测试点名称、分组和逐项表格结构。
-- 环境：RV64 / LA64 公开测试盘、QEMU 10.0.2、1 GiB、单核。
-- 2026-12-05 RV 定向命令：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:accept03 ltp:bind01 ltp:capget01`；补充边界回归：`just container env MEM=1G SMP=1 SNAPSHOT=y QEMU_ARGS= just test rv ltp:access01 ltp:faccessat201 ltp:faccessat202`。每个过滤用例分别运行 musl 与 glibc。
-- 2026-12-06 RV LTP bind02 定向复测：初始修复验证对应官方评测提交 `27615990860e827ee5ab72ac498c344cc86360fa` 的可执行源码。固定 Dev Container、QEMU 10.0.2、1 GiB、单核；命令为 `just container env MEM=1G SMP=1 SNAPSHOT=y TEST_LTP_TIMEOUT=300 just test rv ltp:glibc:bind02 ltp:glibc:bind01 ltp:musl:bind02 ltp:musl:bind01`，每个过滤项单独构建并启动 QEMU，均使用 `-snapshot`。修复前 glibc 两次、musl 一次均为 `bind()` 成功（0 pass、1 fail、case status 1）；修复后 glibc/musl bind02 各 1/1 pass、bind01 各 7/7 pass，case 和 host status 均为 0。PR 候选基于 `daf7bd56` 再次运行同一命令，四项结果相同；QEMU 直接加载修正后的 `.elf`，没有生成裸内核 `.bin`。未见 `TBROK`、`TCONF`、超时或 panic；日志保存在 `/tmp/opencode/starryos-bind02-20261206/`，PR 基线复测日志为 `pr-base-daf7bd56.log`。
-- 2026-12-07 RV capability 定向复测：官方评测提交 `27615990860e827ee5ab72ac498c344cc86360fa` 的 glibc/musl `capget02` 均为 4 pass、1 fail（负 PID 错误码不符）；`capset01`、`capset03` 均通过。默认分支工作树 `daf7bd56` 加入负 PID 校验后，glibc/musl 的 `capget02`、`capset01`、`capset03`、`capget01` 共 8 个过滤用例均无失败。固定 Dev Container、RV64、QEMU 10.0.2、1 GiB、单核、`-snapshot`；QEMU 从 `.elf` 启动，输出中仅生成 `.elf`，未生成裸内核 `.bin`。
-- 2026-12-05 追加 RV `basic_testcode.sh` 定向复测：使用固定 Dev Container、1 GiB、单核、`-snapshot`，临时构造 MBR/FAT16 `vda` 并将原 EXT4 测试盘置于 `vdb`。glibc、musl 的 mount/umount 均通过；独立检查确认挂载后可读到 VFAT 标记、卸载后标记不可见。
-- 2026-12-06 验证本地检查隔离：固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`；RV `basic_testcode.sh` 及 `musl:basic_testcode.sh` 均退出 0。musl/glibc 的 basic 测试组 mount/umount 均报告成功；独立脚本确认 VFAT 标记可读且卸载后不可见。启动器通过 `debugfs` 修改测试盘临时副本，原始公开测试盘不变；检查代码未编入评测 ELF。
-- 2026-12-07 在官方评测提交 `27615990860e827ee5ab72ac498c344cc86360fa` 上补跑 RV LTP `bpf_map01`、`bpf_prog03` 与 `adjtimex01/02/03`；固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`SNAPSHOT=y`，分别覆盖 glibc/musl。QEMU 直接加载修正后的 `.elf` 并使用快照模式；未生成裸内核 `.bin`。逐项证据见下方 LTP 表。
-- LA 集成结果（含 VFAT）：Basic 双 libc 各 60/102，合入前各 56/102；实际挂载、卸载均成功。
-- 2026-12-06 LA 评测模式启动复核：默认分支 `daf7bd56`，`make contest-build-la MEM=1G SMP=1 RUN_MODE= TEST_ONLY=`，校验 LoongArch ELF 入口 `0x200040`；QEMU 10.0.2 以 `-kernel` 直接加载 ELF 和公开 EXT4 盘，`-snapshot`，不接本地 VFAT 测试夹具。日志出现两组 Basic 的开始、结束标记及 `from fd 100`；本轮限时启动检查不重新计算断言或平台分数。
-- LA UnixBench：musl 脚本运行报告缺 `sort.src`；在公开盘确认 `/musl/sort.src` 和 `/glibc/sort.src` 均不存在。未重新运行完整组。
-- LA 并行 LTP（最多 5 路）：逐项数据见集成工作树 `target/la-full-parallel-1g/20261205-160828-629105/ltp-cases.csv`。
-- 本轮 RV 验证范围为 glibc、musl basic 的 mount/umount 及独立 VFAT 标记可见性检查；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
-
-## 测试点状态一览
-
-| 测试点 | glibc-LA | glibc-RV | musl-LA | musl-RV |
-| --- | --- | --- | --- | --- |
-| basic | 60/102 断言通过 | mount、umount 均通过 | 60/102 断言通过 | mount、umount 均通过 |
-| busybox | 54/55；未见 `busybox kill 10` 同名结果行 | 部分完成 | 54/55；未见 `busybox kill 10` 同名结果行 | 逐项见下表 |
-| cyclictest | 四项均报告 success | 已运行；逐项状态见下表 | 四项失败；公开盘 musl 包装函数返回 `ENOSYS` | 已运行；逐项状态见下表 |
-| iozone | 测试组结束，但测量子进程报告 Segmentation fault | 已运行；逐项状态见下表 | 测试组结束，但测量子进程报告 Segmentation fault | 已运行；逐项状态见下表 |
-| iperf | 六项报告 success | 已运行；逐项状态见下表 | 六项报告 success | 已运行；逐项状态见下表 |
-| libcbench | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 |
-| libctest | 177/220 | 有明确 FAIL 记录 | 215/220 | 部分完成 |
-| lmbench | 已启动但测试组超时 | 已运行；逐项状态见下表 | 已启动但测试组超时 | 已运行；逐项状态见下表 |
-| ltp | 454 TFAIL、992 TCONF、147 未完成 | 定向结果见下表 | 465 TFAIL、1005 TCONF、105 未完成 | 定向结果见下表 |
-| lua | 9/9 | 通过 | 9/9 | 通过 |
-| netperf | `enable_enobufs` 初始化失败提示；各测试段均报告 success | 已运行；逐项状态见下表 | `enable_enobufs` 初始化失败提示；各测试段均报告 success | 已运行；逐项状态见下表 |
-
 ## basic-glibc
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
@@ -714,7 +682,8 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `fchownat01` / `fchownat02` / `fstatat01` / `statx03` | 分别 5、1、6、7 通过，0 失败 | 分别 5、1、6、7 通过，0 失败 | 2026-12-06 固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot`。LA 的 `fchownat01`、`fstatat01` 此前各 1 项失败，`statx03` 历史分片有 2 项失败；非法 flags 或保留的 statx 请求位现在返回 `EINVAL`，正常路径及 `AT_SYMLINK_NOFOLLOW` 仍通过。 |
 | `bind01` 定向回归 | 修复前 6 pass、1 fail、状态码 1；修复后 7 pass、0 fail、状态码 0 | 未运行 | 基线绑定非本地地址成功，预期 `EADDRNOTAVAIL (99)`；修复后相关 errno 断言覆盖 `EINVAL (22)`、`ENOTSOCK (88)`、`EAFNOSUPPORT (97)`、`EADDRNOTAVAIL (99)`、`EBADF (9)`、`ENOTDIR (20)`。2026-12-06 特权端口修复回归仍为 7 pass、0 fail。只见启动期 `No vsock device found!` 警告，无 panic |
 | `bind02` 定向回归 | 修复前 0 pass、1 fail、case status 1；修复后 1 pass、0 fail、case status 0 | 未运行 | LTP 降为 nobody 后绑定 TCP 463，预期 `EACCES (13)`；修复前 bind 成功，修复后返回 `EACCES`。无准备错误、`TBROK`、`TCONF`、超时或 panic；有启动期 `No vsock device found!`、`No display device found!` 警告；host status 0。当前仅对 effective UID 0 放行特权端口，capability 支持边界见 [`results.md`](results.md)。 |
-| `bind04/05` UNIX pathname 回归 | glibc/musl：`bind04` pathname 1 pass、1 skip；`bind05` pathname/abstract datagram 各通过 | 未运行 | 修复前 pathname `connect()` 因 `ENOENT` TBROK；修复后目标通信通过。后续用例状态与复测日志保留在 `/tmp/opencode/T-20261208-004-bind04-05-*.log`。 |
+| `bind04` UNIX pathname stream | 1 pass、0 fail、0 broken、1 skip | 未运行 | glibc/musl 结果相同。LTP 20240524；官方提交 `27615990` 基线为 0 pass、0 fail、1 broken（pathname `connect()`/`ENOENT`）；基于默认提交 `a69afc7e` 的 PR 候选中 pathname 通信 TPASS，后续 `SOCK_SEQPACKET` 为 `TCONF`/`ESOCKTNOSUPPORT`。固定容器、QEMU 10.0.2、1 GiB、单核、`-snapshot`；ELF 直载，无裸 `.bin`。详见 `/tmp/opencode/T-20261208-004-bind04-05-summary.md` 和同前缀日志。 |
+| `bind05` UNIX pathname/abstract datagram | 2 pass、0 fail、1 broken、0 skip | 未运行 | glibc/musl 结果相同。LTP 20240524；官方提交 `27615990` 基线为 0 pass、0 fail、1 broken（pathname `connect()`/`ENOENT`）；PR 候选中 pathname 与 abstract datagram 均 TPASS，后续 IPv4 loop UDP 服务端 `read()` 为 `TBROK`/`ENOTCONN`，由 T-20261208-005 跟踪。使用同一快照配置，ELF 直载，无裸 `.bin`；日志见 `/tmp/opencode/T-20261208-004-bind04-05-*.log`。 |
 | `capget01` 定向回归 | 修复前 3 pass、3 fail、状态码 1；修复后 6 pass、0 fail、状态码 0；2026-12-07 再回归 6 pass、0 fail | 未运行 | 基线 capget v1/v2 返回 `EINVAL (22)`，丢弃后 `CAP_NET_RAW` 仍出现在有效集合；修复后 v1/v2/v3 均通过且 `CAP_NET_RAW` 已从有效集合移除。2026-12-07 使用默认分支工作树回归，无失败。 |
 | `capget02` 定向回归 | 官方评测提交基线 4 pass、1 fail；默认分支修复工作树 5 pass、0 fail | 未运行 | 基线负 PID 错误返回 `ESRCH (3)`，预期 `EINVAL (22)`；无效 header/data 地址、无效版本和不存在的 PID 均符合预期。修复工作树中全部五项断言通过，负 PID 返回 `EINVAL (22)`、未使用 PID 仍返回 `ESRCH (3)`。 |
 | `capset01` 定向回归 | 官方评测提交与默认分支修复工作树均通过（v1/v2/v3 各 1 项） | 未运行 | 两种 libc 的 capability ABI v1、v2、v3 设置断言均通过。 |
@@ -752,7 +721,6 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | `fchownat01` / `fchownat02` / `fstatat01` / `statx03` | 分别 5、1、6、7 通过，0 失败 | 分别 5、1、6、7 通过，0 失败 | 与 glibc 同轮同配置。LA 的 `fchownat01`、`fstatat01` 分别从 1 项失败降至 0；其他文件权限和路径用例未纳入本轮。 |
 | `bind01` 定向回归 | 修复前 6 pass、1 fail、状态码 1；修复后 7 pass、0 fail、状态码 0 | 未运行 | 基线绑定非本地地址成功，预期 `EADDRNOTAVAIL (99)`；修复后相关 errno 断言覆盖 `EINVAL (22)`、`ENOTSOCK (88)`、`EAFNOSUPPORT (97)`、`EADDRNOTAVAIL (99)`、`EBADF (9)`、`ENOTDIR (20)`。2026-12-06 特权端口修复回归仍为 7 pass、0 fail。只见启动期 `No vsock device found!` 警告，无 panic |
 | `bind02` 定向回归 | 修复前 0 pass、1 fail、case status 1；修复后 1 pass、0 fail、case status 0 | 未运行 | LTP 降为 nobody 后绑定 TCP 463，预期 `EACCES (13)`；修复前 bind 成功，修复后返回 `EACCES`。无准备错误、`TBROK`、`TCONF`、超时或 panic；有启动期 `No vsock device found!`、`No display device found!` 警告；host status 0。当前仅对 effective UID 0 放行特权端口，capability 支持边界见 [`results.md`](results.md)。 |
-| `bind04/05` UNIX pathname 回归 | glibc/musl：`bind04` pathname 1 pass、1 skip；`bind05` pathname/abstract datagram 各通过 | 未运行 | 修复前 pathname `connect()` 因 `ENOENT` TBROK；修复后目标通信通过。后续用例状态与复测日志保留在 `/tmp/opencode/T-20261208-004-bind04-05-*.log`。 |
 | `capget01` 定向回归 | 修复前 3 pass、3 fail、状态码 1；修复后 6 pass、0 fail、状态码 0；2026-12-07 再回归 6 pass、0 fail | 未运行 | 基线 capget v1/v2 返回 `EINVAL (22)`，丢弃后 `CAP_NET_RAW` 仍出现在有效集合；修复后 v1/v2/v3 均通过且 `CAP_NET_RAW` 已从有效集合移除。2026-12-07 使用默认分支工作树回归，无失败。 |
 | `capget02` 定向回归 | 官方评测提交基线 4 pass、1 fail；默认分支修复工作树 5 pass、0 fail | 未运行 | 基线负 PID 错误返回 `ESRCH (3)`，预期 `EINVAL (22)`；无效 header/data 地址、无效版本和不存在的 PID 均符合预期。修复工作树中全部五项断言通过，负 PID 返回 `EINVAL (22)`、未使用 PID 仍返回 `ESRCH (3)`。 |
 | `capset01` 定向回归 | 官方评测提交与默认分支修复工作树均通过（v1/v2/v3 各 1 项） | 未运行 | 两种 libc 的 capability ABI v1、v2、v3 设置断言均通过。 |
