@@ -28,6 +28,8 @@
 - `close_range01` 修复回归：原版 LTP 在 LA/RV × musl/glibc 四组均通过 tmpfs 上四种 fd 操作，各 4 `TPASS`、0 失败或中断。`close_range02` 四组各 11 项通过；RV musl 首轮 `waitpid` 被 `EINTR` 中断，单路重跑通过。`munmap01` 四组均报告通过。固定 Dev Container、快照测试盘直接加载竞赛 ELF，无裸内核 `.bin`（`20261207-144147-347742`、`20261207-144249-097205`、`20261207-144453-653978`）。新节点仅报告已接入的内核告警，不宣称覆盖 Linux 全部 taint 类型。
 - LA 等待与中断复测：固定 Dev Container、单路绑定容器 CPU 0、竞赛 ELF 和原盘快照。`waitpid01` 双 libc 各 126 通过、2 跳过（core dump 限制），`waitpid03`、`waitid01/02` 双 libc 各 2、5、1 通过；musl `waitid03–11`、`waitpid04/06–13` 与 `wait401–403` 分片都报告通过。`close_range02`、`futex_wait01` 双 libc 各 11、4 通过，本轮未复现间歇 `waitpid EINTR`，未修改等待实现（`20261208-033655-829794`、`20261208-033749-710403`、`20261208-033832-478724`、`20261208-033939-273960`）。
 - LA 独立 Debian 12 宿主对照：SHA-256 核验同一竞赛 ELF 与公开测试盘；使用固定镜像提取的 QEMU 10.0.2 和运行库，单核、1 GiB、快照直接启动 ELF。自由调度两轮中，musl `clock_nanosleep02` 分别为准备阶段中断、2 通过/5 失败，glibc `nanosleep01` 分别为 2/5、3/4；绑 CPU 0 时分别为 6/1、7/0，绑 CPU 1 时均为 7/0。未改内核、客体配置或 LTP 阈值。
+- Debian x86_64 原生时钟对照：同一宿主用 `clock_nanosleep(CLOCK_MONOTONIC)` 分别测 10 ms、25 ms，每档每轮 100 次，两轮自由调度各与一轮绑核运行交替。全部 800 个样本均未超出请求 450 µs，平均超时 138.2–151.6 µs、单样本最大 264.1 µs。原生路径不经过 QEMU 或 LA 客体，仅用于排除该采样期间宿主原生睡眠普遍超限，不能单独归因到 QEMU 或客体内核。
+- 同一 Debian 宿主、同一 QEMU 10.0.2、同一个静态 LoongArch 探针，用 Debian Linux `7.3.8+deb14-loong64` 和 StarryOS 客体交替各跑四轮，每轮每档 100 次。无绑核两轮，Linux/StarryOS 在 10 ms 档平均超时分别为 302–334/482–574 µs；25 ms 档为 382–400/614–678 µs，单样本超出 450 µs 的次数为 2/100、12/100 对 99/100、99/100。固定 CPU 0/1 后差距缩小，25 ms 平均超时分别为 346–354/400–404 µs。两客体均无提前唤醒；此为同探针诊断，不代替原版 LTP。
 - 本轮 RV 验证范围为 glibc、musl basic 的 mount/umount 及独立 VFAT 标记可见性检查；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
 
 ## 测试点状态一览
