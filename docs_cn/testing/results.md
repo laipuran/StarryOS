@@ -78,6 +78,7 @@ RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟�
 - `capset04`：glibc 定向运行通过；musl 输出一条 `TFAIL: capset() succeeded` 和一条 `TPASS: capset() : EPERM`，子进程等待与信号路径由工单 `T-20261207-004` 调查。
 - `adjtimex01/02/03`：官方提交上 glibc `clock_adjtime` 与 musl `adjtimex` 均因 `ENOSYS` 中断；六个用例均为 0 pass、0 fail、1 broken。`adjtimex01/02` 未越过保存当前参数步骤；`adjtimex03` 因 `ENOSYS` 未执行无效 mode 检查，泄漏检查未继续。当前时间模块没有 timex 状态和调整接口；需要先定义系统级参数、模式/权限/指针校验及其与墙上时钟的关系，不能仅将 `ENOSYS` 改为成功。
 - `access04`、`acct01` 的准备过程受 ext2 镜像空间限制影响。另有无法读取 kernel config、缺少工具或功能的 `TCONF`，应与断言失败区分。
+- RV musl `clock_nanosleep02`：固定 Dev Container 下两轮在测试准备阶段超时，未取得计时断言；未含 LA 计时改动的 `92857ec6` 基线复现同一 `TBROK`。下一步定位 LTP 准备进程，不能将其计入睡眠超限；详见[本地结果](local-test-results.md#ltp-musl)。
 
 **下一步：**继续调查 `capset04` 子进程等待与信号路径（工单 `T-20261207-004`）；BPF map、verifier 与 adjtimex 的目标功能子集已分别登记在工单 `T-20261207-005`、`T-20261207-006`、`T-20261207-007`，verifier 依赖 map，adjtimex 依赖 UID/capability 转换工单 `T-20261207-008`。UID/capability 状态转换与特权端口后续授权由工单 `T-20261206-004` 跟踪。先区分断言失败与缺工具、kernel config、镜像空间等测试环境中断，再恢复未覆盖的后续 case；LTP 总分不用于归因上述任一单项。
 
@@ -89,5 +90,4 @@ RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟�
 - **Libctest glibc：**公开盘缺少 UTF-8 locale 和动态 `pthread_cancel` 依赖的 `libgcc_s.so.1`，应按 [LA glibc 补充依赖](README.md#la-glibc-测试盘补充依赖)单独复测。比对相同 LA ELF 的 Linux 输出：`pthread_cancel_points` 动态用例同样在非阻塞 `pthread_join` 的退出状态断言失败，不能单独归因于 StarryOS。`pthread_condattr_setclock` 和 `pthread_robust_detach` 的静态、动态探针已经输出 `Pass!`；后者仍有 `BadAddress` 内核日志，尚未确认来源，不等同于测试失败。
 - **UnixBench：**公开盘的 `/musl/sort.src`、`/glibc/sort.src` 均不存在；musl 运行日志明确报 `./sort.src` 缺失。原组完整结果仍未验证，先核对赛方测试产物，不在内核中构造输入。
 - **LTP：**历史集成结果中 musl/glibc 分别有 465/454 个 `TFAIL`、105/147 个未完成，不从中扣除[定向复测](local-test-results.md)。
-- **LA 短睡眠延迟（宿主调度敏感）：**同一 ELF 和测试盘在独立 Debian 12、同版 QEMU 10.0.2 上复现不绑核超限；绑 CPU 0 明显改善，但 musl `clock_nanosleep02` 仍有 1 项失败，绑 CPU 1 两项均通过。固定 Dev Container 的绑核结果可用于定向复测，不能作为内核修复或平台通过的证据。保留默认内核参数和原阈值；线上未复测。
-- **LA 客体对照：**在同一 Debian 宿主、同一 QEMU 上使用同一个静态探针，StarryOS 不绑核时 25 ms 档的平均额外等待为 614–678 µs，LA Linux 为 382–400 µs。绑核后差距缩小但未消失；不能将全部差异归给宿主。后续优先检查周期 tick 下的 idle 唤醒频率和定时器到期后的调度开销。
+- **LA 短睡眠线上覆盖：**当前修复在固定 Dev Container 和 Debian 12 的 QEMU 10.0.2 上不绑核通过双 libc 的 `clock_nanosleep02`、`nanosleep01`。下一步用该修复构建的 `kernel-la` 在评测平台复测，确认平台 QEMU 下的断言和分值。
