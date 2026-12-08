@@ -1,3 +1,24 @@
+# 2026 年操作系统设计赛中西部与华南区域赛（内核实现赛道）本地测试状态
+
+- 模板来源：[希冀平台初赛评测页](https://course.educg.net//pages/contest/contest_submit.jsp?contestID=z0ZUSt-KKQQ&my=false&contestCID=0#contestSubAn)；保留其测试点名称、分组和逐项表格结构。
+- 环境：RV64 / LA64 公开测试盘、QEMU 10.0.2、1 GiB、单核。
+
+## 测试点状态一览
+
+| 测试点 | glibc-LA | glibc-RV | musl-LA | musl-RV |
+| --- | --- | --- | --- | --- |
+| basic | 60/102 断言通过 | mount、umount 均通过 | 60/102 断言通过 | mount、umount 均通过 |
+| busybox | 54/55；未见 `busybox kill 10` 同名结果行 | 部分完成 | 54/55；未见 `busybox kill 10` 同名结果行 | 逐项见下表 |
+| cyclictest | 四项均报告 success | 已运行；逐项状态见下表 | 四项失败；公开盘 musl 包装函数返回 `ENOSYS` | 已运行；逐项状态见下表 |
+| iozone | 测试组结束，但测量子进程报告 Segmentation fault | 已运行；逐项状态见下表 | 测试组结束，但测量子进程报告 Segmentation fault | 已运行；逐项状态见下表 |
+| iperf | 六项报告 success | 已运行；逐项状态见下表 | 六项报告 success | 已运行；逐项状态见下表 |
+| libcbench | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 | 测试组已结束；单项不作通过判定 | 已运行；逐项状态见下表 |
+| libctest | 177/220 | 有明确 FAIL 记录 | 215/220 | 部分完成 |
+| lmbench | 已启动但测试组超时 | 已运行；逐项状态见下表 | 已启动但测试组超时 | 已运行；逐项状态见下表 |
+| ltp | 454 TFAIL、992 TCONF、147 未完成 | 定向结果见下表 | 465 TFAIL、1005 TCONF、105 未完成 | 定向结果见下表 |
+| lua | 9/9 | 通过 | 9/9 | 通过 |
+| netperf | `enable_enobufs` 初始化失败提示；各测试段均报告 success | 已运行；逐项状态见下表 | `enable_enobufs` 初始化失败提示；各测试段均报告 success | 已运行；逐项状态见下表 |
+
 ## basic-glibc
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
