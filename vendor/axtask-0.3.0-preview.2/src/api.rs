@@ -31,7 +31,8 @@ pub type AxCpuMask = cpumask::CpuMask<{ axconfig::plat::MAX_CPU_NUM }>;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "sched-rr")] {
-        const MAX_TIME_SLICE: usize = 5;
+        // Keep the round-robin quantum at 1 ms across platform tick rates.
+        const MAX_TIME_SLICE: usize = (axconfig::TICKS_PER_SEC as usize).div_ceil(1000);
         pub(crate) type AxTask = axsched::RRTask<TaskInner, MAX_TIME_SLICE>;
         pub(crate) type Scheduler = axsched::RRScheduler<TaskInner, MAX_TIME_SLICE>;
     } else if #[cfg(feature = "sched-cfs")] {
@@ -245,6 +246,11 @@ pub fn exit(exit_code: i32) -> ! {
 pub fn run_idle() -> ! {
     loop {
         yield_now();
+        #[cfg(all(feature = "irq", target_arch = "loongarch64"))]
+        if axconfig::PLATFORM == "loongarch64-qemu-virt" && crate::future::poll_idle_timers() {
+            core::hint::spin_loop();
+            continue;
+        }
         trace!("idle task: waiting for IRQs...");
         #[cfg(feature = "irq")]
         axhal::asm::wait_for_irqs();

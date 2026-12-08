@@ -6,6 +6,10 @@ config_args := \
   -w 'platform="$(PLAT_NAME)"' \
   -o "$(OUT_CONFIG)"
 
+ifeq ($(PLAT_NAME),loongarch64-qemu-virt)
+  config_args += -w 'ticks-per-sec=1000'
+endif
+
 ifneq ($(MEM),)
   config_args += -w 'plat.phys-memory-size=$(shell ./strtosz.py $(MEM))'
 else
