@@ -237,9 +237,8 @@ for libc_dir in /musl /glibc; do
 	echo "#### OS COMP TEST LIBC START $libc_dir ####"
 done
 
-for test_path in /musl/*_testcode.sh; do
-	test_script="${test_path##*/}"
-	[ "$test_script" = ltp_testcode.sh ] && continue
+run_test_group() {
+	test_script=$1
 	for libc_dir in /musl /glibc; do
 		[ -f "$libc_dir/$test_script" ] || continue
 		runtime_libc="$libc_dir"
@@ -254,13 +253,20 @@ for test_path in /musl/*_testcode.sh; do
 			echo "#### $libc_dir/$test_script exited with status $status ####"
 		fi
 	done
+}
+
+for test_path in /musl/*_testcode.sh; do
+	case "${test_path##*/}" in
+		ltp_testcode.sh|unixbench_testcode.sh) continue ;;
+	esac
+	run_test_group "${test_path##*/}"
 done
 
+# Run the original LTP scripts before the long-running UnixBench group.
+run_test_group ltp_testcode.sh
+[ ! -f /musl/unixbench_testcode.sh ] || run_test_group unixbench_testcode.sh
+
 for libc_dir in /musl /glibc; do
-	activate_libc "$libc_dir"
-	cd "$libc_dir" || continue
-	echo "#### Running $libc_dir/ltp_testcode.sh ####"
-	sh ltp_testcode.sh
 	echo "#### OS COMP TEST LIBC END $libc_dir ####"
 done
 
