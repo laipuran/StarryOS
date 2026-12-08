@@ -45,6 +45,8 @@
 - `make all` 生成双架构评测 ELF，LA/RV 入口分别为 `0x200040`、`0x80200000`，无裸内核 `.bin`；LA 默认评测 ELF 在 Debian QEMU 快照下直接启动并运行到双 libc Basic 结束标记，不据此计入 Basic 断言。RV 配置仍为 5 kHz；RV musl `clock_nanosleep02` 首轮、重跑和未含 LA 改动的 `92857ec6` 基线均在准备阶段 `TBROK`，未覆盖计时断言（`20261208-091259-367538`、`20261208-091659-001695`、`20261208-092239-523360`）。
 - 本轮 RV 验证范围为 glibc、musl basic 的 mount/umount 及独立 VFAT 标记可见性检查；`scripts/run-contest.sh` 的 QEMU 信号中断清理路径未单独注入信号验证，仍属未验证范围。
 
+- 评测分派顺序：固定 Dev Container 中，`sh -n src/init.sh` 通过；执行实际全量分派段，使用短脚本记录调用顺序，确认 LTP musl/glibc 串行排在 UnixBench musl/glibc 之前。缺少 musl UnixBench 时仍调用两套 LTP；缺少 musl LTP 时仍调用 glibc LTP。此轮只验证分派，不计入 LTP 断言或平台分数。
+
 ## 测试点状态一览
 
 | 测试点 | glibc-LA | glibc-RV | musl-LA | musl-RV |
