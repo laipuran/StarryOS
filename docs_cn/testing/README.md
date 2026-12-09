@@ -32,6 +32,17 @@ just test la ltp:musl:open10 ltp:glibc:open10
 
 RV 定向运行 `basic_testcode.sh` 时，启动脚本会把 VFAT 检查加入公开测试盘的临时副本，并额外挂载临时 VFAT 盘；原测试盘保持不变。该检查只用于此定向回归，不属于评测 ELF 的启动脚本；本地运行需要 `debugfs`（Dev Container 已提供）。
 
+管道原子性定向回归直接调用 `pipe2`、`write`、`read` 和 `fcntl`，检查并发阻塞短记录、非阻塞空间不足时的 `EAGAIN` 且无部分数据、空间足够时的完整写入、大于 `PIPE_BUF` 时合法的 `EAGAIN` 或经字节核验的短写、读端关闭时的 `EPIPE`，以及一线程阻塞写期间另一线程用 `F_SETPIPE_SZ` 扩容后的恢复写入；还验证占用超出时缩容 `EBUSY`、排空后缩容成功。双写者 barrier 只保证到达启动点，`sched_yield`/`FIONREAD` 记录可见状态但不能证明 writer 已进入内核阻塞态，故不将该 case 当作确定的旧版区分器；稳定红色反馈由非阻塞断言提供。扩容用例也不声称直接观察到 wait-queue 注册。脚本要求快照运行：
+
+```sh
+export PATH=/usr/bin:/bin:$PATH MSYS_NO_PATHCONV=1
+just container env MEM=1G SMP=2 SNAPSHOT=y bash scripts/test-pipe-atomicity.sh rv
+just container env HOSTFWD_PORT=15542 MEM=1G SMP=2 SNAPSHOT=y bash scripts/test-pipe-atomicity.sh la
+```
+
+测试使用公开盘临时副本；QEMU 直接加载修正加载地址后的 ELF。脚本验证 ELF、无裸内核 `.bin`、`PIPE_ATOMICITY_GUEST_STATUS=0`、`-snapshot`，并按 `run-contest.sh` 的 `printf %q` 规则匹配内核路径。
+
+
 需要并行运行时，使用 `just test-shards`。该命令从测试镜像读取脚本和 LTP 普通文件清单，每个架构只构建一次，再由多个带 `-snapshot` 的 QEMU 实例复用该内核。每个实例只运行一个 libc 的脚本，或同一 libc 下的一批 LTP 文件；批内 LTP 文件按测试脚本顺序执行，批间并行。LA 实例使用不同的宿主机转发端口。默认并发数为 8、每批 32 个 LTP 文件，可传入架构、并发数和可选分片选择器：
 
 ```sh

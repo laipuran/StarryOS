@@ -857,3 +857,7 @@ LA 复测的整个 musl 组输出 217 个 `Pass!`（含静态和动态用例）�
 | netperf TCP_STREAM (Throughput 10^6bits/sec) | 通过 | 通过 | LA musl 复测报告 success |
 | netperf UDP_RR (Trans. Rate/sec) | 通过 | 通过 | LA musl 复测报告 success |
 | netperf UDP_STREAM (Trans. Rate/sec) | 通过 | 通过 | LA musl 复测报告 success |
+
+## 管道原子性定向回归
+
+T-20261209-001：固定 Dev Container、QEMU 10.0.2、1 GiB、双核、`SNAPSHOT=y`，LA/RV musl 管道探针均通过非阻塞短写、并发写、扩容、读端关闭及 guest 状态检查；Linux 对照通过。两架构直接启动 ELF，构建目录无裸 `.bin`。阻塞写和扩容唤醒用例不能证明写者已注册内核等待队列；平台 `test_pipe` 评分差异的根因仍未确认。
