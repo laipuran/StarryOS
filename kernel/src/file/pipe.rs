@@ -111,6 +111,8 @@ impl Pipe {
         let (left, right) = old_buffer.as_slices();
         buffer.push_slice(left);
         buffer.push_slice(right);
+        drop(buffer);
+        self.shared.poll_tx.wake();
         Ok(())
     }
 }
@@ -164,6 +166,8 @@ impl FileLike for Pipe {
             return Ok(0);
         }
 
+        let atomic = size <= PIPE_BUF as usize;
+
         let mut total_written = 0;
 
         block_on(poll_io(self, IoEvents::OUT, self.nonblocking(), || {
@@ -174,13 +178,18 @@ impl FileLike for Pipe {
 
             let written = {
                 let mut prod = self.shared.buffer.lock();
-                let (left, right) = prod.vacant_slices_mut();
-                let mut count = src.read(unsafe { left.assume_init_mut() })?;
-                if count >= left.len() {
-                    count += src.read(unsafe { right.assume_init_mut() })?;
+                let available = prod.vacant_len();
+                if available == 0 || (atomic && available < size) {
+                    0
+                } else {
+                    let (left, right) = prod.vacant_slices_mut();
+                    let mut count = src.read(unsafe { left.assume_init_mut() })?;
+                    if count >= left.len() {
+                        count += src.read(unsafe { right.assume_init_mut() })?;
+                    }
+                    unsafe { prod.advance_write_index(count) };
+                    count
                 }
-                unsafe { prod.advance_write_index(count) };
-                count
             };
             if written > 0 {
                 self.shared.poll_rx.wake();
