@@ -131,6 +131,7 @@ impl MappingBackend for Backend {
     fn unmap(&self, start: VirtAddr, size: usize, pt: &mut PageTable) -> bool {
         let range = VirtAddrRange::from_start_size(start, size);
         if let Err(err) = BackendOps::unmap(self, range, &mut pt.cursor()) {
+            crate::taint::mark_warning();
             warn!("Failed to unmap area: {err:?}");
             false
         } else {

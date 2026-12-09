@@ -23,7 +23,7 @@ use kspin::SpinNoIrq;
 use memory_addr::VirtAddr;
 
 use crate::{
-    mm::{AddrSpace, Backend, SharedPages},
+    mm::{AddrSpace, Backend},
     task::AsThread,
 };
 
@@ -174,7 +174,7 @@ pub enum FutexKey {
         /// The offset of the futex within the shared memory region.
         offset: usize,
         /// The shared memory region.
-        region: Result<Weak<SharedPages>, Weak<()>>,
+        region: Weak<dyn Send + Sync>,
     },
 }
 
@@ -184,16 +184,15 @@ impl FutexKey {
         if let Some(area) = aspace.find_area(VirtAddr::from_usize(address)) {
             match area.backend() {
                 Backend::Shared(backend) => {
+                    let region = Arc::downgrade(backend.pages());
                     return Self::Shared {
                         offset: address - area.start().as_usize(),
-                        region: Ok(Arc::downgrade(backend.pages())),
+                        region,
                     };
                 }
                 Backend::File(file) => {
-                    return Self::Shared {
-                        offset: address - area.start().as_usize(),
-                        region: Err(file.futex_handle()),
-                    };
+                    let (offset, region) = file.futex_key(VirtAddr::from_usize(address));
+                    return Self::Shared { offset, region };
                 }
                 _ => {}
             }
@@ -313,10 +312,7 @@ pub fn futex_table_for(key: &FutexKey) -> Arc<FutexTable> {
     match key {
         FutexKey::Private { .. } => current().as_thread().proc_data.futex_table.clone(),
         FutexKey::Shared { region, .. } => {
-            let ptr = match region {
-                Ok(pages) => Weak::as_ptr(pages) as usize,
-                Err(key) => Weak::as_ptr(key) as usize,
-            };
+            let ptr = region.as_ptr().cast::<()>() as usize;
             SHARED_FUTEX_TABLES.lock().get_or_insert(ptr)
         }
     }

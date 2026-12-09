@@ -28,6 +28,7 @@ use crate::{file::FdTable, mm::AddrSpace};
 
 /// The inner data of a thread.
 pub struct Thread {
+    tid: u32,
     /// The process data shared by all threads in the process.
     pub proc_data: Arc<ProcessData>,
 
@@ -68,6 +69,7 @@ impl Thread {
     /// Create a new [`Thread`].
     pub(crate) fn new(tid: u32, proc_data: Arc<ProcessData>, files: Arc<FdTable>) -> Box<Self> {
         Box::new(Thread {
+            tid,
             signal: ThreadSignalManager::new(tid, proc_data.signal.clone()),
             proc_data,
             files: RwLock::new(files),
@@ -79,6 +81,10 @@ impl Thread {
             accessing_user_memory: AtomicBool::new(false),
             exit_event: Arc::default(),
         })
+    }
+
+    pub(crate) fn tid(&self) -> u32 {
+        self.tid
     }
 
     pub(crate) fn fd_table(&self) -> Arc<FdTable> {
@@ -188,6 +194,7 @@ pub struct ProcessData {
     pub exe_path: RwLock<String>,
     /// The command line arguments
     pub cmdline: RwLock<Arc<Vec<String>>>,
+    did_exec: AtomicBool,
     /// The virtual memory address space.
     // TODO: scopify
     pub aspace: Arc<Mutex<AddrSpace>>,
@@ -279,6 +286,7 @@ impl ProcessData {
             proc,
             exe_path: RwLock::new(exe_path),
             cmdline: RwLock::new(cmdline),
+            did_exec: AtomicBool::new(false),
             aspace,
             scope: RwLock::new(Scope::new()),
             heap_top: AtomicUsize::new(crate::config::USER_HEAP_BASE),
@@ -304,6 +312,14 @@ impl ProcessData {
             supplementary_groups: SpinNoIrq::new(alloc::vec![0]),
             capabilities: SpinNoIrq::new(CapabilitySets::ROOT),
         })
+    }
+
+    pub(crate) fn did_exec(&self) -> bool {
+        self.did_exec.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_exec(&self) {
+        self.did_exec.store(true, Ordering::Release);
     }
 
     pub fn credentials(&self) -> CredentialIds {

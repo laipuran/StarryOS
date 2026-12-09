@@ -57,12 +57,13 @@ impl TimerRuntime {
         self.wheel.remove(key);
     }
 
-    fn wake(&mut self) {
-        if self.wheel.is_empty() {
+    fn wake(&mut self, now: TimeValue) {
+        let Some((first, _)) = self.wheel.first_key_value() else {
+            return;
+        };
+        if first.deadline > now {
             return;
         }
-
-        let now = wall_time();
 
         let pending = self.wheel.split_off(&TimerKey {
             deadline: now,
@@ -82,14 +83,39 @@ percpu_static! {
 
 #[allow(dead_code)]
 pub(crate) fn check_timer_events() {
-    // SAFETY: only called in timer::check_events
-    unsafe { TIMER_RUNTIME.current_ref_mut_raw() }.wake();
+    // SAFETY: only called with IRQs disabled in timer::check_events.
+    let runtime = unsafe { TIMER_RUNTIME.current_ref_mut_raw() };
+    if !runtime.wheel.is_empty() {
+        runtime.wake(wall_time());
+    }
 }
 
 fn with_current<R>(f: impl FnOnce(&mut TimerRuntime) -> R) -> R {
     // FIXME: optimize `percpu` crate! should disable irq and provide more apis
     let _g = kernel_guard::NoPreemptIrqSave::new();
     f(unsafe { TIMER_RUNTIME.current_ref_mut_raw() })
+}
+
+#[cfg(all(feature = "irq", target_arch = "loongarch64"))]
+pub(crate) fn poll_idle_timers() -> bool {
+    // Avoid a QEMU vCPU halt/wake near a queued deadline; idle normally
+    // when the next timer is farther away or there are none.
+    const POLL_WINDOW: Duration = Duration::from_millis(2);
+    let _g = kernel_guard::NoPreemptIrqSave::new();
+    // SAFETY: the guard prevents IRQs and migration during the queue access.
+    let runtime = unsafe { TIMER_RUNTIME.current_ref_mut_raw() };
+    let Some((&key, _)) = runtime.wheel.first_key_value() else {
+        return false;
+    };
+    let now = wall_time();
+    if key.deadline <= now {
+        runtime.wake(now);
+        // Schedule ready work before restoring interrupts. No timer-queue
+        // reference is used across the context switch.
+        crate::current_run_queue::<kernel_guard::NoOp>().yield_current();
+        return true;
+    }
+    key.deadline - now <= POLL_WINDOW
 }
 
 /// Future returned by `sleep` and `sleep_until`.

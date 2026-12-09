@@ -168,7 +168,7 @@ fn task_status(task: &AxTaskRef) -> String {
         Mems_allowed:\t1\n\
         Mems_allowed_list:\t0",
         task.as_thread().proc_data.proc.pid(),
-        task.id().as_u64()
+        task.as_thread().tid()
     )
 }
 
@@ -353,7 +353,7 @@ impl SimpleDirOps for ProcFsHandler {
         Box::new(
             tasks()
                 .into_iter()
-                .map(|task| task.id().as_u64().to_string().into())
+                .map(|task| task.as_thread().tid().to_string().into())
                 .chain([Cow::Borrowed("self")]),
         )
     }
@@ -450,6 +450,10 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             kernel.add(
                 "core_pattern",
                 SimpleFile::new_regular(fs.clone(), || Ok("core\n")),
+            );
+            kernel.add(
+                "tainted",
+                SimpleFile::new_regular(fs.clone(), || Ok(format!("{}\n", crate::taint::flags()))),
             );
 
             SimpleDir::new_maker(fs.clone(), Arc::new(kernel))
