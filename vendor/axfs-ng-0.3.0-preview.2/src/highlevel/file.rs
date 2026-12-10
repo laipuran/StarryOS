@@ -636,6 +636,115 @@ impl CachedFile {
         self.write_at_locked(buf, offset)
     }
 
+    fn extend_len_locked(
+        &self,
+        file: &FileNode,
+        cache: &mut LruCache<u32, PageCache>,
+        old_len: u64,
+        len: u64,
+    ) -> VfsResult<()> {
+        if len <= old_len {
+            return Ok(());
+        }
+        file.set_len(len)?;
+
+        let old_last_page = (old_len / PAGE_SIZE as u64) as u32;
+        if let Some(page) = cache.get_mut(&old_last_page) {
+            let page_start = old_last_page as u64 * PAGE_SIZE as u64;
+            let old_page_offset = (old_len - page_start) as usize;
+            let new_page_offset = (len - page_start).min(PAGE_SIZE as u64) as usize;
+            page.data()[old_page_offset..new_page_offset].fill(0);
+        }
+        Ok(())
+    }
+
+    fn write_at_prefix_locked(
+        &self,
+        mut src: impl Read + IoBuf,
+        mut offset: u64,
+    ) -> VfsResult<usize> {
+        let file = self.inner.entry().as_file()?;
+        let mut written = 0usize;
+        let mut buf = [0; PAGE_SIZE];
+
+        while src.remaining() > 0 {
+            let page_offset = (offset % PAGE_SIZE as u64) as usize;
+            let requested = src.remaining().min(PAGE_SIZE - page_offset);
+            let read = match src.read(&mut buf[..requested]) {
+                Ok(read) if read <= requested => read,
+                Ok(_) => {
+                    return if written > 0 {
+                        Ok(written)
+                    } else {
+                        Err(VfsError::InvalidInput)
+                    };
+                }
+                Err(error) => {
+                    return if written > 0 {
+                        Ok(written)
+                    } else {
+                        Err(error.into())
+                    };
+                }
+            };
+            if read == 0 {
+                break;
+            }
+
+            let Some(end) = offset.checked_add(read as u64) else {
+                return if written > 0 {
+                    Ok(written)
+                } else {
+                    Err(VfsError::InvalidInput)
+                };
+            };
+            let page_number = offset / PAGE_SIZE as u64;
+            let Ok(page_number) = u32::try_from(page_number) else {
+                return if written > 0 {
+                    Ok(written)
+                } else {
+                    Err(VfsError::InvalidInput)
+                };
+            };
+            let page_start = page_number as u64 * PAGE_SIZE as u64;
+
+            let result = (|| {
+                let mut cache = self.shared.page_cache.lock();
+                let old_len = file.len()?;
+                {
+                    let (page, _) = self.page_or_insert(file, &mut cache, page_number)?;
+                    if page_start >= old_len {
+                        page.data().fill(0);
+                    }
+                }
+                self.extend_len_locked(file, &mut cache, old_len, end)?;
+                let page = cache.get_mut(&page_number).unwrap();
+                page.data()[page_offset..page_offset + read].copy_from_slice(&buf[..read]);
+                if !self.in_memory {
+                    page.dirty = true;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                return if written > 0 { Ok(written) } else { Err(error) };
+            }
+
+            written += read;
+            offset = end;
+        }
+
+        Ok(written)
+    }
+
+    /// Writes the readable prefix of `buf` to the file at `offset`.
+    ///
+    /// Unlike [`write_at`](Self::write_at), a read error after some bytes have
+    /// been obtained returns the successfully written prefix.
+    pub fn write_at_prefix(&self, buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+        let _guard = self.append_lock.read();
+        self.write_at_prefix_locked(buf, offset)
+    }
+
     /// Appends `buf` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, buf: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
         let _guard = self.append_lock.write();
@@ -759,6 +868,72 @@ impl FileBackend {
                         offset += *written as u64;
                     })
             })),
+        }
+    }
+
+    /// Writes the readable prefix of `src` to the file at `offset`.
+    ///
+    /// A read error after some bytes have been obtained returns the successfully
+    /// written prefix instead of discarding it.
+    pub fn write_at_prefix(&self, mut src: impl Read + IoBuf, mut offset: u64) -> VfsResult<usize> {
+        match self {
+            Self::Cached(cached) => cached.write_at_prefix(src, offset),
+            Self::Direct(loc) => {
+                let file = loc.entry().as_file()?;
+                let mut written = 0usize;
+                let mut buf = [0; PAGE_SIZE];
+                while src.remaining() > 0 {
+                    let requested = src.remaining().min(buf.len());
+                    let read = match src.read(&mut buf[..requested]) {
+                        Ok(read) if read <= requested => read,
+                        Ok(_) => {
+                            return if written > 0 {
+                                Ok(written)
+                            } else {
+                                Err(VfsError::InvalidInput)
+                            };
+                        }
+                        Err(error) => {
+                            return if written > 0 {
+                                Ok(written)
+                            } else {
+                                Err(error.into())
+                            };
+                        }
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    if offset.checked_add(read as u64).is_none() {
+                        return if written > 0 {
+                            Ok(written)
+                        } else {
+                            Err(VfsError::InvalidInput)
+                        };
+                    }
+
+                    let result = file.write_at(&buf[..read], offset);
+                    let count = match result {
+                        Ok(count) if count <= read => count,
+                        Ok(_) => {
+                            return if written > 0 {
+                                Ok(written)
+                            } else {
+                                Err(VfsError::InvalidInput)
+                            };
+                        }
+                        Err(error) => {
+                            return if written > 0 { Ok(written) } else { Err(error) };
+                        }
+                    };
+                    written += count;
+                    offset += count as u64;
+                    if count < read {
+                        break;
+                    }
+                }
+                Ok(written)
+            }
         }
     }
 
@@ -891,6 +1066,14 @@ impl File {
     /// Writes a number of bytes starting from a given offset.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         self.access(FileFlags::WRITE)?.write_at(src, offset)
+    }
+
+    /// Writes the readable prefix of `src` at an explicit file offset.
+    ///
+    /// If reading `src` fails after some bytes have been obtained, returns the
+    /// successfully written prefix.
+    pub fn write_at_prefix(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+        self.access(FileFlags::WRITE)?.write_at_prefix(src, offset)
     }
 
     /// Attempts to sync OS-internal file content and metadata to disk.

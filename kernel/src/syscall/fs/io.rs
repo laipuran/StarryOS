@@ -16,7 +16,7 @@ use syscalls::Sysno;
 
 use crate::{
     file::{File, FileLike, Pipe, get_file_like},
-    mm::{IoVec, IoVectorBuf, UserConstPtr, VmBytes, VmBytesMut},
+    mm::{IoVec, IoVectorBuf, PwritevIoVectorBuf, UserConstPtr, VmBytes, VmBytesMut},
 };
 
 struct DummyFd {
@@ -242,8 +242,11 @@ pub fn sys_pwritev2(
 ) -> AxResult<isize> {
     debug!("sys_pwritev2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {_flags}");
     let f = File::from_fd(fd)?;
+    if offset < 0 {
+        return Err(AxError::InvalidInput);
+    }
     f.inner()
-        .write_at(IoVectorBuf::new(iov, iovcnt)?.into_io(), offset as _)
+        .write_at_prefix(PwritevIoVectorBuf::new(iov, iovcnt)?.into_io(), offset as _)
         .map(|n| n as _)
 }
 

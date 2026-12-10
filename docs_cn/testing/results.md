@@ -72,7 +72,8 @@ RV LTP 原全量过滤结果不完整：2026-12-04 的运行到外层 30 分钟�
 
 原全量失败样例中仍待定向确认的有 `capset04`。BPF 与 adjtimex 已在官方评测提交上完成定向复测，结论如下。
 
-- `bind04/05`：仍因 UNIX socket 路径问题报告 `TBROK`。
+- `bind05` IPv4 loop UDP 后续用例：AF_UNIX 测试通过后，glibc/musl 服务端 `read()` 返回 `ENOTCONN` 并报告 `TBROK`。调查票 `T-20261208-005` 跟踪该独立失败；UNIX pathname 回归结果见[本地测试结果](local-test-results.md#ltp-glibc)。
+- `pwritev201` 的 `offset=-1` 项：RV glibc/musl 各 0 通过、3 失败，均返回 `EINVAL`（LTP 预期 64）；LA glibc 3 通过、3 失败（三个显式偏移项通过，三个负偏移项返回 `EINVAL (22)`），LA musl 6 通过、0 失败（含三个负偏移项）。显式偏移内容断言已复测通过；当前仅覆盖零 flags。LA 坏 iovec 探针未测，公开 LA 盘中无该探针，现有探针为 RV ELF。结果见[本地测试结果](local-test-results.md#ltp-glibc)与 [musl 结果](local-test-results.md#ltp-musl)。
 - 特权 IP 端口的 capability 放行尚不支持：当前 `bind()` 修复只在 effective UID 为 0 时放行。`sys_setuid`、`sys_setreuid` 和 `sys_setresuid` 只更新 UID 字段，不同步 `ProcessData` 的 capability mask；进程初始 effective/permitted mask 均为全 1，`sys_capset` 只约束 effective mask 不超出 permitted mask。因此，直接用 `CAP_NET_BIND_SERVICE`（bit 10）放行会把 UID 降权后残留的 root capability 当作授权。后续需单独设计并测试 UID/capability 状态转换及 `capset` 授权，再增加 capability 持有者绑定特权端口的正向回归；相关工作由工单 `T-20261206-004` 跟踪。
 - `bpf_map01`、`bpf_prog03`：官方提交上 glibc/musl 的 `bpf_map01` 均为 5 pass、4 fail；`bpf_prog03` 均为 0 pass、1 fail、1 broken。当前 `bpf` syscall 经 `sys_dummy_fd` 伪造 fd 和成功返回，导致 map 断言假通过，并让 `bpf_prog03` 误报恶意程序已加载，随后因 `SO_ATTACH_BPF` 返回 `ENOPROTOOPT` 中止。用例本身需要 HASH/ARRAY map 操作和指定恶意程序的安全 verifier 拒绝，不要求完整 BPF/JIT/attach 运行时；实现真实支持前需明确 map 对象和 verifier 子集边界。该结果不证明 CVE 漏洞可利用，也不构成安全通过。
 - `capset04`：glibc 定向运行通过；musl 输出一条 `TFAIL: capset() succeeded` 和一条 `TPASS: capset() : EPERM`，子进程等待与信号路径由工单 `T-20261207-004` 调查。
