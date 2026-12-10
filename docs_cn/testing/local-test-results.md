@@ -738,6 +738,9 @@
 | `faccessat202` 定向回归 | 通过（6 pass、0 fail；LTP 状态码 0） | 通过（6 项） | invalid flags/mode 返回 `EINVAL (22)`，invalid address 返回 `EFAULT (14)`，invalid fd 返回 `EBADF (9)`，file fd 返回 `ENOTDIR (20)`，有效 `AT_EACCESS` 权限拒绝返回 `EACCES (13)`；无 panic |
 | `ftruncate01`、`ftruncate01_64` 定向回归 | 均 2 pass、0 fail | 均 2 pass、0 fail | 固定 Dev Container，1 GiB、单核、`-snapshot`；每个变体的 LTP 状态码为 0 |
 | `ftruncate03`、`ftruncate03_64` 定向回归 | 均 4 pass、0 fail | 均 4 pass、0 fail | LA `ftruncate03` 修复前 1 pass、3 fail；修复后 socket、只读 fd、负长度均为 `EINVAL`，无效 fd 为 `EBADF`。每个变体的 LTP 状态码为 0 |
+| `pwritev01` | 3 通过、0 失败 | 3 通过、0 失败 | LA：2026-12-10，固定 Dev Container `starryos-dev:20260510`、QEMU 10.0.2、1 GiB、单核、公开盘 `SNAPSHOT=y`；双 libc 返回长度、显式偏移内容及当前文件偏移断言通过。RV 双 libc 坏 iovec 探针：坏首段 `-1/EFAULT` 且文件长度 0；跨入 `PROT_NONE` 返回 4、文件长度 20、偏移 16 写入 `AAAA`；有效 7 字节后接坏段返回 7、文件长度 23、空隙为零且源数据不变。LA 坏 iovec 未测（公开盘无探针，现有探针为 RV ELF）。 |
+| `pwritev201` | 3 通过、3 失败 | 3 通过、3 失败 | RV 与 LA glibc 的三个显式偏移项通过；三个 `offset=-1` 项返回 `EINVAL (22)`，LTP 预期 64。LA musl 的三个显式偏移和三个 `offset=-1` 项均通过（6/6）。仅测零 flags；独立 fsync 探针 8 次调用均返回 0、调用后读回前缀一致，不代表断电持久性。 |
+| `preadv01` | 3 通过、0 失败 | 未运行 | RV 定向回归通过。 |
 | `fcntl02` / `fcntl02_64` | 两用例各 6 通过、0 失败 | 修复前各 6 通过、2 失败；修复后各 6 通过、0 失败 | 2026-12-06 固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot` 定向复测。LA 原先在下限 10、100 时均返回 4；修复后分别返回 10、100。各用例退出 0。 |
 | `fcntl29` / `dup01` | 分别 3、2 通过，0 失败 | 分别 3、2 通过，0 失败 | 同轮验证 `F_DUPFD_CLOEXEC` 设置 `FD_CLOEXEC`，普通 `dup` 通过。 |
 | `bpf_map01` 官方版本复测 | 5 pass、4 fail；LTP 状态码 1 | 未运行 | `bpf` syscall 被分派到 `sys_dummy_fd` 并为各命令伪造 fd/成功返回；因此部分创建、更新断言假通过。空 HASH 查询未返回 `ENOENT`，HASH/ARRAY 查询值不符，ARRAY 预分配值非零。 |
@@ -796,12 +799,14 @@
 | `ftruncate03`、`ftruncate03_64` 定向回归 | 均 4 pass、0 fail | 均 4 pass、0 fail | LA `ftruncate03` 修复前 1 pass、3 fail；修复后 socket、只读 fd、负长度均为 `EINVAL`，无效 fd 为 `EBADF`。每个变体的 LTP 状态码为 0 |
 | `fcntl02` / `fcntl02_64` | 两用例各 6 通过、0 失败 | 修复前各 6 通过、2 失败；修复后各 6 通过、0 失败 | 与 glibc 同轮同配置。LA 最小 fd 10、100 均按请求返回；各用例退出 0。 |
 | `fcntl29` / `dup01` | 分别 3、2 通过，0 失败 | 分别 3、2 通过，0 失败 | 同轮验证 `FD_CLOEXEC` 和普通 `dup`。LA 另用独立用户态探针确认空槽复用、软上限、`EINVAL` / `EBADF` / `EMFILE`，未运行其他 `fcntl` 用例。 |
+| `pwritev01` | 3 通过、0 失败 | 3 通过、0 失败 | LA：2026-12-10，固定 Dev Container `starryos-dev:20260510`、QEMU 10.0.2、1 GiB、单核、公开盘 `SNAPSHOT=y`；双 libc 返回长度、显式偏移内容及当前文件偏移断言通过。坏 iovec 探针仅覆盖 RV，LA 未测。 |
+| `pwritev201` | 3 通过、3 失败 | 6 通过、0 失败 | RV 三个 `offset=-1` 项返回 `EINVAL`，LTP 预期 64；LA musl 的三个显式偏移及三个 `offset=-1` 项均通过。仅测零 flags。 |
+| `preadv01` | 3 通过、0 失败 | 未运行 | RV 定向回归通过。 |
 | `bpf_map01` 官方版本复测 | 5 pass、4 fail；LTP 状态码 1 | 未运行 | 与 glibc 结果相同：`sys_dummy_fd` 伪造 BPF 命令成功，造成部分假通过；空 HASH 查询 errno、HASH/ARRAY 数据和 ARRAY 初值断言失败。 |
 | `bpf_prog03` 官方版本复测 | 0 pass、1 fail、1 broken；LTP 状态码 3 | 未运行 | 与 glibc 结果相同：伪造 `BPF_PROG_LOAD` 成功后报告加载恶意程序；`SO_ATTACH_BPF` 返回 `ENOPROTOOPT (92)`，程序未由 verifier 加载或执行。 |
 | `adjtimex01` 官方版本复测 | 0 pass、0 fail、1 broken；LTP 状态码 2 | 未运行 | musl `adjtimex` 返回 `ENOSYS (38)`，保存当前参数时中止，未执行调整断言。 |
 | `adjtimex02` 官方版本复测 | 0 pass、0 fail、1 broken；LTP 记录状态码 6 | 未运行 | musl `adjtimex` 在保存当前参数时返回 `ENOSYS (38)`；权限、无效地址和 tick 范围断言未执行，并出现恢复参数警告。 |
 | `adjtimex03` 官方版本复测 | 0 pass、0 fail、1 broken；LTP 状态码 2 | 未运行 | musl `adjtimex` 对无效 mode 返回 `ENOSYS (38)`，预期 `EINVAL`；泄漏检查未继续。 |
-
 
 ### lua-glibc
 
