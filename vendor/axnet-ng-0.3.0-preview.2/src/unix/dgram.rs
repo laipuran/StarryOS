@@ -196,15 +196,19 @@ impl TransportOps for DgramTransport {
         if let Some(addr) = options.to {
             let addr = addr.into_unix()?;
             with_slot(&addr, |slot| {
-                if let Some(bind) = slot.dgram.lock().as_ref() {
-                    bind.data_tx
-                        .try_send(packet)
-                        .map_err(|_| AxError::BrokenPipe)?;
-                    bind.poll_update.wake();
-                    Ok(())
-                } else {
-                    Err(AxError::NotConnected)
-                }
+                let channel = {
+                    let bind = slot.dgram.lock();
+                    bind.as_ref()
+                        .map(|bind| (bind.data_tx.clone(), bind.poll_update.clone()))
+                };
+                let Some((data_tx, poll_update)) = channel else {
+                    return Err(AxError::NotConnected);
+                };
+                data_tx
+                    .try_send(packet)
+                    .map_err(|_| AxError::BrokenPipe)?;
+                poll_update.wake();
+                Ok(())
             })?;
         } else if let Some(chan) = connected.as_ref() {
             chan.data_tx
@@ -277,5 +281,7 @@ impl Drop for DgramTransport {
         if let Some(chan) = self.connected.write().take() {
             chan.poll_update.wake();
         }
+        let local_addr = self.local_addr.read().clone();
+        super::release_abstract_dgram(&local_addr);
     }
 }

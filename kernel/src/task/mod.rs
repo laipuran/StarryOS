@@ -33,7 +33,7 @@ pub struct Thread {
     pub proc_data: Arc<ProcessData>,
 
     /// The descriptor table is shared according to CLONE_FILES, not thread group.
-    files: RwLock<Arc<FdTable>>,
+    files: RwLock<Option<Arc<FdTable>>>,
 
     /// The clear thread tid field
     ///
@@ -72,7 +72,7 @@ impl Thread {
             tid,
             signal: ThreadSignalManager::new(tid, proc_data.signal.clone()),
             proc_data,
-            files: RwLock::new(files),
+            files: RwLock::new(Some(files)),
             clear_child_tid: AtomicUsize::new(0),
             robust_list_head: AtomicUsize::new(0),
             time: SpinNoIrq::new(TimeManager::new()),
@@ -88,12 +88,31 @@ impl Thread {
     }
 
     pub(crate) fn fd_table(&self) -> Arc<FdTable> {
-        self.files.read().clone()
+        self.files
+            .read()
+            .as_ref()
+            .expect("task file descriptor table was detached")
+            .clone()
+    }
+
+    /// Borrow the table while preventing this task from detaching it.
+    pub(crate) fn with_fd_table<T>(&self, access: impl FnOnce(&FdTable) -> T) -> Option<T> {
+        let files_guard = self.files.read();
+        let files = files_guard.as_ref()?;
+        Some(access(files.as_ref()))
+    }
+
+    /// Detach this task's file table before its exit becomes observable.
+    pub(crate) fn take_fd_table(&self) -> Option<Arc<FdTable>> {
+        self.files.write().take()
     }
 
     pub(crate) fn unshare_fd_table(&self) -> Arc<FdTable> {
         let mut files = self.files.write();
-        if Arc::get_mut(&mut files).is_none() {
+        let files = files
+            .as_mut()
+            .expect("task file descriptor table was detached");
+        if Arc::get_mut(files).is_none() {
             let private = files.read().clone();
             *files = Arc::new(RwLock::new(private));
         }

@@ -97,6 +97,45 @@ if [ "${RUN_MODE:-test}" = shell ]; then
 fi
 
 if [ -n "$TEST_ONLY" ]; then
+	if [ "$TEST_ONLY" = unix_abstract_bind ]; then
+		unix_fixture_mount=/root/unix_abstract_bind
+		/musl/busybox mkdir "$unix_fixture_mount"
+		if ! /musl/busybox mount -t vfat /dev/vda1 "$unix_fixture_mount"; then
+			echo "Failed to mount the temporary abstract socket regression disk"
+			exit 1
+		fi
+		status=0
+		for libc_dir in /musl /glibc; do
+			prepare_libc "$libc_dir"
+			activate_libc "$libc_dir"
+			libc_name=${libc_dir#/}
+			echo "#### Running abstract socket regression for $libc_dir ####"
+			test_binary=/root/unix_abstract_bind_$libc_name
+			if ! /musl/busybox cp \
+				"$unix_fixture_mount/unix_abstract_bind_$libc_name" "$test_binary"; then
+				status=1
+				continue
+			fi
+			if /musl/busybox chmod +x "$test_binary"; then
+				"$test_binary" || status=1
+			else
+				status=1
+			fi
+			/musl/busybox rm "$test_binary"
+		done
+		if [ -f "$unix_fixture_mount/force_guest_failure" ]; then
+			echo "INTENTIONAL guest regression failure requested"
+			status=1
+		fi
+		if ! /musl/busybox umount "$unix_fixture_mount"; then
+			echo "Failed to unmount the temporary abstract socket regression disk"
+			status=1
+		fi
+		/musl/busybox rmdir "$unix_fixture_mount"
+		echo "#### UNIX_ABSTRACT_BIND_GUEST_STATUS=$status ####"
+		exit "$status"
+	fi
+
 	if [ "$TEST_ONLY" = hackbench ]; then
 		status=0
 		for libc_dir in /musl /glibc; do

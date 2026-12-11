@@ -88,8 +88,80 @@ pub struct BindSlot {
     dgram: Mutex<Option<dgram::Bind>>,
 }
 
+impl BindSlot {
+    fn is_empty(&self) -> bool {
+        let stream_empty = self.stream.lock().is_none();
+        let dgram_empty = self.dgram.lock().is_none();
+        stream_empty && dgram_empty
+    }
+}
+
 lazy_static! {
-    static ref ABSTRACT_BINDS: Mutex<HashMap<Arc<[u8]>, BindSlot>> = Mutex::new(HashMap::new());
+    static ref ABSTRACT_BINDS: Mutex<HashMap<Arc<[u8]>, Arc<BindSlot>>> =
+        Mutex::new(HashMap::new());
+}
+
+/// Keeps a slot alive while an operation uses it, without holding the registry
+/// lock across that operation or destruction of its captured values.
+struct AbstractSlot {
+    name: Arc<[u8]>,
+    slot: Option<Arc<BindSlot>>,
+}
+
+impl AbstractSlot {
+    fn slot(&self) -> &BindSlot {
+        self.slot
+            .as_deref()
+            .expect("abstract bind slot lease is active")
+    }
+
+    fn find(name: &Arc<[u8]>) -> Option<Self> {
+        let binds = ABSTRACT_BINDS.lock();
+        binds.get(name).map(|slot| Self {
+            name: name.clone(),
+            slot: Some(slot.clone()),
+        })
+    }
+
+    fn get_or_insert(name: &Arc<[u8]>) -> Self {
+        let mut binds = ABSTRACT_BINDS.lock();
+        let slot = binds
+            .entry(name.clone())
+            .or_insert_with(|| Arc::new(BindSlot::default()))
+            .clone();
+        Self {
+            name: name.clone(),
+            slot: Some(slot),
+        }
+    }
+}
+
+impl Drop for AbstractSlot {
+    fn drop(&mut self) {
+        let mut lease = self.slot.take();
+        let removed = {
+            let mut binds = ABSTRACT_BINDS.lock();
+            let is_current = match (lease.as_ref(), binds.get(&self.name)) {
+                (Some(lease), Some(slot)) => Arc::ptr_eq(lease, slot),
+                _ => false,
+            };
+            if is_current {
+                drop(lease.take());
+                let remove = binds.get(&self.name).map_or(false, |slot| {
+                    Arc::strong_count(slot) == 1 && slot.is_empty()
+                });
+                if remove {
+                    binds.remove(&self.name)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        drop(lease);
+        drop(removed);
+    }
 }
 
 pub(crate) fn with_slot<R>(
@@ -99,12 +171,8 @@ pub(crate) fn with_slot<R>(
     match addr {
         UnixSocketAddr::Unnamed => Err(AxError::InvalidInput),
         UnixSocketAddr::Abstract(name) => {
-            let binds = ABSTRACT_BINDS.lock();
-            if let Some(slot) = binds.get(name) {
-                f(slot)
-            } else {
-                Err(AxError::NotFound)
-            }
+            let slot = AbstractSlot::find(name).ok_or(AxError::NotFound)?;
+            f(slot.slot())
         }
         UnixSocketAddr::Path(path) => {
             let loc = FS_CONTEXT.lock().resolve(path.as_ref())?;
@@ -119,6 +187,7 @@ pub(crate) fn with_slot<R>(
         }
     }
 }
+
 fn with_slot_or_insert<R>(
     addr: &UnixSocketAddr,
     f: impl FnOnce(&BindSlot) -> AxResult<R>,
@@ -126,8 +195,8 @@ fn with_slot_or_insert<R>(
     match addr {
         UnixSocketAddr::Unnamed => Err(AxError::InvalidInput),
         UnixSocketAddr::Abstract(name) => {
-            let mut binds = ABSTRACT_BINDS.lock();
-            f(binds.entry(name.clone()).or_default())
+            let slot = AbstractSlot::get_or_insert(name);
+            f(slot.slot())
         }
         UnixSocketAddr::Path(path) => {
             let loc = OpenOptions::new()
@@ -145,6 +214,28 @@ fn with_slot_or_insert<R>(
                 .as_ref())
         }
     }
+}
+
+fn take_abstract_bind<R>(
+    addr: &UnixSocketAddr,
+    take: impl FnOnce(&BindSlot) -> Option<R>,
+) -> Option<R> {
+    let UnixSocketAddr::Abstract(name) = addr else {
+        return None;
+    };
+
+    let slot = AbstractSlot::find(name)?;
+    let bind = take(slot.slot());
+    drop(slot);
+    bind
+}
+
+pub(crate) fn release_abstract_stream(addr: &UnixSocketAddr) {
+    drop(take_abstract_bind(addr, |slot| slot.stream.lock().take()));
+}
+
+pub(crate) fn release_abstract_dgram(addr: &UnixSocketAddr) {
+    drop(take_abstract_bind(addr, |slot| slot.dgram.lock().take()));
 }
 
 /// A Unix domain socket.
