@@ -1,12 +1,13 @@
 use alloc::vec;
 use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     task::Context,
 };
 
 use axerrno::{AxError, AxResult, ax_bail, ax_err_type};
 use axio::prelude::*;
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, PollSet, Pollable};
 use axsync::Mutex;
 use smoltcp::{
     iface::SocketHandle,
@@ -19,7 +20,8 @@ use spin::RwLock;
 
 use crate::{
     RecvFlags, RecvOptions, SOCKET_SET, SendOptions, Shutdown, SocketAddrEx, SocketOps,
-    check_local_ip, consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
+    check_local_ip,
+    consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
     general::GeneralOptions,
     get_service,
     options::{Configurable, GetSocketOption, SetSocketOption},
@@ -41,6 +43,10 @@ pub struct UdpSocket {
     peer_addr: RwLock<Option<(IpEndpoint, IpAddress)>>,
 
     general: GeneralOptions,
+    rx_shutdown: AtomicBool,
+    // Preserve the shutdown event for receives already waiting across bind.
+    rx_shutdown_generation: AtomicU64,
+    poll_rx_shutdown: PollSet,
 }
 
 impl UdpSocket {
@@ -49,13 +55,18 @@ impl UdpSocket {
     pub fn new() -> Self {
         let socket = new_udp_socket();
         let handle = SOCKET_SET.add(socket);
+        let general = GeneralOptions::new();
+        // A receive may start before bind, so it must wake on any interface.
+        general.set_device_mask(u32::MAX);
 
         Self {
             handle,
             local_addr: RwLock::new(None),
             peer_addr: RwLock::new(None),
-
-            general: GeneralOptions::new(),
+            general,
+            rx_shutdown: AtomicBool::new(false),
+            rx_shutdown_generation: AtomicU64::new(0),
+            poll_rx_shutdown: PollSet::new(),
         }
     }
 
@@ -70,6 +81,7 @@ impl UdpSocket {
         }
     }
 }
+
 
 impl Configurable for UdpSocket {
     fn get_option_inner(&self, option: &mut GetSocketOption) -> AxResult<bool> {
@@ -148,6 +160,16 @@ impl SocketOps for UdpSocket {
             .set_device_mask(get_service().device_mask_for(&endpoint));
 
         *guard = Some(local_endpoint);
+        // A failed unbound SHUT_RD wakes current readers, but a later bind
+        // makes new reads usable without reviving operations already in flight.
+        let rx_was_shutdown = self.rx_shutdown.swap(false, Ordering::AcqRel);
+        if rx_was_shutdown {
+            self.rx_shutdown_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        drop(guard);
+        if rx_was_shutdown {
+            self.poll_rx_shutdown.wake();
+        }
         info!("UDP socket {}: bound on {}", self.handle, endpoint);
         Ok(())
     }
@@ -164,6 +186,9 @@ impl SocketOps for UdpSocket {
 
         let remote_addr = IpEndpoint::from(remote_addr);
         let src = get_service().get_source_address(&remote_addr.addr);
+        // Packet processing shares the socket-set lock, so both peer states
+        // change atomically with respect to incoming datagrams.
+        self.with_smol_socket(|socket| socket.set_remote_endpoint(Some(remote_addr)));
         *guard = Some((remote_addr, src));
         debug!("UDP socket {}: connected to {}", self.handle, remote_addr);
         Ok(())
@@ -221,71 +246,72 @@ impl SocketOps for UdpSocket {
     }
 
     fn recv(&self, mut dst: impl Write, options: RecvOptions) -> AxResult<usize> {
-        if self.local_addr.read().is_none() {
-            ax_bail!(NotConnected);
-        }
-
-        enum ExpectedRemote<'a> {
-            Any(&'a mut SocketAddrEx),
-            Expecting(IpEndpoint),
-        }
-        let mut expected_remote = match options.from {
-            Some(addr) => ExpectedRemote::Any(addr),
-            None => ExpectedRemote::Expecting(self.remote_endpoint()?.0),
-        };
+        let mut remote_addr = options.from;
+        let mut from_set = options.from_set;
+        let flags = options.flags;
+        let shutdown_generation = self
+            .rx_shutdown_generation
+            .load(Ordering::Acquire);
 
         self.general.recv_poller(self, || {
             poll_interfaces();
-            self.with_smol_socket(|socket| {
-                if !socket.is_open() {
-                    // not bound
-                    Err(ax_err_type!(NotConnected))
-                } else if !socket.can_recv() {
-                    Err(AxError::WouldBlock)
-                } else {
-                    let result = if options.flags.contains(RecvFlags::PEEK) {
-                        socket.peek().map(|(data, meta)| (data, *meta))
+            // Keep the bind/shutdown state stable until the receive queue has
+            // been inspected and, if applicable, its datagram consumed.
+            let local_addr = self.local_addr.read();
+            if self.rx_shutdown.load(Ordering::Acquire)
+                || self.rx_shutdown_generation.load(Ordering::Acquire) != shutdown_generation
+            {
+                Ok(0)
+            } else if local_addr.is_none() {
+                Err(AxError::WouldBlock)
+            } else {
+                self.with_smol_socket(|socket| {
+                    if !socket.is_open() {
+                        // bound sockets can be closed by shutdown.
+                        Err(ax_err_type!(NotConnected))
+                    } else if !socket.can_recv() {
+                        Err(AxError::WouldBlock)
                     } else {
-                        socket.recv()
-                    };
-                    match result {
-                        Ok((src, meta)) => {
-                            match &mut expected_remote {
-                                ExpectedRemote::Any(remote_addr) => {
-                                    **remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
+                        let result = if flags.contains(RecvFlags::PEEK) {
+                            socket.peek().map(|(data, meta)| (data, *meta))
+                        } else {
+                            socket.recv()
+                        };
+                        match result {
+                            Ok((src, meta)) => {
+                                if let Some(remote_addr) = remote_addr.as_mut() {
+                                    **remote_addr =
+                                        SocketAddrEx::Ip(meta.endpoint.into());
                                 }
-                                ExpectedRemote::Expecting(expected) => {
-                                    if (!expected.addr.is_unspecified()
-                                        && expected.addr != meta.endpoint.addr)
-                                        || (expected.port != 0
-                                            && expected.port != meta.endpoint.port)
-                                    {
-                                        return Err(AxError::WouldBlock);
-                                    }
+
+                                let read = dst.write(src)?;
+                                if read < src.len() {
+                                    warn!(
+                                        "UDP message truncated: {} -> {} bytes",
+                                        src.len(),
+                                        read
+                                    );
                                 }
-                            }
+                                if let Some(from_set) = from_set.as_mut() {
+                                    **from_set = true;
+                                }
 
-                            let read = dst.write(src)?;
-                            if read < src.len() {
-                                warn!("UDP message truncated: {} -> {} bytes", src.len(), read);
+                                Ok(if flags.contains(RecvFlags::TRUNCATE) {
+                                    src.len()
+                                } else {
+                                    read
+                                })
                             }
-
-                            Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
-                                src.len()
-                            } else {
-                                read
-                            })
-                        }
-                        Err(smol::RecvError::Exhausted) => Err(AxError::WouldBlock),
-                        Err(smol::RecvError::Truncated) => {
-                            unreachable!("UDP socket recv never returns Err(Truncated)")
+                            Err(smol::RecvError::Exhausted) => Err(AxError::WouldBlock),
+                            Err(smol::RecvError::Truncated) => {
+                                unreachable!("UDP socket recv never returns Err(Truncated)")
+                            }
                         }
                     }
-                }
-            })
+                })
+            }
         })
     }
-
     fn local_addr(&self) -> AxResult<SocketAddrEx> {
         match self.local_addr.try_read() {
             Some(addr) => addr
@@ -302,14 +328,28 @@ impl SocketOps for UdpSocket {
             .map(SocketAddrEx::Ip)
     }
 
-    fn shutdown(&self, _how: Shutdown) -> AxResult {
-        // TODO(mivik): shutdown
-        poll_interfaces();
+    fn shutdown(&self, how: Shutdown) -> AxResult {
+        // Serialize state changes with receive queue inspection and bind.
+        let local_addr = self.local_addr.write();
+        if local_addr.is_none() {
+            let wake_rx = how.has_read();
+            if wake_rx {
+                self.rx_shutdown.store(true, Ordering::Release);
+                self.rx_shutdown_generation.fetch_add(1, Ordering::AcqRel);
+            }
+            drop(local_addr);
+            if wake_rx {
+                self.poll_rx_shutdown.wake();
+            }
+            return Err(AxError::NotConnected);
+        }
 
+        poll_interfaces();
         self.with_smol_socket(|socket| {
             debug!("UDP socket {}: shutting down", self.handle);
             socket.close();
         });
+        drop(local_addr);
         Ok(())
     }
 }
@@ -317,21 +357,29 @@ impl SocketOps for UdpSocket {
 impl Pollable for UdpSocket {
     fn poll(&self) -> IoEvents {
         poll_interfaces();
-        if self.local_addr.read().is_none() {
-            return IoEvents::empty();
+        let local_addr = self.local_addr.read();
+        if local_addr.is_none() {
+            return if self.rx_shutdown.load(Ordering::Acquire) {
+                IoEvents::IN
+            } else {
+                IoEvents::empty()
+            };
         }
+        let rx_shutdown = self.rx_shutdown.load(Ordering::Acquire);
 
         let mut events = IoEvents::empty();
         self.with_smol_socket(|socket| {
-            events.set(IoEvents::IN, socket.can_recv());
+            events.set(IoEvents::IN, rx_shutdown || socket.can_recv());
             events.set(IoEvents::OUT, socket.can_send());
         });
         events
     }
-
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
         if events.intersects(IoEvents::IN | IoEvents::OUT) {
             self.general.register_waker(context.waker());
+        }
+        if events.contains(IoEvents::IN) {
+            self.poll_rx_shutdown.register(context.waker());
         }
     }
 }

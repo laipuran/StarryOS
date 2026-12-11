@@ -3,7 +3,10 @@ use core::net::Ipv4Addr;
 
 use axerrno::{AxError, AxResult};
 use axio::prelude::*;
-use axnet::{CMsgData, RecvFlags, RecvOptions, SendFlags, SendOptions, SocketAddrEx, SocketOps};
+use axnet::{
+    CMsgData, RecvFlags, RecvOptions, SendFlags, SendOptions, Socket as AxnetSocket,
+    SocketAddrEx, SocketOps,
+};
 use linux_raw_sys::net::{
     MSG_PEEK, MSG_TRUNC, SCM_RIGHTS, SOL_SOCKET, cmsghdr, msghdr, sockaddr, socklen_t,
 };
@@ -101,19 +104,34 @@ fn recv_impl(
 
     let mut cmsg = Vec::new();
 
+    let has_remote_addr = !addr.is_null();
     let mut remote_addr =
-        (!addr.is_null()).then(|| SocketAddrEx::Ip((Ipv4Addr::UNSPECIFIED, 0).into()));
+        has_remote_addr.then(|| SocketAddrEx::Ip((Ipv4Addr::UNSPECIFIED, 0).into()));
+    let mut remote_addr_is_set = false;
     let recv = socket.recv(
         &mut dst,
         RecvOptions {
             from: remote_addr.as_mut(),
+            from_set: if has_remote_addr {
+                Some(&mut remote_addr_is_set)
+            } else {
+                None
+            },
             flags: recv_flags,
             cmsg: Some(&mut cmsg),
         },
     )?;
 
     if let Some(remote_addr) = remote_addr {
-        remote_addr.write_to_user(addr, addrlen.get_as_mut()?)?;
+        // A zero return can be an empty datagram; only a UDP receive with no
+        // source address set is shutdown EOF.
+        let udp_eof_without_source =
+            recv == 0 && matches!(&socket.0, AxnetSocket::Udp(_)) && !remote_addr_is_set;
+        if udp_eof_without_source {
+            *addrlen.get_as_mut()? = 0;
+        } else {
+            remote_addr.write_to_user(addr, addrlen.get_as_mut()?)?;
+        }
     }
 
     if let Some(mut builder) = cmsg_builder {
