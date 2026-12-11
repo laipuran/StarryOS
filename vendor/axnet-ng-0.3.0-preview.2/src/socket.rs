@@ -114,6 +114,8 @@ pub struct SendOptions {
 pub struct RecvOptions<'a> {
     /// If set, the sender's address is written here.
     pub from: Option<&'a mut SocketAddrEx>,
+    /// If set, becomes true when this call supplies a sender address.
+    pub from_set: Option<&'a mut bool>,
     /// Receive flags.
     pub flags: RecvFlags,
     /// If set, ancillary control messages are appended here.
@@ -123,6 +125,7 @@ impl Debug for RecvOptions<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecvOptions")
             .field("from", &self.from)
+            .field("from_set", &self.from_set)
             .field("flags", &self.flags)
             .finish()
     }

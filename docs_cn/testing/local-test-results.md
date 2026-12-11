@@ -871,3 +871,9 @@ T-20261209-001：固定 Dev Container、QEMU 10.0.2、1 GiB、双核、`SNAPSHOT
 ## UNIX 抽象地址定向回归
 
 T-20261209-009：以默认分支 `2bd20aa9` 为基线，固定 Dev Container、QEMU 10.0.2、1 GiB、单核和 `SNAPSHOT=y`，LA/RV × musl/glibc 的 `unix_abstract_bind` 均通过，guest 状态均为 0。覆盖最后引用关闭和退出、并发绑定与重用、`CLONE_FILES`、`pidfd_getfd` 和 procfs。SCM_RIGHTS 并发压力通过，但不保证特定调度交错；QEMU 直接启动 ELF。
+
+## UDP 接收定向回归
+
+T-20261209-010：以默认分支 `29a4b31b` 为基线，固定 Dev Container、QEMU 10.0.2、1 GiB、单核和 `SNAPSHOT=y`，LA/RV × musl/glibc 的 UDP 合同各有 38 个预期 PASS 和唯一 guest END 0；LA/RV 双 libc 的 `unix_abstract_bind` 同样通过，guest 状态 0。QEMU 直接加载 ELF。Linux 对照确认重连前已入队报文保留；压力测试不能保证特定调度交错。
+
+历史 RV glibc epoll 间歇失败及 RV musl 一次启动超时未定位，后续通过不能推翻这些结果；精确来源 `0.0.0.0:0` 因 raw socket 注入返回 `EPERM` 未实测。

@@ -96,6 +96,11 @@ run arch:
     make "MEM={{memory}}" "SMP={{cpus}}" "QEMU_ARGS={{qemu_args}}" \
         "RUN_MODE=shell" "TEST_ONLY=" "SNAPSHOT={{snapshot}}" "$target"
 
+# Rebuild and run the UDP receive syscall regression in a private LTP image copy.
+udp-recv-contract arch libc:
+    @bash scripts/run-udp-recv-contract.sh "{{arch}}" "{{libc}}"
+
+
 # Run the complete suite, or serially rebuild and run each selected filter.
 # Filter examples: ltp:open10, ltp:musl:open10, basic_testcode.sh.
 test arch *filters:

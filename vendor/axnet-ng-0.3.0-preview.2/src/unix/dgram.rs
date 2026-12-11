@@ -245,6 +245,9 @@ impl TransportOps for DgramTransport {
             if let Some(from) = options.from.as_mut() {
                 **from = SocketAddrEx::Unix(sender);
             }
+            if let Some(from_set) = options.from_set.as_mut() {
+                **from_set = true;
+            }
             if let Some(dst) = options.cmsg.as_mut() {
                 dst.extend(cmsg);
             }

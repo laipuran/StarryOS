@@ -119,6 +119,7 @@ impl std::error::Error for RecvError {}
 #[derive(Debug)]
 pub struct Socket<'a> {
     endpoint: IpListenEndpoint,
+    remote_endpoint: Option<IpEndpoint>,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
@@ -134,6 +135,7 @@ impl<'a> Socket<'a> {
     pub fn new(rx_buffer: PacketBuffer<'a>, tx_buffer: PacketBuffer<'a>) -> Socket<'a> {
         Socket {
             endpoint: IpListenEndpoint::default(),
+            remote_endpoint: None,
             rx_buffer,
             tx_buffer,
             hop_limit: None,
@@ -142,6 +144,13 @@ impl<'a> Socket<'a> {
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
         }
+    }
+
+    /// Filter received datagrams by the connected peer endpoint.
+    ///
+    /// The caller must serialize this update with packet processing.
+    pub fn set_remote_endpoint(&mut self, endpoint: Option<IpEndpoint>) {
+        self.remote_endpoint = endpoint;
     }
 
     /// Register a waker for receive operations.
@@ -240,8 +249,9 @@ impl<'a> Socket<'a> {
 
     /// Close the socket.
     pub fn close(&mut self) {
-        // Clear the bound endpoint of the socket.
+        // Clear the bound endpoint and the peer from the previous connection.
         self.endpoint = IpListenEndpoint::default();
+        self.remote_endpoint = None;
 
         // Reset the RX and TX buffers of the socket.
         self.tx_buffer.reset();
@@ -502,12 +512,19 @@ impl<'a> Socket<'a> {
     ) {
         debug_assert!(self.accepts(cx, ip_repr, repr));
 
-        let size = payload.len();
-
         let remote_endpoint = IpEndpoint {
             addr: ip_repr.src_addr(),
             port: repr.src_port,
         };
+
+        if self.remote_endpoint.as_ref().is_some_and(|expected| {
+            (!expected.addr.is_unspecified() && expected.addr != remote_endpoint.addr)
+                || (expected.port != 0 && expected.port != remote_endpoint.port)
+        }) {
+            return;
+        }
+
+        let size = payload.len();
 
         net_trace!(
             "udp:{}:{}: receiving {} octets",
@@ -1087,5 +1104,33 @@ mod test {
         assert!(socket.is_open());
         socket.close();
         assert!(!socket.is_open());
+    }
+
+    #[test]
+    fn test_close_clears_remote_peer_before_rebind() {
+        let mut socket = socket(buffer(1), buffer(0));
+        assert_eq!(socket.bind(LOCAL_PORT), Ok(()));
+        socket.set_remote_endpoint(Some(REMOTE_END));
+        socket.close();
+        assert_eq!(socket.bind(LOCAL_PORT), Ok(()));
+
+        let other_ip_repr = IpReprIpvX(IpvXRepr {
+            src_addr: OTHER_ADDR,
+            dst_addr: LOCAL_ADDR,
+            next_header: IpProtocol::Udp,
+            payload_len: 8 + PAYLOAD.len(),
+            hop_limit: 64,
+        });
+        let (mut iface, _, _) = setup(Medium::Ip);
+        let cx = iface.context();
+        socket.process(
+            cx,
+            PacketMeta::default(),
+            &other_ip_repr,
+            &REMOTE_UDP_REPR,
+            PAYLOAD,
+        );
+
+        assert_eq!(socket.recv().map(|(payload, _)| payload), Ok(PAYLOAD));
     }
 }
