@@ -696,6 +696,8 @@
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
+| `recv01` / `recvfrom01` / `sendto01` | 分别 3 通过 2 失败、3 通过 4 失败、4 通过 6 失败 | 分别 3 通过 2 失败、3 通过 4 失败、4 通过 6 失败 | 基线三个用例均在 TCP connect `0.0.0.0` 时 TBROK；按绑定源或默认 loopback 规范化后继续执行，后续 flags、地址参数与错误码断言仍失败。双 libc、LTP 20240524，固定容器、单核 1 GiB、快照。 |
+| `connect01` / `connect02` / `bind01` | 7 通过 / 最终候选未复测 / 7 通过 | 7 通过 / 最终候选未复测 / 7 通过 | `connect02` 在上一版候选因 IPv6 socket 不支持而 TCONF，最终候选未复测。 |
 | `clock_getres01` | 44 通过、0 失败 | 修复前 40 通过、4 失败；修复后 44 通过、0 失败 | 2026-12-06 固定 Dev Container、QEMU 10.0.2、1 GiB、单核、`-snapshot` 定向复测。非法时钟 ID 返回 `EINVAL`，包括结果指针为空的变体。 |
 | `clock_gettime02` | 10 通过、0 失败 | 修复前 8 通过、2 失败；修复后 10 通过、0 失败 | 非法时钟 ID 返回 `EINVAL`；已支持时钟的无效输出地址仍返回 `EFAULT`。 |
 | `clock_nanosleep01` | 12 通过、0 失败、2 跳过 | 修复前 11 通过、1 失败、2 跳过；修复后 12 通过、0 失败、2 跳过 | 线程 CPU 时钟返回 `EOPNOTSUPP`。两个 libc 包装层坏指针子项仍为 `TCONF`，直调 syscall 的坏指针断言通过。 |
@@ -754,6 +756,9 @@
 
 | 测试点 | RV 状态 | LA 状态 | 日志/说明 |
 | --- | --- | --- | --- |
+| `recv01` / `recvfrom01` / `sendto01` | 分别 3 通过 2 失败、3 通过 4 失败、4 通过 6 失败 | 分别 3 通过 2 失败、3 通过 4 失败、4 通过 6 失败 | 基线三个用例均在 TCP connect `0.0.0.0` 时 TBROK；按绑定源或默认 loopback 规范化后继续执行，后续 flags、地址参数与错误码断言仍失败。环境及覆盖同 glibc 表。 |
+| TCP `0.0.0.0` 连接探针 | 六个场景的客户端结果符合本机 Linux 对照 | 六个场景的客户端结果符合本机 Linux 对照 | RV/LA musl：逐行核对未绑定、通配符、loopback 和 QEMU 网卡源地址的目标选择，以及端口 0、未监听的 `ECONNREFUSED`；未验证服务端 accept、数据往返、glibc 探针及其他地址。 |
+| `connect01` / `connect02` / `bind01` | 7 通过 / 最终候选未复测 / 7 通过 | 7 通过 / 最终候选未复测 / 7 通过 | `connect02` 在上一版候选因 IPv6 socket 不支持而 TCONF，最终候选未复测。 |
 | `clock_getres01` | 44 通过、0 失败 | 修复前 40 通过、4 失败；修复后 44 通过、0 失败 | 与 glibc 同轮同配置。合法时钟仍可读取分辨率，非法 ID 返回 `EINVAL`。 |
 | `clock_gettime02` | 10 通过、0 失败 | 修复前 8 通过、2 失败；修复后 10 通过、0 失败 | 非法 ID 和有效 ID 配坏指针分别返回 `EINVAL` 和 `EFAULT`。 |
 | `clock_nanosleep01` | 12 通过、0 失败、2 跳过 | 修复前 11 通过、1 失败、2 跳过；修复后 12 通过、0 失败、2 跳过 | 同轮确认 `EOPNOTSUPP`、`EINTR`、直调 syscall 的 `EFAULT`。另外两个 libc 包装层坏指针子项仍为 `TCONF`。 |
