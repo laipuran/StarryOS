@@ -1,6 +1,6 @@
 use alloc::vec;
 use core::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::atomic::{AtomicBool, Ordering},
     task::Context,
 };
@@ -250,7 +250,7 @@ impl SocketOps for TcpSocket {
     }
 
     fn connect(&self, remote_addr: SocketAddrEx) -> AxResult {
-        let remote_addr = remote_addr.into_ip()?;
+        let mut remote_addr = remote_addr.into_ip()?;
         self.state
             .lock(State::Idle)
             .map_err(|state| {
@@ -264,9 +264,18 @@ impl SocketOps for TcpSocket {
             .transit(State::Connecting, || {
                 // TODO: check remote addr unreachable
                 // let (bound_endpoint, remote_endpoint) = self.get_endpoint_pair(remote_addr)?;
-                let remote_endpoint = IpEndpoint::from(remote_addr);
                 let mut bound_endpoint =
                     self.with_smol_socket(|socket| socket.get_bound_endpoint());
+                if let SocketAddr::V4(addr) = &mut remote_addr {
+                    if addr.ip().is_unspecified() {
+                        let target = match bound_endpoint.addr.map(IpAddr::from) {
+                            Some(IpAddr::V4(source)) => source,
+                            _ => Ipv4Addr::LOCALHOST,
+                        };
+                        addr.set_ip(target);
+                    }
+                }
+                let remote_endpoint = IpEndpoint::from(remote_addr);
                 let mut service = get_service();
                 if bound_endpoint.addr.is_none() {
                     bound_endpoint.addr = Some(service.get_source_address(&remote_endpoint.addr));
