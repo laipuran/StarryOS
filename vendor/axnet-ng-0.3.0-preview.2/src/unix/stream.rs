@@ -88,6 +88,7 @@ struct ConnRequest {
 pub struct StreamTransport {
     channel: Mutex<Option<Channel>>,
     conn_rx: Mutex<Option<(async_channel::Receiver<ConnRequest>, Arc<PollSet>)>>,
+    local_addr: Mutex<UnixSocketAddr>,
     poll_state: PollSet,
     general: GeneralOptions,
     pid: u32,
@@ -104,6 +105,7 @@ impl StreamTransport {
         StreamTransport {
             channel: Mutex::new(channel),
             conn_rx: Mutex::new(None),
+            local_addr: Mutex::new(UnixSocketAddr::Unnamed),
             poll_state: PollSet::new(),
             general: GeneralOptions::default(),
             pid,
@@ -163,7 +165,7 @@ impl Configurable for StreamTransport {
 }
 #[async_trait]
 impl TransportOps for StreamTransport {
-    fn bind(&self, slot: &super::BindSlot, _local_addr: &UnixSocketAddr) -> AxResult<()> {
+    fn bind(&self, slot: &super::BindSlot, local_addr: &UnixSocketAddr) -> AxResult<()> {
         let mut slot = slot.stream.lock();
         if slot.is_some() {
             return Err(AxError::AddrInUse);
@@ -180,6 +182,7 @@ impl TransportOps for StreamTransport {
             pid: self.pid,
         });
         *guard = Some((rx, poll));
+        *self.local_addr.lock() = local_addr.clone();
         self.poll_state.wake();
         Ok(())
     }
@@ -335,5 +338,7 @@ impl Drop for StreamTransport {
         if let Some(chan) = self.channel.lock().as_ref() {
             chan.poll_update.wake();
         }
+        let local_addr = self.local_addr.lock().clone();
+        super::release_abstract_stream(&local_addr);
     }
 }

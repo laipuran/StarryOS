@@ -867,3 +867,7 @@
 ## 管道原子性定向回归
 
 T-20261209-001：固定 Dev Container、QEMU 10.0.2、1 GiB、双核、`SNAPSHOT=y`，LA/RV musl 管道探针均通过非阻塞短写、并发写、扩容、读端关闭及 guest 状态检查；Linux 对照通过。两架构直接启动 ELF，构建目录无裸 `.bin`。阻塞写和扩容唤醒用例不能证明写者已注册内核等待队列；平台 `test_pipe` 评分差异的根因仍未确认。
+
+## UNIX 抽象地址定向回归
+
+T-20261209-009：以默认分支 `2bd20aa9` 为基线，固定 Dev Container、QEMU 10.0.2、1 GiB、单核和 `SNAPSHOT=y`，LA/RV × musl/glibc 的 `unix_abstract_bind` 均通过，guest 状态均为 0。覆盖最后引用关闭和退出、并发绑定与重用、`CLONE_FILES`、`pidfd_getfd` 和 procfs。SCM_RIGHTS 并发压力通过，但不保证特定调度交错；QEMU 直接启动 ELF。

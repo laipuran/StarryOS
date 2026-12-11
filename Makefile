@@ -83,7 +83,7 @@ test-kernel-path-la:
 # Build into isolated per-mode/per-filter directories so local runs and tests
 # never replace the evaluator artifacts produced by make all.
 contest-run-rv: contest-build-rv
-	@MEM="$(MEM)" SMP="$(SMP)" CI_TEST="$(CI_TEST)" QEMU_ARGS="$(QEMU_ARGS)" TEST_ONLY="$(TEST_ONLY)" bash scripts/run-contest.sh rv "$(RUN_DIR)/rv/app/starryos_riscv64-qemu-virt.elf" "$(TEST_IMAGE)" "$(SNAPSHOT)"
+	@MEM="$(MEM)" SMP="$(SMP)" CI_TEST="$(CI_TEST)" QEMU_ARGS="$(QEMU_ARGS)" TEST_ONLY="$(TEST_ONLY)" RUN_MODE="$(RUN_MODE)" bash scripts/run-contest.sh rv "$(RUN_DIR)/rv/app/starryos_riscv64-qemu-virt.elf" "$(TEST_IMAGE)" "$(SNAPSHOT)"
 
 contest-build-rv: $(AXCONFIG_GEN)
 	@$(MAKE) -C make ARCH=riscv64 APP=$(CURDIR) APP_NAME=starryos OUT_CONFIG=$(RUN_DIR)/rv/axconfig.toml OUT_DIR=$(RUN_DIR)/rv/app TARGET_DIR=$(RUN_DIR)/rv/cargo-target MEM=$(MEM) SMP=$(SMP) BUS=mmio ELF_ONLY=y RUN_MODE="$(RUN_MODE)" TEST_ONLY="$(TEST_ONLY)" build

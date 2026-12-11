@@ -183,13 +183,15 @@ impl SimpleDirOps for ThreadFdDir {
         let Some(task) = self.task.upgrade() else {
             return Box::new(iter::empty());
         };
-        let ids = task
-            .as_thread()
-            .fd_table()
-            .read()
-            .ids()
-            .map(|id| Cow::Owned(id.to_string()))
-            .collect::<Vec<_>>();
+        let Some(ids) = task.as_thread().with_fd_table(|fd_table| {
+            fd_table
+                .read()
+                .ids()
+                .map(|id| Cow::Owned(id.to_string()))
+                .collect::<Vec<_>>()
+        }) else {
+            return Box::new(iter::empty());
+        };
         Box::new(ids.into_iter())
     }
 
@@ -199,13 +201,14 @@ impl SimpleDirOps for ThreadFdDir {
         let fd = name.parse::<u32>().map_err(|_| VfsError::NotFound)?;
         let path = task
             .as_thread()
-            .fd_table()
-            .read()
-            .get(fd as _)
-            .ok_or(VfsError::NotFound)?
-            .inner
-            .path()
-            .into_owned();
+            .with_fd_table(|fd_table| {
+                fd_table
+                    .read()
+                    .get(fd as _)
+                    .map(|fd| fd.inner.path().into_owned())
+            })
+            .flatten()
+            .ok_or(VfsError::NotFound)?;
         Ok(SimpleFile::new(fs, NodeType::Symlink, move || Ok(path.clone())).into())
     }
 

@@ -241,6 +241,9 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         axtask::yield_now();
     }
 
+    // Release this task's descriptors before making process exit visible to waiters.
+    drop(thr.take_fd_table());
+
     let process = &thr.proc_data.proc;
     if process.exit_thread(thr.tid(), exit_code) {
         crate::file::locks::release_process_locks(process.pid());

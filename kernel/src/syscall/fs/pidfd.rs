@@ -45,12 +45,15 @@ pub fn sys_pidfd_getfd(pidfd: i32, target_fd: i32, flags: u32) -> AxResult<isize
     let task = pidfd.target_task()?;
     let file = task
         .as_thread()
-        .fd_table()
-        .read()
-        .get(target_fd as usize)
-        .map(|fd| fd.inner.clone())
+        .with_fd_table(|fd_table| {
+            fd_table
+                .read()
+                .get(target_fd as usize)
+                .map(|fd| fd.inner.clone())
+        })
+        .ok_or(AxError::NoSuchProcess)?
         .ok_or(AxError::BadFileDescriptor)?;
-    add_file_like(file, true).map(|fd| fd as isize)
+    add_file_like(file, true).map(|fd| fd as _)
 }
 
 pub fn sys_pidfd_send_signal(
