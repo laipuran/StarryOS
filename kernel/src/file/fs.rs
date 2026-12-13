@@ -56,6 +56,13 @@ impl ResolveAtResult {
         }
     }
 
+    pub fn location(&self) -> Option<&Location> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Other(_) => None,
+        }
+    }
+
     pub fn stat(&self) -> AxResult<Kstat> {
         match self {
             Self::File(file) => file.metadata().map(|it| metadata_to_kstat(&it)),

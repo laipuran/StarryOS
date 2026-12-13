@@ -213,6 +213,18 @@ pub fn sys_openat(
             && let Some(loc) = existing.or_else(|| fs.resolve(path.as_str()).ok())
         {
             let access_mode = flags as u32 & O_ACCMODE;
+            if loc.is_read_only()
+                && (access_mode != O_RDONLY || flags as u32 & O_TRUNC != 0)
+                && !matches!(
+                    loc.node_type(),
+                    NodeType::Fifo
+                        | NodeType::CharacterDevice
+                        | NodeType::BlockDevice
+                        | NodeType::Socket
+                )
+            {
+                return Err(AxError::ReadOnlyFilesystem);
+            }
             check_open_permissions(
                 &loc.metadata()?,
                 uid,
