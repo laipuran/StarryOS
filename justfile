@@ -102,6 +102,7 @@ udp-recv-contract arch libc:
 
 
 # Run the complete suite, or serially rebuild and run each selected filter.
+# Each selected filter is bounded by TEST_TIMEOUT seconds (default 1800).
 # Filter examples: ltp:open10, ltp:musl:open10, basic_testcode.sh.
 test arch *filters:
     #!/usr/bin/env bash
@@ -120,8 +121,17 @@ test arch *filters:
         fi
     done
     run_test() {
-        make "MEM={{memory}}" "SMP={{cpus}}" "QEMU_ARGS={{qemu_args}}" \
-            "RUN_MODE=test" "TEST_ONLY=$1" "SNAPSHOT={{snapshot}}" "$target"
+        local filter=$1
+        local -a command=(
+            make "MEM={{memory}}" "SMP={{cpus}}" "QEMU_ARGS={{qemu_args}}"
+            "RUN_MODE=test" "TEST_ONLY=$filter" "SNAPSHOT={{snapshot}}" "$target"
+        )
+        if [[ -n "$filter" ]]; then
+            timeout --signal=TERM --kill-after=10s "{{test_timeout}}s" \
+                "${command[@]}"
+        else
+            "${command[@]}"
+        fi
     }
     if [[ "$#" -eq 0 ]]; then
         run_test ""

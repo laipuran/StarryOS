@@ -55,6 +55,10 @@ RV 原全量未运行到 UnixBench glibc 和集成 LTP；LA 未完成覆盖主�
 
 ### RV
 
+`b5667e9` 本地定向重放中，双 libc 的 busybox 各有 55 条 success 标记、cyclictest 四项报告 success、iozone 各有 20 项正吞吐、iperf 六项均有正吞吐、libcbench 各有 27 项正计时，Lua 各 9/9；平台同轮的部分零分未在本地复现。平台原始串口、实际 ELF 和部署评分器仍是未确认的解释边界，不能将本地结果当作平台得分。
+
+`9d0c9ff9` 的 RV LTP 顺序对照中，musl 优先轮只得到 musl 原始分 286，glibc 优先轮只得到 glibc 原始分 314；约 30 分钟观察窗口中均未进入第二 libc，两轮宿主负载未完全对齐。该对照不证明平台限时，也不能据此认为换序后两组都会运行。
+
 `libctest` 中 musl 未见 `FAIL` 标记；glibc 记录 45 次失败执行、涉及 24 个不同样例：
 
 | 排查方向 | 失败样例与日志线索 |

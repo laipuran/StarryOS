@@ -2,6 +2,8 @@
 
 来源：[希冀平台赛题页面](https://course.educg.net//pages/contest/contest_submit.jsp?contestID=z0ZUSt-KKQQ&my=false&contestCID=0#contestSubAn)，2026-12-02 核对。
 
+赛题页面直接打开可能为空白；遇到空白时，从 [赛事入口](https://os.educg.net/) 进入比赛后再打开赛题页面。
+
 ## 提交说明
 
 本次大赛允许使用 C/C++ 或 Rust 语言开发操作系统内核，使用希冀平台内置 GitLab 提交代码。可以直接使用队伍账号和密码登录 GitLab；其他成员则需要在 <https://course.educg.net/sv2/indexexp/contest/index.jsp> 注册账号。登录 GitLab 后，需要使用队伍账号创建项目，并把队员加入项目成员。项目名称建议：`OSKernel2026-X`，项目描述：队伍 ID、队伍名称、学校名称。
