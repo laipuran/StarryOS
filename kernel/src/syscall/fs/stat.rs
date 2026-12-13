@@ -2,11 +2,12 @@ use core::ffi::{c_char, c_int};
 
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
-use axfs_ng_vfs::{Location, path::MAX_NAME_LEN};
+use axfs_ng_vfs::{Location, NodeType, path::MAX_NAME_LEN};
 use axtask::current;
 use linux_raw_sys::general::{
     __kernel_fsid_t, AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE,
-    AT_SYMLINK_NOFOLLOW, PIPEFS_MAGIC, R_OK, STATX__RESERVED, W_OK, X_OK, stat, statfs, statx,
+    AT_SYMLINK_NOFOLLOW, MS_RDONLY, PIPEFS_MAGIC, R_OK, STATX__RESERVED, W_OK, X_OK, stat, statfs,
+    statx,
 };
 use memory_addr::PAGE_SIZE_4K;
 use starry_vm::{VmMutPtr, VmPtr};
@@ -143,6 +144,16 @@ pub fn sys_faccessat2(dirfd: c_int, path: *const c_char, mode: u32, flags: u32) 
     let mut check_search =
         |directory: &Location| check_directory_search(directory, uid, gid, &groups);
     let file = resolve_at_with_check(dirfd, path.as_deref(), flags, &mut check_search)?;
+    if mode & W_OK != 0
+        && let Some(loc) = file.location()
+        && loc.is_read_only()
+        && !matches!(
+            loc.node_type(),
+            NodeType::Fifo | NodeType::CharacterDevice | NodeType::BlockDevice | NodeType::Socket
+        )
+    {
+        return Err(AxError::ReadOnlyFilesystem);
+    }
     let stat = file.stat()?;
     check_access_mode(
         stat.mode as u16,
@@ -224,6 +235,9 @@ fn statfs(loc: &Location) -> AxResult<statfs> {
     result.f_namelen = stat.name_length as _;
     result.f_frsize = stat.fragment_size as _;
     result.f_flags = stat.mount_flags as _;
+    if loc.is_read_only() {
+        result.f_flags |= MS_RDONLY as i64;
+    }
     Ok(result)
 }
 

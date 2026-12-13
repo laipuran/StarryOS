@@ -127,6 +127,9 @@ pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> AxResult<isize> {
     {
         return Err(AxError::InvalidInput);
     }
+    if file.location().is_read_only() {
+        return Err(AxError::ReadOnlyFilesystem);
+    }
     file.access(FileFlags::WRITE)?.set_len(length as _)?;
     Ok(0)
 }

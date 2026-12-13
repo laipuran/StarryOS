@@ -4,7 +4,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use hashbrown::HashMap;
 
@@ -39,6 +39,7 @@ struct Superblock {
     root: DirEntry,
     source: String,
     device: u64,
+    read_only: AtomicBool,
 }
 
 impl Drop for Superblock {
@@ -74,6 +75,7 @@ impl Mountpoint {
                 root: root.clone(),
                 source: fs.name().into(),
                 device,
+                read_only: AtomicBool::new(false),
             }),
             root,
             attachment: None,
@@ -131,6 +133,16 @@ impl Mountpoint {
 
     pub fn source(&self) -> &str {
         &self.superblock.source
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.superblock.read_only.load(Ordering::Acquire)
+    }
+
+    pub fn set_read_only(&self, read_only: bool) {
+        self.superblock
+            .read_only
+            .store(read_only, Ordering::Release);
     }
 
     pub(super) fn child(&self, entry: &DirEntry) -> Option<Arc<Self>> {
@@ -241,6 +253,16 @@ impl Location {
 
     /// Mounts a new filesystem with the source name reported in the mount table.
     pub fn mount_with_source(&self, fs: &Filesystem, source: &str) -> VfsResult<Arc<Mountpoint>> {
+        self.mount_with_options(fs, source, false)
+    }
+
+    /// Mounts a new filesystem with explicit source name and read-only flag.
+    pub fn mount_with_options(
+        &self,
+        fs: &Filesystem,
+        source: &str,
+        read_only: bool,
+    ) -> VfsResult<Arc<Mountpoint>> {
         self.check_is_dir()?;
         let root = fs.root_dir();
         self.attach(
@@ -249,6 +271,7 @@ impl Location {
                 root,
                 source: source.into(),
                 device: next_id(),
+                read_only: AtomicBool::new(read_only),
             }),
             None,
         )

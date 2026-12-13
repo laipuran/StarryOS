@@ -25,8 +25,6 @@ impl Location {
 
     pub fn filesystem(&self) -> &dyn FilesystemOps;
 
-    pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
-
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> VfsResult<u64>;
 
@@ -81,6 +79,17 @@ impl Location {
             return Some(self.wrap(self.entry.parent().unwrap()));
         }
         self.mountpoint.location()?.parent()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.mountpoint.is_read_only()
+    }
+
+    pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        if self.is_read_only() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        self.entry.update_metadata(update)
     }
 
     pub fn is_root(&self) -> bool {
@@ -150,6 +159,9 @@ impl Location {
         node_type: NodeType,
         permission: NodePermission,
     ) -> VfsResult<Self> {
+        if self.is_read_only() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
         self.entry
             .as_dir()?
             .create(name, node_type, permission)
@@ -160,6 +172,9 @@ impl Location {
         if !Arc::ptr_eq(&self.mountpoint, &node.mountpoint) {
             return Err(VfsError::CrossesDevices);
         }
+        if self.is_read_only() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
         self.entry
             .as_dir()?
             .link(name, &node.entry)
@@ -169,6 +184,9 @@ impl Location {
     pub fn rename(&self, src_name: &str, dst_dir: &Self, dst_name: &str) -> VfsResult<()> {
         if !Arc::ptr_eq(&self.mountpoint, &dst_dir.mountpoint) {
             return Err(VfsError::CrossesDevices);
+        }
+        if self.is_read_only() || dst_dir.is_read_only() {
+            return Err(VfsError::ReadOnlyFilesystem);
         }
         let src = self.entry.as_dir()?.lookup(src_name)?;
         if src.is_ancestor_of(&dst_dir.entry)? {
@@ -189,6 +207,9 @@ impl Location {
     }
 
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
+        if self.is_read_only() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
         let dir = self.entry.as_dir()?;
         if self.backing_tree_busy(&dir.lookup(name)?) {
             return Err(VfsError::ResourceBusy);
@@ -197,9 +218,15 @@ impl Location {
     }
 
     pub fn open_file(&self, name: &str, options: &OpenOptions) -> VfsResult<Location> {
-        self.entry
-            .as_dir()?
-            .open_file(name, options)
+        let dir = self.entry.as_dir()?;
+        if self.is_read_only() && (options.create || options.create_new) {
+            match dir.lookup(name) {
+                Ok(_) if options.create_new => return Err(VfsError::AlreadyExists),
+                Ok(_) => {}
+                Err(_) => return Err(VfsError::ReadOnlyFilesystem),
+            }
+        }
+        dir.open_file(name, options)
             .map(|entry| self.wrap(entry).resolve_mountpoint())
     }
 

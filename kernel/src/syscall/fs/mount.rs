@@ -4,8 +4,10 @@ use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
 use axfs_ng_vfs::MountPropagation;
 use linux_raw_sys::general::{
-    MS_BIND, MS_PRIVATE, MS_REC, MS_SHARED, MS_SILENT, MS_SLAVE, MS_UNBINDABLE,
+    MS_BIND, MS_PRIVATE, MS_RDONLY, MS_REC, MS_REMOUNT, MS_SHARED, MS_SILENT, MS_SLAVE,
+    MS_UNBINDABLE,
 };
+use starry_vm::VmPtr;
 
 use crate::{mm::vm_load_string, pseudofs::MemoryFs};
 
@@ -22,19 +24,32 @@ pub fn sys_mount(
         return mount_view(source, target, flags, propagation);
     }
 
-    let source = vm_load_string(source)?;
+    if flags & MS_REMOUNT != 0 {
+        let target = vm_load_string(target)?;
+        let target = FS_CONTEXT.lock().resolve(target)?;
+        if !target.is_root_of_mount() {
+            return Err(AxError::InvalidInput);
+        }
+        target.mountpoint().set_read_only(flags & MS_RDONLY != 0);
+        return Ok(0);
+    }
+
+    let source = source.nullable().map(vm_load_string).transpose()?;
     let target = vm_load_string(target)?;
     let fs_type = vm_load_string(fs_type)?;
     debug!("sys_mount <= source: {source:?}, target: {target:?}, fs_type: {fs_type:?}");
 
-    let fs = match fs_type.as_str() {
-        "tmpfs" => MemoryFs::new(),
-        "vfat" => crate::pseudofs::dev::vfat_filesystem(&source)?,
+    let (fs, source_name) = match fs_type.as_str() {
+        "tmpfs" => (MemoryFs::new(), source.unwrap_or_else(|| "none".into())),
+        "vfat" => {
+            let source = source.ok_or(AxError::BadAddress)?;
+            (crate::pseudofs::dev::vfat_filesystem(&source)?, source)
+        }
         _ => return Err(AxError::NoSuchDevice),
     };
 
     let target = FS_CONTEXT.lock().resolve(target)?;
-    target.mount(&fs)?;
+    target.mount_with_options(&fs, &source_name, flags & MS_RDONLY != 0)?;
 
     Ok(0)
 }
