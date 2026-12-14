@@ -50,12 +50,41 @@ use crate::auxv::{AuxEntry, AuxType};
 ///
 /// The detailed format is described in <https://articles.manugarg.com/aboutelfauxiliaryvectors.html>
 pub fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp: usize) -> Vec<u8> {
+    let execfn = args.first().map(String::as_str).unwrap_or("");
+    app_stack_region_with_execfn(args, envs, auxv, execfn, sp)
+}
+
+/// Generate an initial stack frame with the executable path for `AT_EXECFN`.
+///
+/// Unlike `argv[0]`, the executable path is present even when the argument
+/// vector is empty.
+pub fn app_stack_region_with_execfn(
+    args: &[String],
+    envs: &[String],
+    auxv: &[AuxEntry],
+    execfn: &str,
+    sp: usize,
+) -> Vec<u8> {
     let mut data = VecDeque::new();
     let mut push = |src: &[u8]| -> usize {
         data.extend(src.iter().cloned());
         data.rotate_right(src.len());
         sp - data.len()
     };
+
+    let mut has_random = false;
+    let mut has_execfn = false;
+    for entry in auxv.iter() {
+        if entry.get_type() == AuxType::RANDOM {
+            has_random = true;
+        }
+        if entry.get_type() == AuxType::EXECFN {
+            has_execfn = true;
+        }
+        if has_random && has_execfn {
+            break;
+        }
+    }
 
     // define a random string with 16 bytes
     let random_str_pos = push("0123456789abcdef".as_bytes());
@@ -74,6 +103,19 @@ pub fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp:
             push(arg.as_bytes())
         })
         .collect();
+    let execfn_pos = if has_execfn {
+        None
+    } else {
+        Some(
+            args.first()
+                .filter(|arg| arg.as_str() == execfn)
+                .map(|_| argv_slice[0])
+                .unwrap_or_else(|| {
+                    push(b"\0");
+                    push(execfn.as_bytes())
+                }),
+        )
+    };
     let padding_null = "\0".repeat(8);
     let sp = push(padding_null.as_bytes());
 
@@ -94,25 +136,12 @@ pub fn app_stack_region(args: &[String], envs: &[String], auxv: &[AuxEntry], sp:
     }
 
     // Push auxiliary vectors
-    let mut has_random = false;
-    let mut has_execfn = false;
-    for entry in auxv.iter() {
-        if entry.get_type() == AuxType::RANDOM {
-            has_random = true;
-        }
-        if entry.get_type() == AuxType::EXECFN {
-            has_execfn = true;
-        }
-        if has_random && has_execfn {
-            break;
-        }
-    }
     push(auxv.as_bytes());
     if !has_random {
         push(AuxEntry::new(AuxType::RANDOM, random_str_pos).as_bytes());
     }
-    if !has_execfn {
-        push(AuxEntry::new(AuxType::EXECFN, argv_slice[0]).as_bytes());
+    if let Some(execfn_pos) = execfn_pos {
+        push(AuxEntry::new(AuxType::EXECFN, execfn_pos).as_bytes());
     }
 
     // Push the argv and envp pointers
