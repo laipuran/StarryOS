@@ -110,6 +110,9 @@ impl CloneArgs {
         if flags.contains(CloneFlags::SIGHAND) && !flags.contains(CloneFlags::VM) {
             return Err(AxError::InvalidInput);
         }
+        if flags.contains(CloneFlags::FS | CloneFlags::NEWNS) {
+            return Err(AxError::InvalidInput);
+        }
         if flags.contains(CloneFlags::VFORK | CloneFlags::THREAD) {
             return Err(AxError::InvalidInput);
         }
@@ -156,7 +159,8 @@ impl CloneArgs {
         );
 
         let exit_signal = if exit_signal > 0 {
-            Some(Signo::from_repr(exit_signal as u8).ok_or(AxError::InvalidInput)?)
+            let signo = u8::try_from(exit_signal).map_err(|_| AxError::InvalidInput)?;
+            Some(Signo::from_repr(signo).ok_or(AxError::InvalidInput)?)
         } else {
             None
         };
@@ -197,7 +201,7 @@ impl CloneArgs {
             } else {
                 old_proc_data.proc.clone()
             }
-            .fork(tid);
+            .prepare_fork(tid);
 
             let aspace = if flags.contains(CloneFlags::VM) {
                 old_proc_data.aspace.clone()
@@ -248,8 +252,6 @@ impl CloneArgs {
             proc_data
         };
 
-        new_proc_data.proc.add_thread(tid);
-
         let files = parent_thread.fd_table();
         let files = if flags.contains(CloneFlags::FILES) {
             files
@@ -260,7 +262,7 @@ impl CloneArgs {
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
         }
-        if flags.contains(CloneFlags::PIDFD) && pidfd != 0 {
+        if flags.contains(CloneFlags::PIDFD) {
             let pidfd_obj = if flags.contains(CloneFlags::THREAD) {
                 PidFd::new_thread(tid, &thr)
             } else {
@@ -271,6 +273,11 @@ impl CloneArgs {
                 let _ = close_file_like(fd);
                 return Err(err.into());
             }
+        }
+        // A failed pidfd write must not leave a child that wait can never reap.
+        new_proc_data.proc.add_thread(tid);
+        if !flags.contains(CloneFlags::THREAD) {
+            new_proc_data.proc.publish_fork();
         }
         *new_task.task_ext_mut() = Some(AxTaskExt::from_impl(thr));
 
