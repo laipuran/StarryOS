@@ -1,9 +1,8 @@
-use core::mem::{self, MaybeUninit};
-
-use axerrno::{AxError, AxResult};
+use axerrno::{AxError, AxResult, LinuxError};
 use axhal::uspace::UserContext;
 use bytemuck::AnyBitPattern;
-use starry_vm::vm_read_slice;
+use memory_addr::PAGE_SIZE_4K;
+use starry_vm::vm_load;
 
 use super::clone::{CloneArgs, CloneFlags};
 
@@ -46,15 +45,13 @@ impl TryFrom<Clone3Args> for CloneArgs {
             return Err(AxError::InvalidInput);
         }
 
-        let stack = if args.stack > 0 {
-            if args.stack_size > 0 {
-                (args.stack + args.stack_size) as usize
-            } else {
-                args.stack as usize
-            }
-        } else {
-            0
-        };
+        if (args.stack == 0) != (args.stack_size == 0) {
+            return Err(AxError::InvalidInput);
+        }
+        let stack = args
+            .stack
+            .checked_add(args.stack_size)
+            .ok_or(AxError::InvalidInput)? as usize;
 
         Ok(CloneArgs {
             flags,
@@ -76,16 +73,17 @@ pub fn sys_clone3(uctx: &UserContext, args: *const u8, size: usize) -> AxResult<
         return Err(AxError::InvalidInput);
     }
 
-    if size > core::mem::size_of::<Clone3Args>() {
-        debug!("sys_clone3: size {size} larger than expected, using known fields only");
+    if size > PAGE_SIZE_4K {
+        return Err(LinuxError::E2BIG.into());
     }
 
-    let mut buffer = [0u8; core::mem::size_of::<Clone3Args>()];
-    // SAFETY: MaybeUninit<T> is compatible with T, and we're filling in the
-    // buffer with bytes read from the user
-    vm_read_slice(args, unsafe {
-        mem::transmute::<&mut [u8], &mut [MaybeUninit<u8>]>(&mut buffer[..size])
-    })?;
+    // Older callers omit trailing fields; newer callers must leave unknown fields zero.
+    let known_size = size_of::<Clone3Args>();
+    let mut buffer = vm_load(args, size)?;
+    if size > known_size && buffer[known_size..].iter().any(|&byte| byte != 0) {
+        return Err(LinuxError::E2BIG.into());
+    }
+    buffer.resize(known_size, 0);
     let clone3_args: Clone3Args =
         bytemuck::try_pod_read_unaligned(&buffer).map_err(|_| AxError::InvalidInput)?;
 

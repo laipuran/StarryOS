@@ -277,11 +277,8 @@ impl Process {
             group: SpinNoIrq::new(group.clone()),
         });
 
-        group.processes.lock().insert(pid, &process);
-
-        if let Some(parent) = parent {
-            parent.children.lock().insert(pid, process.clone());
-        } else {
+        if parent.is_none() {
+            group.processes.lock().insert(pid, &process);
             INIT_PROC.init_once(process.clone());
         }
 
@@ -298,7 +295,30 @@ impl Process {
 
     /// Creates a child [`Process`].
     pub fn fork(self: &Arc<Process>, pid: Pid) -> Arc<Process> {
+        let child = self.prepare_fork(pid);
+        child.publish_fork();
+        child
+    }
+
+    /// Prepares a child that can be dropped if setup fails before publication.
+    pub fn prepare_fork(self: &Arc<Process>, pid: Pid) -> Arc<Process> {
         Self::new(pid, Some(self.clone()))
+    }
+
+    /// Makes a prepared child visible to group members and parent waiters.
+    pub fn publish_fork(self: &Arc<Process>) {
+        self.group().processes.lock().insert(self.pid, self);
+        if let Some(parent) = self.parent() {
+            let mut children = parent.children.lock();
+            if !parent.is_zombie() {
+                children.insert(self.pid, self.clone());
+                return;
+            }
+        }
+        // A CLONE_PARENT target can exit during setup.
+        let reaper = init_proc();
+        *self.parent.lock() = Arc::downgrade(&reaper);
+        reaper.children.lock().insert(self.pid, self.clone());
     }
 }
 
