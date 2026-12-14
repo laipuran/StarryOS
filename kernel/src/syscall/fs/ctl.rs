@@ -1,4 +1,4 @@
-use alloc::{ffi::CString, vec, vec::Vec};
+use alloc::ffi::CString;
 use core::{
     ffi::{c_char, c_int},
     mem::offset_of,
@@ -14,6 +14,7 @@ use linux_raw_sys::{
     general::*,
     ioctl::{FIONBIO, TIOCGWINSZ},
 };
+use memory_addr::PAGE_SIZE_4K;
 use starry_vm::{VmPtr, vm_write_slice};
 
 use crate::{
@@ -135,21 +136,24 @@ pub fn sys_mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> AxResult<isize
 }
 
 // Directory buffer for getdents64 syscall
+// A short read is valid, so keep kernel scratch space bounded to one page.
 struct DirBuffer {
-    buf: Vec<u8>,
+    buf: [u8; PAGE_SIZE_4K],
+    capacity: usize,
     offset: usize,
 }
 
 impl DirBuffer {
     fn new(len: usize) -> Self {
         Self {
-            buf: vec![0; len],
+            buf: [0; PAGE_SIZE_4K],
+            capacity: len.min(PAGE_SIZE_4K),
             offset: 0,
         }
     }
 
     fn remaining_space(&self) -> usize {
-        self.buf.len().saturating_sub(self.offset)
+        self.capacity.saturating_sub(self.offset)
     }
 
     fn write_entry(&mut self, d_ino: u64, d_off: i64, d_type: NodeType, name: &[u8]) -> bool {
@@ -162,16 +166,19 @@ impl DirBuffer {
             return false;
         }
 
-        // FIXME: safety
+        // SAFETY: The checked record length fits in the remaining buffer space;
+        // `write_unaligned` does not assume alignment from the byte buffer.
         unsafe {
             let entry_ptr = self.buf.as_mut_ptr().add(self.offset);
-            entry_ptr.cast::<linux_dirent64>().write(linux_dirent64 {
-                d_ino,
-                d_off,
-                d_reclen: len as _,
-                d_type: d_type as _,
-                d_name: Default::default(),
-            });
+            entry_ptr
+                .cast::<linux_dirent64>()
+                .write_unaligned(linux_dirent64 {
+                    d_ino,
+                    d_off,
+                    d_reclen: len as _,
+                    d_type: d_type as _,
+                    d_name: Default::default(),
+                });
 
             let name_ptr = entry_ptr.add(NAME_OFFSET);
             name_ptr.copy_from_nonoverlapping(name.as_ptr(), name.len());
@@ -207,7 +214,7 @@ pub fn sys_getdents64(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
 
-    vm_write_slice(buf, &buffer.buf)?;
+    vm_write_slice(buf, &buffer.buf[..buffer.offset])?;
 
     Ok(buffer.offset as _)
 }
