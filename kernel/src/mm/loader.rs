@@ -11,7 +11,9 @@ use axhal::{
     paging::{MappingFlags, PageSize},
 };
 use axsync::Mutex;
-use kernel_elf_parser::{AuxEntry, ELFHeaders, ELFHeadersBuilder, ELFParser, app_stack_region};
+use kernel_elf_parser::{
+    AuxEntry, ELFHeaders, ELFHeadersBuilder, ELFParser, app_stack_region_with_execfn,
+};
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use ouroboros::self_referencing;
 use uluru::LRUCache;
@@ -277,6 +279,19 @@ pub fn load_user_app(
     args: &[String],
     envs: &[String],
 ) -> AxResult<(VirtAddr, VirtAddr)> {
+    let execfn = path
+        .or_else(|| args.first().map(String::as_str))
+        .ok_or(AxError::InvalidInput)?;
+    load_user_app_with_execfn(uspace, path, args, envs, execfn)
+}
+
+fn load_user_app_with_execfn(
+    uspace: &mut AddrSpace,
+    path: Option<&str>,
+    args: &[String],
+    envs: &[String],
+    execfn: &str,
+) -> AxResult<(VirtAddr, VirtAddr)> {
     let path = path
         .or_else(|| args.first().map(String::as_str))
         .ok_or(AxError::InvalidInput)?;
@@ -284,9 +299,10 @@ pub fn load_user_app(
     // FIXME: impl `/proc/self/exe` to let busybox retry running
     if path.ends_with(".sh") {
         let new_args: Vec<String> = iter::once("/bin/sh".to_owned())
-            .chain(args.iter().cloned())
+            .chain(iter::once(path.to_owned()))
+            .chain(args.iter().skip(1).cloned())
             .collect();
-        return load_user_app(uspace, None, &new_args, envs);
+        return load_user_app_with_execfn(uspace, None, &new_args, envs, execfn);
     }
 
     let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, path)? } {
@@ -304,7 +320,7 @@ pub fn load_user_app(
                     .chain(iter::once(path.to_owned()))
                     .chain(args.iter().skip(1).cloned())
                     .collect();
-                return load_user_app(uspace, None, &new_args, envs);
+                return load_user_app_with_execfn(uspace, None, &new_args, envs, execfn);
             }
             return Err(AxError::InvalidExecutable);
         }
@@ -323,7 +339,7 @@ pub fn load_user_app(
         Backend::new_alloc(ustack_start, PageSize::Size4K),
     )?;
 
-    let stack_data = app_stack_region(args, envs, &auxv, ustack_top.into());
+    let stack_data = app_stack_region_with_execfn(args, envs, &auxv, execfn, ustack_top.into());
     let user_sp = ustack_top - stack_data.len();
     let user_sp_aligned = user_sp.align_down_4k();
     uspace.populate_area(

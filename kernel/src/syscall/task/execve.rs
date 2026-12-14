@@ -21,7 +21,7 @@ pub fn sys_execve(
 ) -> AxResult<isize> {
     let path = vm_load_string(path)?;
 
-    let args = if argv.is_null() {
+    let mut args = if argv.is_null() {
         // Handle NULL argv (treat as empty array)
         Vec::new()
     } else {
@@ -30,6 +30,10 @@ pub fn sys_execve(
             .map(vm_load_string)
             .collect::<Result<Vec<_>, _>>()?
     };
+    if args.is_empty() {
+        // Linux adds a single empty string when argv has no entries.
+        args.push("".to_string());
+    }
 
     let envs = if envp.is_null() {
         // Handle NULL envp (treat as empty array)
