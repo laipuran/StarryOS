@@ -60,6 +60,15 @@ impl WaitPid {
             WaitPid::Pgid(pgid) => child.group().pgid() == *pgid,
         }
     }
+
+    fn children(&self, proc: &Process) -> AxResult<Vec<alloc::sync::Arc<Process>>> {
+        let mut children = proc.children();
+        children.retain(|child| self.apply(child));
+        if children.is_empty() {
+            return Err(AxError::from(LinuxError::ECHILD));
+        }
+        Ok(children)
+    }
 }
 
 fn wait_for_child(event: &PollSet, check: impl Fn() -> AxResult<Option<isize>>) -> AxResult<isize> {
@@ -103,16 +112,9 @@ pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isiz
 
     // FIXME: add back support for WALL & WCLONE, since ProcessData may drop before
     // Process now.
-    let children = proc
-        .children()
-        .into_iter()
-        .filter(|child| pid.apply(child))
-        .collect::<Vec<_>>();
-    if children.is_empty() {
-        return Err(AxError::from(LinuxError::ECHILD));
-    }
-
     let check_children = || {
+        // Reparenting can change the set of eligible children while we sleep.
+        let children = pid.children(proc)?;
         if let Some(child) = children.iter().find(|child| child.is_zombie()) {
             if !options.contains(WaitOptions::WNOWAIT) {
                 child.free();
@@ -188,15 +190,6 @@ pub fn sys_waitid(
         _ => return Err(AxError::InvalidInput),
     };
 
-    let children = proc
-        .children()
-        .into_iter()
-        .filter(|child| pid.apply(child))
-        .collect::<Vec<_>>();
-    if children.is_empty() {
-        return Err(AxError::from(LinuxError::ECHILD));
-    }
-
     let write_info = |pid: Pid, code: i32, status: i32| -> AxResult<()> {
         let mut info: siginfo = unsafe { core::mem::zeroed() };
         unsafe {
@@ -217,6 +210,7 @@ pub fn sys_waitid(
     };
 
     let check_children = || {
+        let children = pid.children(proc)?;
         if options.contains(WaitOptions::WEXITED)
             && let Some(child) = children.iter().find(|child| child.is_zombie())
         {

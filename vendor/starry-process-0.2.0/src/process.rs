@@ -199,25 +199,29 @@ impl Process {
     /// Child processes are inherited by the init process or by the nearest
     /// subreaper process.
     ///
-    /// This method panics if the [`Process`] is the init process.
-    pub fn exit(self: &Arc<Self>) {
+    /// Returns the parent to notify and whether init adopted any zombies.
+    pub fn exit(self: &Arc<Self>) -> (Option<Arc<Process>>, bool) {
         // TODO: child subreaper
         let reaper = INIT_PROC.get().unwrap();
 
         if Arc::ptr_eq(self, reaper) {
-            return;
+            return (None, false);
         }
 
-        let mut children = self.children.lock(); // Acquire the lock first
-        self.is_zombie.store(true, Ordering::Release);
-
+        let mut children = self.children.lock();
         let mut reaper_children = reaper.children.lock();
+        // Serialize exit with adoption so exactly one path notifies init for a child.
+        let parent = self.parent();
+        self.is_zombie.store(true, Ordering::Release);
         let reaper = Arc::downgrade(reaper);
 
+        let mut adopted_zombie = false;
         for (pid, child) in core::mem::take(&mut *children) {
+            adopted_zombie |= child.is_zombie();
             *child.parent.lock() = reaper.clone();
             reaper_children.insert(pid, child);
         }
+        (parent, adopted_zombie)
     }
 
     /// Frees a zombie [`Process`]. Removes it from the parent.

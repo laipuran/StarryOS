@@ -12,7 +12,7 @@ use axtask::{AxTaskRef, TaskInner, WeakAxTaskRef, current};
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::general::{FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS, ROBUST_LIST_LIMIT};
 use spin::RwLock;
-use starry_process::{Pid, ProcessGroup, Session};
+use starry_process::{Pid, ProcessGroup, Session, init_proc};
 use starry_signal::{SignalInfo, SignalSet, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
 use weak_map::WeakMap;
@@ -247,14 +247,20 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     let process = &thr.proc_data.proc;
     if process.exit_thread(thr.tid(), exit_code) {
         crate::file::locks::release_process_locks(process.pid());
-        process.exit();
-        if let Some(parent) = process.parent() {
-            if let Some(signo) = thr.proc_data.exit_signal {
-                let _ = send_signal_to_process(parent.pid(), Some(SignalInfo::new_kernel(signo)));
+        let (parent, adopted_zombie) = process.exit();
+        let notify = |pid, signal: Option<Signo>| {
+            if let Some(signo) = signal {
+                let _ = send_signal_to_process(pid, Some(SignalInfo::new_kernel(signo)));
             }
-            if let Ok(data) = get_process_data(parent.pid()) {
+            if let Ok(data) = get_process_data(pid) {
                 data.child_exit_event.wake();
             }
+        };
+        if let Some(parent) = parent {
+            notify(parent.pid(), thr.proc_data.exit_signal);
+        }
+        if adopted_zombie {
+            notify(init_proc().pid(), Some(Signo::SIGCHLD));
         }
         thr.proc_data.exit_event.wake();
 
