@@ -38,12 +38,12 @@ timeout_log="$probe_dir/timeout.log"
 external_log="$probe_dir/external.log"
 fake_bin="$probe_dir/bin"
 timeout_group=
-timeout_just_pid=
+timeout_make_pid=
 timeout_child_pid=
 timeout_workdir=
 external_runner_pid=
 external_group=
-external_just_pid=
+external_make_pid=
 external_child_pid=
 external_workdir=
 foreign_dir_owned=0
@@ -135,9 +135,9 @@ cleanup() {
         wait "$external_runner_pid" 2>/dev/null || true
     fi
     [[ -z "$timeout_group" ]] ||
-        stop_group "$timeout_group" "$timeout_just_pid" "$timeout_child_pid"
+        stop_group "$timeout_group" "$timeout_make_pid" "$timeout_child_pid"
     [[ -z "$external_group" ]] ||
-        stop_group "$external_group" "$external_just_pid" "$external_child_pid"
+        stop_group "$external_group" "$external_make_pid" "$external_child_pid"
     [[ -z "$timeout_workdir" || ! -d "$timeout_workdir" ]] ||
         rm -rf -- "$timeout_workdir"
     [[ -z "$external_workdir" || ! -d "$external_workdir" ]] ||
@@ -271,10 +271,10 @@ BLOCKED_CMP
 
 chmod +x "$fake_bin/block-preparation" "$fake_bin/stat" \
     "$fake_bin/debugfs" "$fake_bin/cmp"
-cat > "$fake_bin/just" <<'BLOCKED_JUST'
+cat > "$fake_bin/make" <<'BLOCKED_MAKE'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "${UDP_RECV_JUST_MODE:-block}" == success ]]; then
+if [[ "${UDP_RECV_MAKE_MODE:-block}" == success ]]; then
     exit 0
 fi
 trap 'exit 0' TERM
@@ -287,7 +287,7 @@ process_group=$(ps -o pgid= -p "$$" | tr -d '[:space:]')
 printf '%s\n%s\n%s\n' "$$" "$child_pid" "$process_group" \
     > "$UDP_RECV_TIMEOUT_PIDFILE"
 wait "$child_pid"
-BLOCKED_JUST
+BLOCKED_MAKE
 cat > "$fake_bin/cp" <<'BLOCKED_CP'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -325,7 +325,7 @@ if [[ "${UDP_RECV_SLOW_COMPILE:-0}" == 1 ]]; then
 fi
 exec "$UDP_RECV_REAL_COMPILER" "$@"
 SLOW_COMPILER
-chmod +x "$fake_bin/just" "$fake_bin/cp" "$fake_bin/$compiler"
+chmod +x "$fake_bin/make" "$fake_bin/cp" "$fake_bin/$compiler"
 source_identity=$(stat -c '%d:%i:%s:%Y' -- "$image")
 source_sha256=$(sha256sum -- "$image" | awk '{print $1}')
 
@@ -335,7 +335,7 @@ run_post_wait_cleanup_case() {
     set +e
     timeout --signal=TERM --kill-after=2s 35s \
         env PATH="$fake_bin:$PATH" SNAPSHOT=y "$image_env=$image" \
-            UDP_RECV_JUST_MODE=success UDP_RECV_CONTRACT_TIMEOUT=60s \
+            UDP_RECV_MAKE_MODE=success UDP_RECV_CONTRACT_TIMEOUT=60s \
             UDP_RECV_REAL_COMPILER="$real_compiler" \
             UDP_RECV_REAL_CP="$real_cp" UDP_RECV_REAL_STAT="$real_stat" \
             UDP_RECV_REAL_DEBUGFS="$real_debugfs" UDP_RECV_REAL_CMP="$real_cmp" \
@@ -381,16 +381,16 @@ if [[ "$runner_status" -eq 0 || "$runner_status" -eq 124 ||
 fi
 if [[ ! -s "$pid_file" ]]; then
     cat "$timeout_log" >&2
-    echo 'The deliberately blocked just process did not start' >&2
+    echo 'The deliberately blocked make process did not start' >&2
     exit 1
 fi
 mapfile -t timeout_info < "$pid_file"
 if ((${#timeout_info[@]} != 3)) ||
    [[ ! "${timeout_info[2]}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "Expected just, pipe-holder, and process-group IDs" >&2
+    echo "Expected make, pipe-holder, and process-group IDs" >&2
     exit 1
 fi
-timeout_just_pid=${timeout_info[0]}
+timeout_make_pid=${timeout_info[0]}
 timeout_child_pid=${timeout_info[1]}
 timeout_group=${timeout_info[2]}
 timeout_workdir=$(runner_workdir "$timeout_log")
@@ -398,7 +398,7 @@ if [[ -z "$timeout_workdir" || -e "$timeout_workdir" ]]; then
     echo "Timed-out runner did not remove its exact private directory: $timeout_workdir" >&2
     exit 1
 fi
-assert_group_stopped "$timeout_group" "Timed-out fake QEMU/just" || exit 1
+assert_group_stopped "$timeout_group" "Timed-out fake QEMU/make" || exit 1
 [[ -d "$foreign_dir" ]] || {
     echo "Timed-out runner removed the concurrent directory: $foreign_dir" >&2
     exit 1
@@ -406,7 +406,7 @@ assert_group_stopped "$timeout_group" "Timed-out fake QEMU/just" || exit 1
 echo "PASS guest timeout cleaned only its owned process group and image after >12s preparation"
 grep -F 'filtered guest test timed out' "$timeout_log"
 timeout_group=
-timeout_just_pid=
+timeout_make_pid=
 timeout_child_pid=
 
 run_preparation_term_case() {
@@ -442,7 +442,7 @@ run_preparation_term_case() {
         echo "Invalid owned preparation process group for $phase" >&2
         exit 1
     fi
-    external_just_pid=${external_info[0]}
+    external_make_pid=${external_info[0]}
     external_child_pid=${external_info[1]}
     external_group=${external_info[2]}
     external_workdir=$(runner_workdir "$log")
@@ -487,7 +487,7 @@ run_preparation_term_case() {
     fi
     printf 'PASS TERM during %s preparation stopped only its owned process group and removed its work directory\n' "$phase"
     external_group=
-    external_just_pid=
+    external_make_pid=
     external_child_pid=
     external_workdir=
 }
@@ -520,10 +520,10 @@ fi
 mapfile -t external_info < "$external_pid_file"
 if ((${#external_info[@]} != 3)) ||
    [[ ! "${external_info[2]}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "Expected external-run just, child, and process-group IDs" >&2
+    echo "Expected external-run make, child, and process-group IDs" >&2
     exit 1
 fi
-external_just_pid=${external_info[0]}
+external_make_pid=${external_info[0]}
 external_child_pid=${external_info[1]}
 external_group=${external_info[2]}
 external_workdir=$(runner_workdir "$external_log")
@@ -549,7 +549,7 @@ if [[ "$external_status" -ne 143 ]]; then
     echo "Runner TERM status was $external_status, expected 143" >&2
     exit 1
 fi
-assert_group_stopped "$external_group" "Externally terminated fake QEMU/just" || exit 1
+assert_group_stopped "$external_group" "Externally terminated fake QEMU/make" || exit 1
 if [[ -z "$external_workdir" || -e "$external_workdir" ]]; then
     echo "Externally terminated runner did not remove its exact private directory: $external_workdir" >&2
     exit 1
@@ -559,7 +559,7 @@ fi
     exit 1
 }
 external_group=
-external_just_pid=
+external_make_pid=
 external_child_pid=
 
 after_identity=$(stat -c '%d:%i:%s:%Y' -- "$image")

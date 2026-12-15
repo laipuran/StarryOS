@@ -14,7 +14,7 @@
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspace/starryos,type=bind,consistency=cached",
   "remoteUser": "dev",
   "updateRemoteUserUID": false,
-  "postCreateCommand": "just doctor",
+  "postCreateCommand": "bash scripts/doctor.sh",
   "customizations": {
     "vscode": {
       "extensions": ["rust-lang.rust-analyzer"]

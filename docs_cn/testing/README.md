@@ -63,7 +63,7 @@ LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP，再�
 
 | 入口 | 验证范围 |
 |---|---|
-| 宿主机 `just test-full rv` 或 `just test-full la` | 调用固定容器内的无过滤 `just test`，自动检查 [Runner](ltp-runner-design.md) 执行完整性 |
+| 宿主机 `just test-full rv` 或 `just test-full la` | 调用固定容器内的无过滤 `sh scripts/test.sh`，自动检查 [Runner](ltp-runner-design.md) 执行完整性 |
 | 容器内无过滤 `just test rv` 或 `just test la` | 运行完整默认调度，手工核对串口与产物 |
 | `just test` 的 `ltp:` 过滤和 `just test-shards` 的 LTP 分片（含 `ltp-batch:`） | 直接运行选中程序，绕过默认 Runner 的限时和清组流程 |
 

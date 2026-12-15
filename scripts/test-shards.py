@@ -105,7 +105,7 @@ def discover_tasks(arch: str, log_root: Path, batch_size: int) -> list[Task]:
     image = ROOT / "testdata" / f"sdcard-{arch}.img"
     if not image.is_file():
         raise RuntimeError(
-            f"Missing test image: {image}. Prepare it with: just images {arch}"
+            f"Missing test image: {image}. Prepare it with: sh scripts/fetch-test-images.sh {arch}"
         )
 
     tasks: list[Task] = []
@@ -871,6 +871,8 @@ def main() -> int:
         arch, revision, container = sys.argv[2:]
         if arch not in ARCHES:
             return 2
+        if not os.environ.get("HOSTFWD_PORT"):
+            os.environ["HOSTFWD_PORT"] = str(find_hostfwd_port(set())) if arch == "la" else "5555"
         image = Path("testdata") / f"sdcard-{arch}.img"
         cases = {libc: image_files(image, f"/{libc}{LTP_DIR}") for libc in LIBCS}
         return run_full(arch, revision, container, image, cases)
