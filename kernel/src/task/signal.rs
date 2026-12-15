@@ -137,9 +137,18 @@ pub fn send_signal_to_process_group(pgid: Pid, sig: Option<SignalInfo>) -> AxRes
 
     if let Some(sig) = sig {
         info!("Send signal {:?} to process group {}", sig.signo(), pgid);
+        // A member may exit after the group snapshot. One successful delivery
+        // suffices for kill(2), but every remaining member must be attempted.
+        let mut result = Err(AxError::NoSuchProcess);
         for proc in pg.processes() {
-            send_signal_to_process(proc.pid(), Some(sig.clone()))?;
+            match send_signal_to_process(proc.pid(), Some(sig.clone())) {
+                Ok(()) => result = Ok(()),
+                Err(AxError::NoSuchProcess) => {}
+                Err(err) if result.is_err() => result = Err(err),
+                Err(_) => {}
+            }
         }
+        return result;
     }
 
     Ok(())
