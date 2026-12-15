@@ -6,7 +6,9 @@
 
 希冀评测会过滤隐藏文件，且依赖下载可能占用评测时间。`make all` 显式读取 `cargo/config.toml`，用 `vendor/` 的源码在 `--locked --offline` 模式下构建。配置生成工具 `axconfig-gen` 按其发布锁文件从同一份源码树编译，平台配置也取自 vendored crate。
 
-修改依赖时，同步更新 `Cargo.lock`，再在能访问 crates.io 的 Linux 环境运行：
+用户态 `runner/` 使用独立锁文件。`scripts/build-runner.sh` 从固定工具链的 `rust-src` 构建 Linux musl 标准库，复用容器内交叉编译器静态链接。`scripts/vendor.sh` 同时读取标准库的 `library/Cargo.lock`；更新工具链时也要同步依赖。制盘使用比赛镜像中的 `sfdisk`、`mkfs.vfat` 和 `mcopy`。
+
+修改依赖时，同步更新对应的 `Cargo.lock`，再在能访问 crates.io 的 Linux 环境运行：
 
 ```sh
 sh scripts/vendor.sh

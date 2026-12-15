@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from runpy import run_path
 
 
 SCRIPT = Path(__file__).with_name("test-shards.py")
@@ -12,6 +13,39 @@ assert SPEC is not None and SPEC.loader is not None
 test_shards = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = test_shards
 SPEC.loader.exec_module(test_shards)
+coverage = run_path(str(SCRIPT.with_name("full_run.py")))["coverage"]
+
+
+class FullRunTest(unittest.TestCase):
+    def check_log(self, cases, bench="Unixbench PIPE test(lps): 12"):
+        lines = [
+            "#### OS COMP TEST GROUP START ltp-musl ####",
+            *cases,
+            "#### OS COMP TEST GROUP END ltp-musl ####",
+            "#### OS COMP TEST GROUP START unixbench-musl ####",
+            bench,
+            "#### OS COMP TEST GROUP END unixbench-musl ####",
+        ]
+        return coverage(lines, {"musl": ["a", "b"]}, {"musl": ["PIPE"]})
+
+    def test_nonzero_and_timeout_have_real_statuses(self):
+        result = self.check_log([
+            "RUN LTP CASE a", "\x1b[mFAIL LTP CASE a : 2",
+            "RUN LTP CASE b", "TIMEOUT LTP CASE b: deadline observed",
+            "FAIL LTP CASE b : 143",
+        ])
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["ltp"]["musl"]["timeouts"], 1)
+        self.assertEqual(result["ltp"]["musl"]["nonzero"], 2)
+
+    def test_group_end_does_not_prove_coverage(self):
+        a = ["RUN LTP CASE a", "FAIL LTP CASE a : 0"]
+        b = ["RUN LTP CASE b", "FAIL LTP CASE b : 0"]
+        for cases in (b + a, a + a, a + b[:1], a + a[1:] + b, a[:1] + b + a[1:],
+                      a + b + ["LTP runner stopped; remaining cases and groups were not run."]):
+            with self.subTest(cases=cases):
+                self.assertTrue(self.check_log(cases)["errors"])
+        self.assertTrue(self.check_log(a + b, bench="")["errors"])
 
 
 class MemoryAdmissionTest(unittest.TestCase):

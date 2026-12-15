@@ -27,7 +27,12 @@ endif
 # Competition artifacts: keep each architecture's generated configuration
 # separate so building one target does not invalidate the other.
 .PHONY: all kernel-rv kernel-la run-rv run-la test-rv test-la test-kernel-rv test-kernel-la test-kernel-path-rv test-kernel-path-la contest-run-rv contest-run-la contest-build-rv contest-build-la prepare-vendor
-all: kernel-rv kernel-la
+all: kernel-rv kernel-la disk.img disk-la.img
+
+RUNNER_INPUTS := scripts/build-runner.sh runner/Cargo.toml runner/Cargo.lock runner/src/main.rs rust-toolchain.toml
+
+disk.img disk-la.img: $(RUNNER_INPUTS) | prepare-vendor
+	@sh scripts/build-runner.sh $(if $(filter disk.img,$@),rv,la) $@
 
 prepare-vendor:
 	@sh scripts/prepare-vendor.sh
@@ -71,6 +76,14 @@ run-rv: contest-run-rv
 run-la: contest-run-la
 test-rv: contest-run-rv
 test-la: contest-run-la
+ifeq ($(strip $(TEST_ONLY)),)
+contest-run-rv: export EXTRA_DISK ?= target/runner/rv/disk.img
+contest-run-la: export EXTRA_DISK ?= target/runner/la/disk.img
+contest-run-rv: target/runner/rv/disk.img
+contest-run-la: target/runner/la/disk.img
+target/runner/%/disk.img: $(RUNNER_INPUTS) | prepare-vendor
+	@sh scripts/build-runner.sh $* $@
+endif
 test-kernel-rv: contest-build-rv
 test-kernel-la: contest-build-la
 

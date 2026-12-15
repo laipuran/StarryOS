@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+case "$1" in
+    rv) target=riscv64gc-unknown-linux-musl; cc=riscv64-linux-musl-cc ;;
+    la) target=loongarch64-unknown-linux-musl; cc=loongarch64-linux-musl-cc ;;
+    *) exit 2 ;;
+esac
+out="target/runner/$1"
+mkdir -p "$out"
+# The musl targets request libunwind; the contest GCC toolchains provide
+# the static unwinder as libgcc_eh instead.
+printf 'INPUT(-lgcc_eh)\n' > "$out/libunwind.a"
+# LLVM lowers byte equality to bcmp, which these musl builds omit. memcmp
+# provides the same zero/nonzero contract.
+export RUSTFLAGS="-Clink-self-contained=no -Clinker=$cc -Ctarget-feature=+crt-static -Clink-arg=-static -Lnative=$PWD/$out -Clink-arg=-Wl,-u,memcmp,--defsym=bcmp=memcmp"
+cargo --config cargo/config.toml build --offline --locked --release \
+    --manifest-path runner/Cargo.toml --target "$target" --target-dir "$out" \
+    -Zbuild-std=std,panic_abort -Zbuild-std-features=panic_immediate_abort
+
+image=$(mktemp "$out/disk.XXXXXX")
+trap 'rm -f "$image"' EXIT
+truncate -s 17M "$image"
+printf 'label: dos\nstart=2048,size=32768,type=06\n' | sfdisk --quiet "$image"
+mkfs.vfat -F 16 --offset=2048 -n STARRY "$image" 16384
+mcopy -i "$image@@1048576" "$out/$target/release/ltp-runner" ::/runner
+mv "$image" "$2"
