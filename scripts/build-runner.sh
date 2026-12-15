@@ -18,6 +18,8 @@ cargo --config cargo/config.toml build --offline --locked --release \
     --manifest-path runner/Cargo.toml --target "$target" --target-dir "$out" \
     -Zbuild-std=std,panic_abort -Zbuild-std-features=panic_immediate_abort
 
+if [ "$2" = --build-only ]; then exit 0; fi
+
 image=$(mktemp "$out/disk.XXXXXX")
 trap 'rm -f "$image"' EXIT
 truncate -s 17M "$image"

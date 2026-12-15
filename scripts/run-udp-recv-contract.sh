@@ -280,7 +280,7 @@ hold_until_timeout_kill() {
     while :; do sleep 3600; done
 }
 trap hold_until_timeout_kill TERM
-just test "$1" "$2" 2>&1 |
+TEST_OUTER_TIMEOUT=y sh scripts/test.sh "$1" "$2" 2>&1 |
     (trap "" TERM; exec tee "$UDP_RECV_CONTRACT_LOG")
 GUEST
 run_preparation chmod-guest-wrapper chmod +x "$guest_wrapper"
@@ -431,7 +431,7 @@ if [[ "$run_status" -eq 124 || "$run_status" -eq 137 ]]; then
     exit 1
 fi
 if [[ "$run_status" -ne 0 ]]; then
-    echo "The filtered just test failed (status=$run_status)" >&2
+    echo "The filtered test failed (status=$run_status)" >&2
     exit 1
 fi
 sed -E $'s/\033\\[[0-9;?]*[[:alpha:]]//g; s/\r//g' "$log" > "$normalized"

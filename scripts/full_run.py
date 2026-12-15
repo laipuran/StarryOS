@@ -125,7 +125,7 @@ def run_full(arch, revision, container, image, cases):
     timeout = int(os.environ["FULL_TIMEOUT"])
     if timeout <= 0:
         raise ValueError("FULL_TIMEOUT must be positive")
-    command = ["timeout", "-k", "20s", f"{timeout}s", "just", "test", arch]
+    command = ["timeout", "-k", "20s", f"{timeout}s", "sh", "scripts/test.sh", arch]
     manifest = {
         "revision": revision, "patch": "combined.patch", "container": container,
         "arch": arch, "image": str(image), "command": command,

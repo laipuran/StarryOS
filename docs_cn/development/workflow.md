@@ -2,7 +2,7 @@
 
 ## 命令入口
 
-日常命令由仓库根目录的 `justfile` 提供；编译始终委托给根目录 `Makefile`。评测机使用的契约保持为 `make all`，生成 ELF 格式的 `kernel-rv` 和 `kernel-la`。
+`justfile` 是给开发者使用的命令菜单。自动化直接调用下文的脚本或 Make 目标，和对应 recipe 共用实现。评测机执行 `make all`，生成 ELF 格式的 `kernel-rv`、`kernel-la` 和两张 Runner 辅助盘。
 
 | 命令 | 作用 |
 |---|---|
@@ -10,9 +10,8 @@
 | `just setup` | 显式联网安装固定 Rust 工具链、双架构 target、rustfmt 和 Clippy。 |
 | `just doctor` | 只读检查工具链、target、交叉编译器、QEMU 与构建工具，不自动安装。 |
 | `just build` | 编译双架构 release ELF；可用 `just build rv debug` 选择架构和模式。 |
-| `just check` | 运行格式检查和双架构 Clippy；不启动 QEMU。 |
-| `just fmt` / `just fmt-check` | 格式化或只检查格式。 |
-| `just lint` | 只运行双架构 Clippy。 |
+| `just check` | 检查两个 Rust 工作区的格式、vendor、Python 回归工具单元测试、双架构内核 Clippy 和 Runner 构建。 |
+| `just fmt` | 格式化根工作区和独立的 `runner/`。 |
 | `just clean` | 清理构建产物，不删除测试盘。 |
 | `just vendor` | 按锁文件更新本地依赖源码；需要联网。 |
 | `just vendor refresh axtask` | 离线更新指定本地路径依赖的校验清单，可传多个 crate 名。 |
@@ -23,7 +22,8 @@
 | `just test rv [过滤器 ...]` | 运行 RV 全量测试，或按给定过滤器逐项运行。 |
 | `just test la [过滤器 ...]` | 运行 LA 全量测试，或按给定过滤器逐项运行。 |
 | `just debug rv\|la` | 使用现有 GDB 启动流程进行底层调试；与比赛运行入口分开。 |
-| `just ci-test rv\|la` | 运行 BusyBox shell 冒烟检查；需要对应架构的 `testdata/sdcard-*.img`，用 `just images rv\|la` 准备。 |
+
+`just --list` 只列常用命令。`just fmt-check`、`just lint` 分别只检查格式和内核 Clippy；`just ci-test rv|la` 检查 BusyBox 提示符，`just udp-recv-contract <架构> <libc>` 运行 [UDP 专项回归](../../tests/README.md)。这四个命令仍可直接调用。
 
 `just run` 直接加载对应模式的 ELF，RV 使用 MMIO 块设备，LA 使用 PCI 块设备。退出 BusyBox shell 后，客体内核进入空闲状态，QEMU 仍保持运行；在终端按 `Ctrl-A`、再按 `X` 退出 QEMU。该命令挂载对应测试盘，不自动运行测试脚本。
 
@@ -95,10 +95,12 @@ just doctor
 ## 脚本职责
 
 - `scripts/run-contest.sh`：集中维护两架构本地启动镜像的 QEMU 参数，并支持本地快照、可选附加盘和额外 QEMU 参数。
-- `scripts/check.sh`：生成架构配置并对两个裸机 target 运行 Clippy。
+- `bash scripts/check.sh`：本地综合检查；`--fmt-only` 和 `--lint-only` 分别选择格式和内核 Clippy。
+- `bash scripts/container.sh <命令...>`：使用已有开发镜像；`bash scripts/doctor.sh` 在容器内检查环境。
 - `scripts/judge-build.sh`：执行隔离、断网的评测构建复核。
 - `scripts/fetch-test-images.sh`、`scripts/vendor.sh`、`scripts/prepare-vendor.sh`：分别下载测试盘、更新依赖源码、恢复 Cargo vendor 校验链接。
-- `scripts/test.sh`：旧入口的简化转发，接受 `rv|la [过滤器 ...]` 并调用 `just test`；旧的数字分步菜单已退役。
+- `sh scripts/test.sh <架构> [过滤器 ...]`：容器内串行构建和执行测试，完整回归和 UDP 回归共用该入口。
+- `python3 -B scripts/regression.py <架构>` 与 `bash scripts/test-shards.sh <架构> <并发数> [选择器...]`：宿主机启动[完整回归与并行分片](../testing/README.md#ltp-验证入口)。
 
 `just debug rv|la` 保留原来的低层 GDB/QEMU 调试流程；它加载 Make 子系统生成的调试镜像，不替代 `just run` 的本地交互 shell 或 `just test` 的本地测试启动。该命令会构建 debug 镜像、暂停 QEMU，在同一终端启动 GDB 并连接 `:1234`：
 
