@@ -41,9 +41,9 @@ pub fn sys_setpgid(pid: Pid, pgid: Pid) -> AxResult<isize> {
     let proc = &target.proc;
     let session = proc.group().session();
     if proc.pid() != caller.pid() {
-        if !proc
+        if proc
             .parent()
-            .is_some_and(|parent| parent.pid() == caller.pid())
+            .is_none_or(|parent| parent.pid() != caller.pid())
         {
             return Err(AxError::NoSuchProcess);
         }
