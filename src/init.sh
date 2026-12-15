@@ -547,7 +547,7 @@ run_bounded_ltp_case() {
 
 	# Wait for the watcher rather than the case supervisor: watcher exit must
 	# return control so the runner can terminate a blocked case group.
-	"$ltp_bb" setsid "$ltp_bb" sh "$ltp_watchdog_script" \
+	"$ltp_bb" setsid /bin/sh "$ltp_watchdog_script" \
 		"$ltp_bb" "$ltp_work" "$ltp_child" &
 	ltp_watchdog=$!
 	ltp_count=0
