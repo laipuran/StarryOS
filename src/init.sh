@@ -631,10 +631,6 @@ run_bounded_ltp_case() {
 			ltp_unsafe=1
 	fi
 
-	ltp_deadline_raced=0
-	if [ "$ltp_event" = deadline ]; then
-		[ ! -f "$ltp_work/deadline-raced" ] || ltp_deadline_raced=1
-	fi
 	if kill -0 -"$ltp_child" 2>/dev/null; then
 		kill -TERM -"$ltp_child" 2>/dev/null || :
 		"$ltp_bb" sleep .2 || ltp_unsafe=1
@@ -674,14 +670,9 @@ run_bounded_ltp_case() {
 	esac
 	if [ "$ltp_event" = deadline ]; then
 		echo "TIMEOUT LTP CASE $ltp_name: deadline observed; exit may have raced"
-		# A normal-looking exit at the boundary cannot be attributed to
-		# the deadline or to the case itself.
-		if [ "$ltp_deadline_raced" -ne 0 ]; then ltp_unsafe=1; fi
-		case "$ltp_result" in
-			137|143) ;;
-			*) ltp_deadline_raced=1 ;;
-		esac
-		if [ "$ltp_deadline_raced" -ne 0 ]; then
+		# A TERM handler can exit with any status. Only the watcher observes
+		# whether the case had already exited at the deadline.
+		if [ -f "$ltp_work/deadline-raced" ]; then
 			echo "LTP runner: deadline and exit ordering unknown for $ltp_name"
 			ltp_unsafe=1
 		fi
