@@ -305,6 +305,7 @@ ltp_stop_case_group() {
 	kill -KILL -"$2" 2>/dev/null || :
 }
 if ! : > "$2/watcher-ready"; then
+	echo "LTP runner: reason=watcher_ready_write watcher=$$"
 	: > "$2/watch-error"
 	ltp_stop_case_group "$1" "$3"
 	exit 1
@@ -323,6 +324,7 @@ fi
 				: > "$ltp_timer_work/timer-cancelled"
 				exit 42
 			fi
+			echo "LTP runner: reason=sleep_cancel_wait timer=$$ sleep=$ltp_timer_sleep wait=$ltp_cancel_status"
 			exit "$ltp_cancel_status"
 		fi
 	}
@@ -350,6 +352,7 @@ ltp_count=0
 while [ ! -f "$2/timer-ready" ]; do
 	ltp_count=$((ltp_count + 1))
 	if [ "$ltp_count" -ge 30 ] || ! "$1" sleep .1; then
+		echo "LTP runner: reason=timer_ready_wait timer=$timer polls=$ltp_count"
 		: > "$2/watch-error"
 		kill -KILL "$timer" 2>/dev/null || :
 		ltp_stop_case_group "$1" "$3"
@@ -357,6 +360,7 @@ while [ ! -f "$2/timer-ready" ]; do
 	fi
 done
 if ! : > "$2/timer-$timer"; then
+	echo "LTP runner: reason=timer_pid_write timer=$timer"
 	kill -KILL "$timer" 2>/dev/null || :
 	: > "$2/watch-error"
 	ltp_stop_case_group "$1" "$3"
@@ -368,6 +372,7 @@ if [ "$ltp_cancel_requested" -ne 0 ] &&
 fi
 wait "$timer"
 timer_status=$?
+ltp_first_wait=$timer_status
 if [ "$ltp_cancel_requested" -ne 0 ] &&
 	[ "$timer_status" -eq 138 ]; then
 	# ash may return from wait when USR1 runs the trap; reap the timer
@@ -384,11 +389,13 @@ if [ "$timer_status" -eq 42 ] &&
 elif [ "$timer_status" -eq 0 ]; then
 	:
 else
+	echo "LTP runner: reason=timer_wait watcher=$$ timer=$timer first=$ltp_first_wait final=$timer_status cancel_requested=$ltp_cancel_requested cancel_sent=$ltp_cancel_sent"
 	: > "$2/watch-error"
 	ltp_stop_case_group "$1" "$3"
 	exit 1
 fi
 if ! : > "$2/timerstatus-$timer_status"; then
+	echo "LTP runner: reason=timer_status_write timer=$timer status=$timer_status"
 	: > "$2/watch-error"
 	ltp_stop_case_group "$1" "$3"
 	exit 1
@@ -451,12 +458,16 @@ ltp_reap_supervisor() {
 	wait "$ltp_reap_pid" 2>/dev/null
 }
 
+ltp_unconfirmed() {
+	ltp_reasons="${ltp_reasons:+$ltp_reasons,}$1"
+}
+
 run_bounded_ltp_case() {
 	ltp_file=$1
 	ltp_name=${ltp_file##*/}
 	ltp_sequence=$((ltp_sequence + 1))
 	ltp_work="/tmp/ltp-runner-$$-$ltp_sequence"
-	ltp_unsafe=0
+	ltp_reasons=
 	ltp_event=unknown
 	ltp_timer_status=unknown
 	if ! "$ltp_bb" mkdir "$ltp_work"; then
@@ -556,6 +567,7 @@ run_bounded_ltp_case() {
 		if [ "$ltp_count" -ge 30 ] ||
 			! kill -0 "$ltp_watchdog" 2>/dev/null ||
 			! "$ltp_bb" sleep .1; then
+			echo "LTP runner: reason=watcher_ready_wait case=$ltp_name watcher=$ltp_watchdog polls=$ltp_count"
 			: > "$ltp_work/watch-error"
 			kill -TERM -"$ltp_child" 2>/dev/null || :
 			"$ltp_bb" sleep .2 || :
@@ -567,6 +579,7 @@ run_bounded_ltp_case() {
 		fi
 	done
 	if ! : > "$ltp_work/watchdog-$ltp_watchdog"; then
+		echo "LTP runner: reason=watcher_pid_write case=$ltp_name watcher=$ltp_watchdog"
 		: > "$ltp_work/watch-error"
 		kill -TERM -"$ltp_child" 2>/dev/null || :
 		"$ltp_bb" sleep .2 || :
@@ -590,45 +603,47 @@ run_bounded_ltp_case() {
 		ltp_timer_count=$((ltp_timer_count + 1))
 		ltp_timer_candidate=${ltp_timer_file##*/timer-}
 		case "$ltp_timer_candidate" in
-			''|*[!0-9]*|0|1) ltp_unsafe=1 ;;
+			''|*[!0-9]*|0|1) ltp_unconfirmed invalid_timer_pid ;;
 			*)
 				[ -z "$ltp_timer" ] ||
-					ltp_unsafe=1
+					ltp_unconfirmed duplicate_timer_pid
 				ltp_timer=$ltp_timer_candidate
 				;;
 		esac
 	done
-	[ "$ltp_timer_count" -eq 1 ] || ltp_unsafe=1
+	[ "$ltp_timer_count" -eq 1 ] || ltp_unconfirmed "timer_count:$ltp_timer_count"
 	if [ "$ltp_watchdog_wait_status" -ne 0 ] ||
 		[ -f "$ltp_work/watch-error" ]; then
+		ltp_unconfirmed watcher_error
 		ltp_event=watch_failure
 	elif [ -f "$ltp_work/completed" ]; then
 		ltp_event=completed
 	elif [ -f "$ltp_work/deadline" ]; then
 		ltp_event=deadline
 	else
+		ltp_unconfirmed missing_decision
 		ltp_event=watch_failure
 	fi
 
 	set -- "$ltp_work"/timerstatus-*
 	if [ -f "$1" ]; then
 		ltp_timer_status=${1##*/timerstatus-}
-		case "$ltp_timer_status" in 0|42) ;; *) ltp_unsafe=1 ;; esac
-		[ "$ltp_event" != deadline ] || [ "$ltp_timer_status" = 0 ] || ltp_unsafe=1
-		[ "$ltp_timer_status" != 42 ] || [ "$ltp_event" = completed ] || ltp_unsafe=1
+		case "$ltp_timer_status" in 0|42) ;; *) ltp_unconfirmed invalid_timer_status ;; esac
+		[ "$ltp_event" != deadline ] || [ "$ltp_timer_status" = 0 ] || ltp_unconfirmed deadline_timer
+		[ "$ltp_timer_status" != 42 ] || [ "$ltp_event" = completed ] || ltp_unconfirmed cancel_event
 		if [ "$ltp_event" = completed ] && [ "$ltp_timer_status" = 0 ]; then
 			echo "LTP runner: completion and deadline raced for $ltp_name"
-			ltp_unsafe=1
+			ltp_unconfirmed completion_race
 		fi
 	else
-		ltp_unsafe=1
+		ltp_unconfirmed missing_timer_status
 	fi
 	ltp_count=0
 	if kill -0 -"$ltp_watchdog" 2>/dev/null; then
 		kill -KILL -"$ltp_watchdog" 2>/dev/null || :
-		"$ltp_bb" sleep .1 || ltp_unsafe=1
+		"$ltp_bb" sleep .1 || ltp_unconfirmed "watcher_cleanup_sleep:$?"
 		kill -0 -"$ltp_watchdog" 2>/dev/null &&
-			ltp_unsafe=1
+			ltp_unconfirmed watcher_group_alive
 	fi
 
 	ltp_deadline_raced=0
@@ -637,7 +652,7 @@ run_bounded_ltp_case() {
 	fi
 	if kill -0 -"$ltp_child" 2>/dev/null; then
 		kill -TERM -"$ltp_child" 2>/dev/null || :
-		"$ltp_bb" sleep .2 || ltp_unsafe=1
+		"$ltp_bb" sleep .2 || ltp_unconfirmed "case_cleanup_sleep:$?"
 		if kill -0 -"$ltp_child" 2>/dev/null; then
 			kill -KILL -"$ltp_child" 2>/dev/null || :
 		fi
@@ -646,7 +661,7 @@ run_bounded_ltp_case() {
 	while kill -0 -"$ltp_child" 2>/dev/null; do
 		ltp_count=$((ltp_count + 1))
 		if [ "$ltp_count" -gt 20 ] || ! "$ltp_bb" sleep .1; then
-			echo "LTP runner: cannot confirm group cleanup for $ltp_name; stopping"
+			echo "LTP runner: cannot confirm group cleanup for $ltp_name; stopping pgid=$ltp_child polls=$ltp_count"
 			kill -KILL "$ltp_supervisor" 2>/dev/null || :
 			ltp_reap_supervisor "$ltp_supervisor" || :
 			return 1
@@ -656,7 +671,7 @@ run_bounded_ltp_case() {
 	ltp_reap_supervisor "$ltp_supervisor"
 	ltp_supervisor_wait_status=$?
 	if [ "$ltp_supervisor_wait_status" -ne 0 ]; then
-		ltp_unsafe=1
+		ltp_unconfirmed supervisor_wait
 	fi
 	ltp_count=0
 	while :; do
@@ -664,7 +679,7 @@ run_bounded_ltp_case() {
 		[ ! -f "$1" ] || break
 		ltp_count=$((ltp_count + 1))
 		if [ "$ltp_count" -gt 20 ] || ! "$ltp_bb" sleep .1; then
-			echo "LTP runner: actual status unknown for $ltp_name; stopping"
+			echo "LTP runner: actual status unknown for $ltp_name; stopping supervisor=$ltp_supervisor wait=$ltp_supervisor_wait_status polls=$ltp_count"
 			return 1
 		fi
 	done
@@ -676,20 +691,18 @@ run_bounded_ltp_case() {
 		echo "TIMEOUT LTP CASE $ltp_name: deadline observed; exit may have raced"
 		# A normal-looking exit at the boundary cannot be attributed to
 		# the deadline or to the case itself.
-		if [ "$ltp_deadline_raced" -ne 0 ]; then ltp_unsafe=1; fi
+		if [ "$ltp_deadline_raced" -ne 0 ]; then ltp_unconfirmed deadline_raced; fi
 		case "$ltp_result" in
 			137|143) ;;
-			*) ltp_deadline_raced=1 ;;
+			*) ltp_deadline_raced=1; ltp_unconfirmed deadline_exit_status ;;
 		esac
 		if [ "$ltp_deadline_raced" -ne 0 ]; then
 			echo "LTP runner: deadline and exit ordering unknown for $ltp_name"
-			ltp_unsafe=1
 		fi
 	fi
 	echo "FAIL LTP CASE $ltp_name : $ltp_result"
-	case "$ltp_event" in completed|deadline) ;; *) ltp_unsafe=1 ;; esac
-	if [ "$ltp_unsafe" -ne 0 ]; then
-		echo "LTP runner: monitoring or cleanup unconfirmed for $ltp_name (event=$ltp_event timer=$ltp_timer_status); stopping"
+	if [ -n "$ltp_reasons" ]; then
+		echo "LTP runner: monitoring or cleanup unconfirmed for $ltp_name (event=$ltp_event timer=$ltp_timer_status); stopping reason=$ltp_reasons scheduler=$$ pgid=$ltp_child watcher=$ltp_watchdog watcher_wait=$ltp_watchdog_wait_status timer_pid=${ltp_timer:-unknown} supervisor=$ltp_supervisor supervisor_wait=$ltp_supervisor_wait_status"
 		return 1
 	fi
 	"$ltp_bb" rm -rf "$ltp_work"
@@ -713,11 +726,12 @@ LTP_RUNNER
 		activate_libc "$libc_dir"
 		cd "$libc_dir" || return 1
 		echo "#### OS COMP TEST GROUP START ltp-${libc_dir#/} ####"
-		if ! /bin/sh "$ltp_runner_dir/runner" "$libc_dir" "$ltp_runner_dir/watcher"; then
+		/bin/sh "$ltp_runner_dir/runner" "$libc_dir" "$ltp_runner_dir/watcher" || {
+			echo "LTP runner: scheduler_status=$? libc=${libc_dir#/}"
 			echo "#### OS COMP TEST GROUP END ltp-${libc_dir#/} ####"
 			echo "LTP runner stopped; remaining cases and groups were not run."
 			return 1
-		fi
+		}
 		echo "#### OS COMP TEST GROUP END ltp-${libc_dir#/} ####"
 	done
 	/musl/busybox rm -rf "$ltp_runner_dir"

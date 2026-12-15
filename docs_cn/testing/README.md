@@ -39,6 +39,20 @@ LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP，再�
 
 默认测试按原脚本的顺序遍历各 libc 的 `ltp/testcases/bin/*` 普通文件，每项在独立进程组中无参数运行。监控进程以单次 30 秒睡眠计时，避免计时期间反复创建进程；启动和调度延迟会延长实际时间。到期后终止并检查该进程组，记录限时事件及真实退出状态。若计时、状态或组清理无法确认，则停止后续测试。主动调用 `setsid` 或 `setpgid` 脱组的后代不在清理保证范围，可能与后续用例并行。`FAIL LTP CASE` 状态行沿用原脚本格式，不表示内部断言的判断结果；需结合原始输出判读。自行重编排脚本和逐项限时的赛题合规性仍未确认。
 
+### LTP 验证入口
+
+| 入口 | 验证范围 |
+|---|---|
+| 宿主机 `just test-full rv` 或 `just test-full la` | 调用固定容器内的无过滤 `just test`，自动检查 [Runner](ltp-runner-design.md) 执行完整性 |
+| 容器内无过滤 `just test rv` 或 `just test la` | 运行完整默认调度，手工核对串口与产物 |
+| `just test` 的 `ltp:`、`ltp-batch:` 过滤和 `just test-shards` 的 LTP 分片 | 直接运行选中程序，绕过默认 watcher、计时器和清组流程 |
+
+`just test-full` 每次验证一个架构，使用公开盘快照。`FULL_TIMEOUT` 为包含构建在内的整轮秒数（默认 86400），可用 `MEM`、`SMP`、LA 的 `HOSTFWD_PORT` 指定资源。运行前确认固定镜像和测试盘已就绪。程序打印[证据目录](#回归证据与交接)，`combined.patch` 只包含已跟踪修改；未跟踪的构建输入需另行记录。
+
+`summary.json` 的 `complete` 要求宿主成功退出、QEMU 快照直载预期地址的 ELF、产物目录无 `.bin`、两套 libc 的 LTP 按盘上清单逐项启动并取得唯一状态、UnixBench 按脚本输出全部数值，且没有异常停组。缺项、重复、乱序或中断均返回非零。先查 `errors`、`last_group` 和 `last_ltp_case`，再按时间线回看原始日志。`nonzero` 与 `timeouts` 可以重叠；内部断言需另读原始输出，`complete` 不代表全部通过或平台得分。
+
+### 定向与分片回归
+
 给 `just test` 传入一个或多个过滤器，可定向或批量回归。每个过滤器会单独构建并启动 QEMU：
 
 ```sh
