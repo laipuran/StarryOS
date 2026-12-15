@@ -66,8 +66,8 @@ run arch:
 test arch *filters:
     @sh scripts/test.sh "$@"
 
-# Host: capture an unfiltered run in the fixed container.
-test-full arch:
+# Host: capture a full run, or replay with --runner <libc> <case>...
+test-full arch *args:
     @python3 -B scripts/regression.py "$@"
 
 # Host: run isolated shards in parallel.

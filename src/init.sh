@@ -109,7 +109,32 @@ if [ "${RUN_MODE:-test}" = shell ]; then
 	exit 0
 fi
 
+mount_runner() {
+	/musl/busybox mkdir /tmp/runner-disk || return 1
+	# The local LA basic-test fixture can occupy vda before the runner disk.
+	for partition in /dev/vdb1 /dev/vda1; do
+		[ -e "$partition" ] || continue
+		/musl/busybox mount -t vfat -o ro "$partition" /tmp/runner-disk || continue
+		[ -f /tmp/runner-disk/runner ] && return 0
+		/musl/busybox umount /tmp/runner-disk || return 1
+	done
+	return 1
+}
+
 if [ -n "$TEST_ONLY" ]; then
+	case "$TEST_ONLY" in
+		replay:musl|replay:glibc)
+			libc_dir=/${TEST_ONLY#replay:}
+			prepare_libc "$libc_dir"
+			activate_libc "$libc_dir"
+			mount_runner || exit 1
+			cd "$libc_dir" || exit 1
+			/bin/sh /tmp/runner-disk/guest.sh "$libc_dir"
+			status=$?
+			echo "REPLAY_STATUS=$status"
+			exit "$status"
+			;;
+	esac
 	if [ "$TEST_ONLY" = unix_abstract_bind ]; then
 		unix_fixture_mount=/root/unix_abstract_bind
 		/musl/busybox mkdir "$unix_fixture_mount"
@@ -283,18 +308,6 @@ if [ -n "$TEST_ONLY" ]; then
 	fi
 	exit "$status"
 fi
-
-mount_runner() {
-	/musl/busybox mkdir /tmp/runner-disk || return 1
-	# The local LA basic-test fixture can occupy vda before the runner disk.
-	for partition in /dev/vdb1 /dev/vda1; do
-		[ -e "$partition" ] || continue
-		/musl/busybox mount -t vfat -o ro "$partition" /tmp/runner-disk || continue
-		[ -f /tmp/runner-disk/runner ] && return 0
-		/musl/busybox umount /tmp/runner-disk || return 1
-	done
-	return 1
-}
 
 run_bounded_ltp() {
 	if ! mount_runner; then
