@@ -7,8 +7,11 @@ trap 'rm -rf -- "$scratch"' EXIT
 
 # Include the published lockfile for the host tool as well as the kernel lockfile.
 cargo vendor --locked --versioned-dirs "$scratch/kernel"
+# build-std resolves against the pinned toolchain's library/Cargo.lock.
 cargo vendor --locked --versioned-dirs \
-    --sync "$scratch/kernel/axconfig-gen-0.2.1/Cargo.toml" vendor
+    --sync "$scratch/kernel/axconfig-gen-0.2.1/Cargo.toml" \
+    --sync runner/Cargo.toml \
+    --sync "$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.toml" vendor
 
 for checksum in vendor/*/.cargo-checksum.json; do
     # Cargo can reuse a previously vendored directory.

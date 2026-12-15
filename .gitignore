@@ -4,6 +4,7 @@
 *.bin
 *.dbg
 **/target/
+!/vendor/cc-*/src/target/
 /.axconfig.*
 *.img
 /kernel-rv

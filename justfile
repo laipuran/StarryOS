@@ -149,6 +149,22 @@ test arch *filters:
     done
     exit "$status"
 
+# Host command: capture and verify one unfiltered run in the pinned container.
+test-full arch:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "$1" in rv|la) ;; *) echo 'Expected rv or la' >&2; exit 2 ;; esac
+    mkdir -p /tmp/opencode
+    out=$(mktemp -d "/tmp/opencode/full-$1-XXXXXXXX")
+    echo "Evidence: $out"
+    revision=$(git rev-parse HEAD)
+    git diff --binary "$revision" -- . > "$out/combined.patch"
+    CONTAINER_TEST_RESULTS_DIR="$out" just container env \
+        RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN="{{toolchain}}" \
+        "MEM={{memory}}" "SMP={{cpus}}" SNAPSHOT=y "HOSTFWD_PORT=${HOSTFWD_PORT:-5555}" \
+        "FULL_TIMEOUT=${FULL_TIMEOUT:-86400}" \
+        python3 -B scripts/test-shards.py --full "$1" "$revision" "{{dev_image}}"
+
 # Build each selected architecture once, then run isolated test shards in
 # parallel QEMU instances that reuse that kernel.
 test-shards arch="all" jobs="8" *selectors:

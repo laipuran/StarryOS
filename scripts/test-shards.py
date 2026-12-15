@@ -865,6 +865,16 @@ def run_tasks(
 
 
 def main() -> int:
+    if len(sys.argv) == 5 and sys.argv[1] == "--full":
+        from full_run import run_full
+
+        arch, revision, container = sys.argv[2:]
+        if arch not in ARCHES:
+            return 2
+        image = Path("testdata") / f"sdcard-{arch}.img"
+        cases = {libc: image_files(image, f"/{libc}{LTP_DIR}") for libc in LIBCS}
+        return run_full(arch, revision, container, image, cases)
+
     if len(sys.argv) < 3:
         print(
             "Usage: test-shards.py <rv|la|all> <jobs> "
