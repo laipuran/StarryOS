@@ -204,7 +204,11 @@ impl OpenOptions {
             loc.check_is_dir()?;
         }
         if self.truncate {
-            loc.entry().as_file()?.set_len(0)?;
+            if loc.filesystem().name() == "tmpfs" {
+                CachedFile::get_or_create(loc.clone()).set_len(0)?;
+            } else {
+                loc.entry().as_file()?.set_len(0)?;
+            }
         }
 
         Ok(if loc.is_dir() {
@@ -318,18 +322,20 @@ const PAGE_SIZE: usize = 4096;
 /// A single page-sized cache entry backed by a physical page.
 #[derive(Debug)]
 pub struct PageCache {
+    _charge: Option<axfs_ng_vfs::PageCharge>,
     addr: VirtAddr,
     dirty: bool,
 }
 
 impl PageCache {
-    fn new() -> VfsResult<Self> {
+    fn new(charge: Option<axfs_ng_vfs::PageCharge>) -> VfsResult<Self> {
         let addr = global_allocator()
             .alloc_pages(1, PAGE_SIZE, UsageKind::PageCache)
             .inspect_err(|err| {
                 warn!("Failed to allocate page cache: {:?}", err);
             })?;
         Ok(Self {
+            _charge: charge,
             addr: addr.into(),
             dirty: false,
         })
@@ -534,7 +540,7 @@ impl CachedFile {
         }
 
         // Page not in cache, read it
-        let mut page = PageCache::new()?;
+        let mut page = PageCache::new(self.inner.filesystem().reserve_page()?)?;
         if self.in_memory {
             page.data().fill(0);
         } else {
@@ -598,6 +604,28 @@ impl CachedFile {
         if end <= offset {
             return Ok(0);
         }
+        if self.in_memory {
+            // Reading a hole must work even when the mount has no free pages.
+            static ZERO: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+            let mut pos = offset;
+            while pos < end {
+                let pn = (pos / PAGE_SIZE as u64) as u32;
+                let start = pos as usize % PAGE_SIZE;
+                let count = (PAGE_SIZE - start).min((end - pos) as usize);
+                let n = self.with_page(pn, |page| {
+                    let data: &[u8] = match page {
+                        Some(page) => page.data(),
+                        None => &ZERO,
+                    };
+                    dst.write(&data[start..start + count])
+                })?;
+                pos += n as u64;
+                if n < count {
+                    break;
+                }
+            }
+            return Ok((pos - offset) as usize);
+        }
         self.with_pages(
             offset..end,
             |_| Ok(0),
@@ -610,6 +638,9 @@ impl CachedFile {
     }
 
     fn write_at_locked(&self, mut buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+        if self.in_memory {
+            return self.write_at_prefix_locked(buf, offset);
+        }
         let end = offset + buf.remaining() as u64;
         self.with_pages(
             offset..end,
@@ -757,28 +788,26 @@ impl CachedFile {
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
         let file = self.inner.entry().as_file()?;
+        let mut guard = self.shared.page_cache.lock();
         let old_len = file.len()?;
         file.set_len(len)?;
 
         let old_last_page = (old_len / PAGE_SIZE as u64) as u32;
-        let new_last_page = (len / PAGE_SIZE as u64) as u32;
         if old_len < len {
-            let mut guard = self.shared.page_cache.lock();
             if let Some(page) = guard.get_mut(&old_last_page) {
                 let page_start = old_last_page as u64 * PAGE_SIZE as u64;
                 let old_page_offset = (old_len - page_start) as usize;
                 let new_page_offset = (len - page_start).min(PAGE_SIZE as u64) as usize;
                 page.data()[old_page_offset..new_page_offset].fill(0);
             }
-        } else if old_last_page > new_last_page {
+        } else if old_len > len {
             // For truncating, we need to remove all pages that are beyond the
             // new length
             // TODO(mivik): can this be more efficient?
-            let mut guard = self.shared.page_cache.lock();
             let keys = guard
                 .iter()
                 .map(|(k, _)| *k)
-                .filter(|it| *it > new_last_page)
+                .filter(|it| u64::from(*it) * PAGE_SIZE as u64 >= len)
                 .collect::<Vec<_>>();
             for pn in keys {
                 if let Some(mut page) = guard.pop(&pn)

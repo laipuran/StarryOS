@@ -1,8 +1,27 @@
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use inherit_methods_macro::inherit_methods;
 
-use crate::{DirEntry, VfsResult};
+use crate::{DirEntry, VfsError, VfsResult};
+
+/// A reservation follows the cached page, including allocation failure and eviction.
+#[derive(Debug)]
+pub struct PageCharge(Arc<AtomicU64>);
+
+impl PageCharge {
+    pub fn reserve(free: &Arc<AtomicU64>) -> VfsResult<Self> {
+        free.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .map_err(|_| VfsError::StorageFull)?;
+        Ok(Self(free.clone()))
+    }
+}
+
+impl Drop for PageCharge {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 pub struct StatFs {
     pub fs_type: u32,
@@ -21,6 +40,11 @@ pub struct StatFs {
 
 /// Trait for filesystem operations
 pub trait FilesystemOps: Send + Sync {
+    /// Reserves backing storage for a new in-memory file page.
+    fn reserve_page(&self) -> VfsResult<Option<PageCharge>> {
+        Ok(None)
+    }
+
     /// Gets the name of the filesystem
     fn name(&self) -> &str;
 

@@ -1,14 +1,22 @@
 use alloc::{borrow::ToOwned, string::String, sync::Arc};
-use core::{any::Any, borrow::Borrow, cmp::Ordering, task::Context, time::Duration};
+use core::{
+    any::Any,
+    borrow::Borrow,
+    cmp::Ordering,
+    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
+    task::Context,
+    time::Duration,
+};
 
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileNodeOps, Filesystem,
     FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    Reference, StatFs, VfsError, VfsResult, WeakDirEntry,
+    PageCharge, Reference, StatFs, VfsError, VfsResult, WeakDirEntry,
 };
 use axpoll::{IoEvents, Pollable};
 use axsync::Mutex;
 use hashbrown::HashMap;
+use memory_addr::PAGE_SIZE_4K;
 use slab::Slab;
 
 use crate::pseudofs::dummy_stat_fs;
@@ -52,6 +60,7 @@ impl Borrow<str> for FileName {
 
 /// A simple in-memory filesystem that supports basic file operations.
 pub struct MemoryFs {
+    capacity: Option<(u64, Arc<AtomicU64>)>,
     inodes: Mutex<Slab<Arc<Inode>>>,
     root: Mutex<Option<DirEntry>>,
 }
@@ -60,7 +69,15 @@ impl MemoryFs {
     /// Creates a new empty memory filesystem.
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> Filesystem {
+        Self::with_limit(None)
+    }
+
+    pub fn with_limit(bytes: Option<u64>) -> Filesystem {
         let fs = Arc::new(Self {
+            capacity: bytes.filter(|&n| n != 0).map(|n| {
+                let pages = n.div_ceil(PAGE_SIZE_4K as u64);
+                (pages, Arc::new(AtomicU64::new(pages)))
+            }),
             inodes: Mutex::new(Slab::new()),
             root: Mutex::default(),
         });
@@ -92,7 +109,22 @@ impl FilesystemOps for MemoryFs {
     }
 
     fn stat(&self) -> VfsResult<StatFs> {
-        Ok(dummy_stat_fs(0x01021994))
+        let mut stat = dummy_stat_fs(0x01021994);
+        if let Some((total, free)) = &self.capacity {
+            stat.block_size = PAGE_SIZE_4K as u32;
+            stat.fragment_size = stat.block_size;
+            stat.blocks = *total;
+            stat.blocks_free = free.load(AtomicOrdering::Relaxed);
+            stat.blocks_available = stat.blocks_free;
+        }
+        Ok(stat)
+    }
+
+    fn reserve_page(&self) -> VfsResult<Option<PageCharge>> {
+        self.capacity
+            .as_ref()
+            .map(|(_, free)| PageCharge::reserve(free))
+            .transpose()
     }
 }
 
