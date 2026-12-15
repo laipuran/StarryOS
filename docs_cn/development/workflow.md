@@ -15,6 +15,8 @@
 | `just lint` | 只运行双架构 Clippy。 |
 | `just clean` | 清理构建产物，不删除测试盘。 |
 | `just vendor` | 按锁文件更新本地依赖源码；需要联网。 |
+| `just vendor refresh axtask` | 离线更新指定本地路径依赖的校验清单，可传多个 crate 名。 |
+| `just vendor check` | 比较实际文件和清单；在宿主机有 Git 元数据时同时检查被忽略的文件。 |
 | `just images [rv\|la\|all]` | 下载并校验公开测试盘；默认下载两架构。 |
 | `just run rv` | 构建并启动 RV 内核镜像，进入 BusyBox 交互 shell。 |
 | `just run la` | 构建并启动 LA ELF，进入 BusyBox 交互 shell。 |
