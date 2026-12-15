@@ -6,7 +6,7 @@ use linux_raw_sys::general::{
     __kernel_clockid_t, CAP_SYS_TIME, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC,
     CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
     CLOCK_REALTIME_ALARM, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, itimerval, timespec,
-    timeval,
+    timeval, timezone,
 };
 use starry_vm::{VmMutPtr, VmPtr};
 
@@ -50,8 +50,17 @@ pub fn sys_clock_settime(clock_id: __kernel_clockid_t, ts: *const timespec) -> A
     Ok(0)
 }
 
-pub fn sys_gettimeofday(ts: *mut timeval) -> AxResult<isize> {
-    ts.vm_write(timeval::from_time_value(realtime()))?;
+pub fn sys_gettimeofday(tv: *mut timeval, tz: *mut timezone) -> AxResult<isize> {
+    if let Some(tv) = tv.nullable() {
+        tv.vm_write(timeval::from_time_value(realtime()))?;
+    }
+    if let Some(tz) = tz.nullable() {
+        // The kernel uses UTC and has no configurable legacy timezone.
+        tz.vm_write(timezone {
+            tz_minuteswest: 0,
+            tz_dsttime: 0,
+        })?;
+    }
     Ok(0)
 }
 
