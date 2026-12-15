@@ -74,6 +74,35 @@ impl SocketAddrExt for SocketAddr {
     }
 }
 
+fn decode_ipv4(addr: &sockaddr_in) -> SocketAddrV4 {
+    SocketAddrV4::new(
+        Ipv4Addr::from_bits(u32::from_be(addr.sin_addr.s_addr)),
+        u16::from_be(addr.sin_port),
+    )
+}
+
+pub(super) fn read_ipv4_bind(
+    addr: UserConstPtr<sockaddr>,
+    addrlen: socklen_t,
+) -> AxResult<SocketAddrEx> {
+    let len = addrlen as usize;
+    if !(size_of::<sockaddr_in>()..=size_of::<__kernel_sockaddr_storage>()).contains(&len) {
+        return Err(AxError::InvalidInput);
+    }
+    // Linux copies the entire supplied address, including trailing padding.
+    let bytes = addr.cast::<u8>().get_as_slice(len)?;
+    // SAFETY: the checked slice covers sockaddr_in, whose fields accept all bit patterns.
+    let addr_in = unsafe { bytes.as_ptr().cast::<sockaddr_in>().read_unaligned() };
+    let v4 = decode_ipv4(&addr_in);
+    match addr_in.sin_family as u32 {
+        AF_INET => {}
+        // inet_bind accepts legacy zero-initialized wildcard addresses.
+        AF_UNSPEC if v4.ip().is_unspecified() => {}
+        _ => return Err(AxError::from(LinuxError::EAFNOSUPPORT)),
+    }
+    Ok(SocketAddrEx::Ip(SocketAddr::V4(v4)))
+}
+
 impl SocketAddrExt for SocketAddrV4 {
     fn read_from_user(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> AxResult<Self> {
         if addrlen != size_of::<sockaddr_in>() as socklen_t {
@@ -84,10 +113,7 @@ impl SocketAddrExt for SocketAddrV4 {
             return Err(AxError::from(LinuxError::EAFNOSUPPORT));
         }
 
-        Ok(SocketAddrV4::new(
-            Ipv4Addr::from_bits(u32::from_be(addr_in.sin_addr.s_addr)),
-            u16::from_be(addr_in.sin_port),
-        ))
+        Ok(decode_ipv4(addr_in))
     }
 
     fn write_to_user(&self, addr: UserPtr<sockaddr>, addrlen: &mut socklen_t) -> AxResult<()> {

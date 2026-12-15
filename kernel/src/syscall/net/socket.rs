@@ -66,10 +66,13 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> AxResult<isize> {
 }
 
 pub fn sys_bind(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> AxResult<isize> {
-    let addr = SocketAddrEx::read_from_user(addr, addrlen)?;
+    let socket = Socket::from_fd(fd)?;
+    let addr = match &socket.0 {
+        SocketInner::Tcp(_) | SocketInner::Udp(_) => super::addr::read_ipv4_bind(addr, addrlen)?,
+        _ => SocketAddrEx::read_from_user(addr, addrlen)?,
+    };
     debug!("sys_bind <= fd: {fd}, addr: {addr:?}");
 
-    let socket = Socket::from_fd(fd)?;
     // UID transitions leave capability masks unchanged, so only euid 0 is trusted here.
     // Port 0 remains an ephemeral-port request.
     if matches!(&addr, SocketAddrEx::Ip(addr) if addr.port() != 0 && addr.port() < 1024)
