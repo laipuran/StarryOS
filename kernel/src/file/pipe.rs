@@ -37,6 +37,7 @@ const RING_BUFFER_INIT_SIZE: usize = 65536; // 64 KiB
 
 struct Shared {
     buffer: Mutex<HeapRb<u8>>,
+    closed: AtomicBool,
     poll_rx: PollSet,
     poll_tx: PollSet,
     poll_close: PollSet,
@@ -50,6 +51,8 @@ pub struct Pipe {
 }
 impl Drop for Pipe {
     fn drop(&mut self) {
+        // Publish closure before waking the peer: shared is dropped after this method.
+        self.shared.closed.store(true, Ordering::Release);
         self.shared.poll_close.wake();
     }
 }
@@ -58,6 +61,7 @@ impl Pipe {
     pub fn new() -> (Pipe, Pipe) {
         let shared = Arc::new(Shared {
             buffer: Mutex::new(HeapRb::new(RING_BUFFER_INIT_SIZE)),
+            closed: AtomicBool::new(false),
             poll_rx: PollSet::new(),
             poll_tx: PollSet::new(),
             poll_close: PollSet::new(),
@@ -90,7 +94,7 @@ impl Pipe {
     }
 
     pub fn closed(&self) -> bool {
-        Arc::strong_count(&self.shared) == 1
+        self.shared.closed.load(Ordering::Acquire)
     }
 
     pub fn capacity(&self) -> usize {
