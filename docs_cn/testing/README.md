@@ -67,7 +67,23 @@ LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP，再�
 | 容器内无过滤 `just test rv` 或 `just test la` | 运行完整默认调度，手工核对串口与产物 |
 | `just test` 的 `ltp:` 过滤和 `just test-shards` 的 LTP 分片（含 `ltp-batch:`） | 直接运行选中程序，绕过默认 Runner 的限时和清组流程 |
 
-`just test-full` 每次验证一个架构，使用公开盘快照。`FULL_TIMEOUT` 为包含构建在内的整轮秒数（默认 86400），可用 `MEM`、`SMP`、LA 的 `HOSTFWD_PORT` 指定资源。运行前确认固定镜像和测试盘已就绪。程序打印[证据目录](#回归证据与交接)，`combined.patch` 只包含已跟踪修改；未跟踪的构建输入需另行记录。
+`just test-full` 每次验证一个架构，使用公开盘快照。`FULL_TIMEOUT` 为默认流程包含构建在内的整轮秒数（默认 86400），可用 `MEM`、`SMP` 指定资源。LA 自动选择空闲转发端口，也可指定 `HOSTFWD_PORT`。运行前确认固定镜像和测试盘已就绪。程序打印[证据目录](#回归证据与交接)，`inputs.json` 列出未跟踪文件；用 `--input <相对路径>` 逐个将未跟踪的构建输入加入 `combined.patch`。
+
+宿主机自动化直接调用 `python3 -B scripts/regression.py`，参数与 `just test-full` 相同：
+
+```sh
+just test-full rv --runner musl getpid01 fork01
+just test-full la --guest glibc /path/to/probe.sh
+just test-full rv --patch /path/to/first.patch --patch /path/to/second.patch
+```
+
+`--runner` 在同一客体里按指定顺序为每项创建独立临时目录，链接原盘文件，逐项启动真实 Runner。`--guest` 将脚本放入私有辅助盘副本，客体在选定 libc 目录运行 `/bin/sh`，`$1` 是该目录的绝对路径，脚本应返回 0。两者都在准备好辅助盘后开始计时。`summary.json` 的 `mode` 区分 `runner`、`guest` 和默认的 `full`；定向结果只用于工单验证。
+
+`--patch` 在当前仓库旁创建分离工作树，先应用当前差异和指定输入，再依次应用补丁，冲突即停。工作树和证据保留供核对，`inputs.json` 记录补丁顺序、来源和 SHA-256。缺盘时硬链接主工作树的对应盘，要求同一文件系统。组合运行结束后可在该工作树核对 `git diff --binary HEAD` 与 `combined.patch`。
+
+QEMU 启动后，串口首次出现以 `panicked at ` 开头的行时，脚本继续采集 2 秒回溯，再终止本轮命令组并判为未完成。原始日志保留采集期间的全部输出。`summary.json` 的 `first_panic` 记录首次 panic 的原始行号、源码位置和可用的下一行摘要，结合 `last_ltp_case` 定位现场。
+
+单项 LTP 启动后 60 秒宿主时间仍未收到状态时，时间线和 `stalls` 记录提醒。客体时钟可能较慢，提醒不改变 Runner 限时、退出状态或调度顺序。
 
 `summary.json` 的 `complete` 要求宿主成功退出、QEMU 快照直载预期地址的 ELF、产物目录无 `.bin`、两套 libc 的 LTP 按盘上清单逐项启动并取得唯一状态、UnixBench 按脚本输出全部数值，且没有异常停组。缺项、重复、乱序或中断均返回非零。先查 `errors`、`last_group` 和 `last_ltp_case`，再按时间线回看原始日志。`nonzero` 与 `timeouts` 可以重叠；内部断言需另读原始输出，`complete` 不代表全部通过或平台得分。
 

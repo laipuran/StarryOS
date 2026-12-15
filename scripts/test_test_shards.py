@@ -1,5 +1,6 @@
 import csv
 import importlib.util
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,10 +14,36 @@ assert SPEC is not None and SPEC.loader is not None
 test_shards = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = test_shards
 SPEC.loader.exec_module(test_shards)
-coverage = run_path(str(SCRIPT.with_name("full_run.py")))["coverage"]
+full_run = run_path(str(SCRIPT.with_name("full_run.py")))
+coverage = full_run["coverage"]
 
 
 class FullRunTest(unittest.TestCase):
+    def test_panic_keeps_trace_then_stops_silent_guest(self):
+        command = ["timeout", "-k", "1s", "8s", "sh", "-c",
+                   "echo 'Launching: qemu-system-riscv64'; "
+                   "echo 'panicked at library/alloc/src/alloc.rs:437:13:'; "
+                   "echo 'Backtrace: TaskStack::alloc'; sleep 30"]
+        with tempfile.TemporaryFile() as raw, tempfile.TemporaryFile(mode="w+") as timeline:
+            status, launches = full_run["capture"](command, raw, timeline)
+            self.assertEqual(len(launches), 1)
+            self.assertNotIn(status, (0, 124))
+            raw.seek(0)
+            self.assertIn(b"Backtrace: TaskStack::alloc", raw.read())
+
+    def test_panic_report_is_bounded(self):
+        result = self.check_log([
+            "RUN LTP CASE a", "panicked at src/main.rs:4:1:",
+            "memory allocation of 262144 bytes failed", "Backtrace:",
+            *(["panicked at another.rs:1:1:"] * 100),
+        ])
+        self.assertEqual(sum("panicked at" in e for e in result["errors"]), 1)
+        self.assertEqual(result["last_ltp_case"], "musl:a")
+        self.assertEqual(result["first_panic"], {
+            "line": 3, "location": "panicked at src/main.rs:4:1:",
+            "next_line": "memory allocation of 262144 bytes failed",
+        })
+
     def check_log(self, cases, bench="Unixbench PIPE test(lps): 12"):
         lines = [
             "#### OS COMP TEST GROUP START ltp-musl ####",

@@ -308,6 +308,7 @@ if [[ -n "${QEMU_ARGS:-}" ]]; then
     qemu_args+=("${extra_args[@]}")
 fi
 
+python3 -B scripts/full_run.py "$arch" "$test_image_for_qemu" "$snapshot" "$qemu" "${qemu_args[@]}"
 "$qemu" --version | head -n 1
 printf 'Launching:'
 printf ' %q' "$qemu" "${qemu_args[@]}"
