@@ -626,9 +626,14 @@ run_bounded_ltp_case() {
 	ltp_count=0
 	if kill -0 -"$ltp_watchdog" 2>/dev/null; then
 		kill -KILL -"$ltp_watchdog" 2>/dev/null || :
-		"$ltp_bb" sleep .1 || ltp_unsafe=1
-		kill -0 -"$ltp_watchdog" 2>/dev/null &&
-			ltp_unsafe=1
+		while kill -0 -"$ltp_watchdog" 2>/dev/null; do
+			ltp_count=$((ltp_count + 1))
+			if [ "$ltp_count" -gt 20 ] ||
+				! "$ltp_bb" sleep .1; then
+				ltp_unsafe=1
+				break
+			fi
+		done
 	fi
 
 	ltp_deadline_raced=0
