@@ -17,13 +17,13 @@
 | `just vendor` | 按锁文件更新本地依赖源码；需要联网。 |
 | `just images [rv\|la\|all]` | 下载并校验公开测试盘；默认下载两架构。 |
 | `just run rv` | 构建并启动 RV 内核镜像，进入 BusyBox 交互 shell。 |
-| `just run la` | 构建并启动 LA 本地平坦镜像，进入 BusyBox 交互 shell。 |
+| `just run la` | 构建并启动 LA ELF，进入 BusyBox 交互 shell。 |
 | `just test rv [过滤器 ...]` | 运行 RV 全量测试，或按给定过滤器逐项运行。 |
 | `just test la [过滤器 ...]` | 运行 LA 全量测试，或按给定过滤器逐项运行。 |
 | `just debug rv\|la` | 使用现有 GDB 启动流程进行底层调试；与比赛运行入口分开。 |
 | `just ci-test rv\|la` | 运行 BusyBox shell 冒烟检查；需要对应架构的 `testdata/sdcard-*.img`，用 `just images rv\|la` 准备。 |
 
-`just run` 用来启动系统并交互使用。RV 本地运行直接加载对应模式的 ELF，与 `make all` 生成的评测 ELF 使用相同的 QEMU 物理装载布局；RV 使用 MMIO 块设备。LA 本地运行仍使用平坦镜像并使用 PCI 块设备。退出 BusyBox shell 后，客体内核进入空闲状态，QEMU 仍保持运行；在终端按 `Ctrl-A`、再按 `X` 退出 QEMU。该命令挂载对应测试盘，不自动运行测试脚本。
+`just run` 直接加载对应模式的 ELF，RV 使用 MMIO 块设备，LA 使用 PCI 块设备。退出 BusyBox shell 后，客体内核进入空闲状态，QEMU 仍保持运行；在终端按 `Ctrl-A`、再按 `X` 退出 QEMU。该命令挂载对应测试盘，不自动运行测试脚本。
 
 ```sh
 just run rv
@@ -38,7 +38,7 @@ just test rv ltp:open10 ltp:openat01 basic_testcode.sh
 just test la ltp:musl:open10 ltp:glibc:open10
 ```
 
-`run` 和 `test` 都会为所选架构重新构建本地启动镜像，并使用相同的 QEMU 设备参数。RV 的评测与本地构建都显式选择 MMIO 总线驱动以匹配 QEMU 的 VirtIO MMIO 设备；本地 RV run/test 将各自的 ELF 直接交给 QEMU。LA 保持其 PCI 启动路径。测试盘默认以 `-snapshot` 挂载，写入留在临时层。只有明确需要保存交互操作或测试对测试盘的修改时，才设置 `SNAPSHOT=n`，例如 `SNAPSHOT=n just run rv`。
+`run` 和 `test` 会为所选架构重新构建本地 ELF。按[回归故障定位](../testing/README.md#回归故障定位)核对实际加载地址和启动参数。测试盘默认以 `-snapshot` 挂载，写入留在临时层。硬链接到主工作树的公开盘必须使用快照。只有在独立副本上需要保存修改时，才设置 `SNAPSHOT=n`。
 
 QEMU 参数可通过环境变量调整：
 
