@@ -78,8 +78,9 @@ check:
     just fmt-check
     just lint
 
-vendor:
-    sh scripts/vendor.sh
+# Online sync without arguments; offline: check or refresh <crate>...
+vendor *args:
+    @sh scripts/vendor.sh "$@"
 
 images arch="all":
     sh scripts/fetch-test-images.sh "{{arch}}"
