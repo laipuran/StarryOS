@@ -20,16 +20,13 @@ pub fn sys_sched_yield() -> AxResult<isize> {
     Ok(0)
 }
 
-fn sleep_impl(clock: impl Fn() -> TimeValue, dur: TimeValue) -> TimeValue {
+fn sleep_impl(dur: TimeValue) -> TimeValue {
     debug!("sleep_impl <= {dur:?}");
 
-    let start = clock();
-
-    // TODO: currently ignoring concrete clock type
-    // We detect EINTR manually if the slept time is not enough.
+    // A concurrent clock_settime must not change elapsed time.
+    let start = axhal::time::monotonic_time();
     let _ = block_on(interruptible(sleep(dur)));
-
-    clock() - start
+    axhal::time::monotonic_time() - start
 }
 
 /// Sleep some nanoseconds
@@ -38,7 +35,7 @@ pub fn sys_nanosleep(req: *const timespec, rem: *mut timespec) -> AxResult<isize
     let req = unsafe { req.vm_read_uninit()?.assume_init() }.try_into_time_value()?;
     debug!("sys_nanosleep <= req: {req:?}");
 
-    let actual = sleep_impl(axhal::time::monotonic_time, req);
+    let actual = sleep_impl(req);
 
     if let Some(diff) = req.checked_sub(actual) {
         debug!("sys_nanosleep => rem: {diff:?}");
@@ -58,7 +55,7 @@ pub fn sys_clock_nanosleep(
     rem: *mut timespec,
 ) -> AxResult<isize> {
     let clock = match clock_id as u32 {
-        CLOCK_REALTIME => axhal::time::wall_time,
+        CLOCK_REALTIME => crate::time::realtime,
         CLOCK_MONOTONIC => axhal::time::monotonic_time,
         CLOCK_THREAD_CPUTIME_ID => return Err(AxError::OperationNotSupported),
         _ => return Err(AxError::InvalidInput),
@@ -73,7 +70,7 @@ pub fn sys_clock_nanosleep(
         req
     };
 
-    let actual = sleep_impl(clock, dur);
+    let actual = sleep_impl(dur);
 
     if let Some(diff) = dur.checked_sub(actual) {
         debug!("sys_clock_nanosleep => rem: {diff:?}");

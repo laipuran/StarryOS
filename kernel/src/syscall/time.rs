@@ -1,5 +1,5 @@
 use axerrno::{AxError, AxResult, LinuxError};
-use axhal::time::{TimeValue, monotonic_time, monotonic_time_nanos, nanos_to_ticks, wall_time};
+use axhal::time::{TimeValue, monotonic_time, monotonic_time_nanos, nanos_to_ticks};
 use axtask::current;
 use kspin::SpinNoIrq;
 use linux_raw_sys::general::{
@@ -12,12 +12,12 @@ use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::{
     task::{AsThread, ITimerType},
-    time::TimeValueLike,
+    time::{TimeValueLike, realtime, set_realtime},
 };
 
 fn clock_source(clock_id: __kernel_clockid_t) -> AxResult<fn() -> TimeValue> {
     Ok(match clock_id as u32 {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM => wall_time,
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM => realtime,
         CLOCK_MONOTONIC
         | CLOCK_MONOTONIC_RAW
         | CLOCK_MONOTONIC_COARSE
@@ -37,8 +37,21 @@ pub fn sys_clock_gettime(clock_id: __kernel_clockid_t, ts: *mut timespec) -> AxR
     Ok(0)
 }
 
+pub fn sys_clock_settime(clock_id: __kernel_clockid_t, ts: *const timespec) -> AxResult<isize> {
+    if clock_id as u32 != CLOCK_REALTIME {
+        return Err(AxError::InvalidInput);
+    }
+    // SAFETY: timespec contains only integer fields.
+    let time = unsafe { ts.vm_read_uninit()?.assume_init() }.try_into_time_value()?;
+    if !has_sys_time_cap() {
+        return Err(AxError::from(LinuxError::EPERM));
+    }
+    set_realtime(time)?;
+    Ok(0)
+}
+
 pub fn sys_gettimeofday(ts: *mut timeval) -> AxResult<isize> {
-    ts.vm_write(timeval::from_time_value(wall_time()))?;
+    ts.vm_write(timeval::from_time_value(realtime()))?;
     Ok(0)
 }
 
@@ -316,7 +329,7 @@ fn do_adjtimex(tx_ptr: *mut Timex) -> AxResult<isize> {
         }
     }
 
-    let now = wall_time();
+    let now = realtime();
     let subsec = if (state.status & STA_NANO) != 0 {
         now.subsec_nanos() as i64
     } else {

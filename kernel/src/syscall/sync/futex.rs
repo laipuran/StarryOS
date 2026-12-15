@@ -67,7 +67,7 @@ pub fn sys_futex(
                 Some(if command == FUTEX_WAIT {
                     wall_time().saturating_add(ts)
                 } else if realtime {
-                    ts
+                    wall_time().saturating_add(ts.saturating_sub(crate::time::realtime()))
                 } else {
                     wall_time().saturating_add(ts.saturating_sub(monotonic_time()))
                 })
