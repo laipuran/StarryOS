@@ -26,10 +26,25 @@ pub use highlevel::*;
 
 static EXTRA_BLOCK_DEVICES: Once<Mutex<Vec<AxBlockDevice>>> = Once::new();
 
-/// Initializes the filesystem subsystem using the first available block device.
+/// Initializes the root filesystem and retains the remaining block devices.
 pub fn init_filesystems(mut block_devs: AxDeviceContainer<AxBlockDevice>) {
     info!("Initialize filesystem subsystem...");
 
+    // MMIO and PCI can enumerate the same root and partitioned data disks
+    // in opposite orders. Prefer a whole-disk ext superblock when present.
+    #[cfg(feature = "ext4")]
+    if block_devs.len() > 1 {
+        let root = block_devs.iter_mut().rposition(|dev| {
+            let mut sector = [0; 512];
+            dev.block_size() == sector.len()
+                && dev.num_blocks() > 2
+                && dev.read_block(2, &mut sector).is_ok()
+                && sector[56..58] == [0x53, 0xef]
+        });
+        if let Some(index) = root {
+            block_devs[index..].rotate_left(1);
+        }
+    }
     let dev = block_devs.take_one().expect("No block device found!");
     info!("  use block device 0: {:?}", dev.device_name());
 
