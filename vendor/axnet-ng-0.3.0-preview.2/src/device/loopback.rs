@@ -37,10 +37,10 @@ impl Device for LoopbackDevice {
 
     fn recv(&mut self, buffer: &mut PacketBuffer<()>, _timestamp: Instant) -> bool {
         self.buffer.dequeue().ok().is_some_and(|(_, rx_buf)| {
-            buffer
-                .enqueue(rx_buf.len(), ())
-                .unwrap()
-                .copy_from_slice(rx_buf);
+            let Ok(dst) = buffer.enqueue(rx_buf.len(), ()) else {
+                return false;
+            };
+            dst.copy_from_slice(rx_buf);
             true
         })
     }

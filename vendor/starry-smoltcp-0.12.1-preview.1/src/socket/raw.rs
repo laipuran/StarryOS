@@ -12,7 +12,39 @@ use crate::wire::{IpProtocol, IpRepr, IpVersion};
 #[cfg(feature = "proto-ipv4")]
 use crate::wire::{Ipv4Packet, Ipv4Repr};
 #[cfg(feature = "proto-ipv6")]
-use crate::wire::{Ipv6Packet, Ipv6Repr};
+use crate::wire::{Ipv6Packet, Ipv6Repr, IPV6_HEADER_LEN, ip::checksum};
+
+/// Locate the upper-layer payload after the IPv6 option and routing headers.
+#[cfg(feature = "proto-ipv6")]
+pub fn ipv6_payload(packet: &Ipv6Packet<&[u8]>) -> Option<(IpProtocol, usize)> {
+    let mut next = packet.next_header();
+    let mut offset = IPV6_HEADER_LEN;
+    let mut data = packet.payload();
+    while matches!(
+        next,
+        IpProtocol::HopByHop | IpProtocol::Ipv6Opts | IpProtocol::Ipv6Route
+    ) {
+        let len = (*data.get(1)? as usize + 1) * 8;
+        next = data[0].into();
+        data = data.get(len..)?;
+        offset += len;
+    }
+    Some((next, offset))
+}
+
+/// RFC 8200 upper-layer checksum including the IPv6 pseudo-header.
+#[cfg(feature = "proto-ipv6")]
+pub fn ipv6_checksum(packet: &Ipv6Packet<&[u8]>, protocol: IpProtocol, data: &[u8]) -> u16 {
+    !checksum::combine(&[
+        checksum::pseudo_header_v6(
+            &packet.src_addr(),
+            &packet.dst_addr(),
+            protocol,
+            data.len() as u32,
+        ),
+        checksum::data(data),
+    ])
+}
 
 /// Error returned by [`Socket::bind`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -86,6 +118,10 @@ pub type PacketBuffer<'a> = crate::storage::PacketBuffer<'a, ()>;
 pub struct Socket<'a> {
     ip_version: Option<IpVersion>,
     ip_protocol: Option<IpProtocol>,
+    #[cfg(feature = "proto-ipv6")]
+    checksum_offset: Option<usize>,
+    #[cfg(feature = "proto-ipv6")]
+    icmp_filter: [u32; 8],
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
     #[cfg(feature = "async")]
@@ -106,6 +142,10 @@ impl<'a> Socket<'a> {
         Socket {
             ip_version,
             ip_protocol,
+            #[cfg(feature = "proto-ipv6")]
+            checksum_offset: None,
+            #[cfg(feature = "proto-ipv6")]
+            icmp_filter: [0; 8],
             rx_buffer,
             tx_buffer,
             #[cfg(feature = "async")]
@@ -148,6 +188,62 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "async")]
     pub fn register_send_waker(&mut self, waker: &Waker) {
         self.tx_waker.register(waker)
+    }
+
+    /// Optional checksum field offset relative to the upper-layer payload.
+    #[cfg(feature = "proto-ipv6")]
+    pub fn checksum_offset(&self) -> Option<usize> {
+        self.checksum_offset
+    }
+
+    /// Configure checksum validation before a packet enters the receive queue.
+    #[cfg(feature = "proto-ipv6")]
+    pub fn set_checksum_offset(&mut self, offset: Option<usize>) {
+        self.checksum_offset = offset;
+    }
+
+    /// ICMPv6 type mask. A set bit blocks that type.
+    #[cfg(feature = "proto-ipv6")]
+    pub fn icmp_filter(&mut self) -> &mut [u32; 8] {
+        &mut self.icmp_filter
+    }
+
+    // Keep the wire header: rebuilding it from Ipv6Repr loses traffic class
+    // and cannot represent extension headers for recvmsg ancillary data.
+    #[cfg(feature = "proto-ipv6")]
+    pub(crate) fn process_ipv6(&mut self, packet: &Ipv6Packet<&[u8]>) -> bool {
+        if self
+            .ip_version
+            .is_some_and(|version| version != IpVersion::Ipv6)
+        {
+            return false;
+        }
+        let Some((protocol, offset)) = ipv6_payload(packet) else {
+            return false;
+        };
+        if self.ip_protocol.is_some_and(|p| p != protocol) {
+            return false;
+        }
+        let bytes = &packet.as_ref()[..IPV6_HEADER_LEN + packet.payload().len()];
+        let data = &bytes[offset..];
+        if protocol == IpProtocol::Icmpv6
+            && data
+                .first()
+                .is_some_and(|&ty| self.icmp_filter[ty as usize / 32] & (1 << (ty % 32)) != 0)
+        {
+            return true;
+        }
+        if let Some(offset) = self.checksum_offset {
+            if offset.saturating_add(2) > data.len() || ipv6_checksum(packet, protocol, data) != 0 {
+                return true;
+            }
+        }
+        if let Ok(buf) = self.rx_buffer.enqueue(bytes.len(), ()) {
+            buf.copy_from_slice(bytes);
+            #[cfg(feature = "async")]
+            self.rx_waker.wake();
+        }
+        true
     }
 
     /// Return the IP version the socket is bound to.

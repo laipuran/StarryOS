@@ -43,6 +43,23 @@ impl Service {
         self.router.dispatch(timestamp)
     }
 
+    // Loopback has no Ethernet MTU. Submit the complete packet to the local
+    // device and let normal ingress demultiplex it before the sender can close.
+    pub fn send_loopback_v6(&mut self, packet: &[u8]) -> axerrno::AxResult {
+        let dst = IpAddress::Ipv6(core::net::Ipv6Addr::LOCALHOST);
+        let rule = self
+            .router
+            .table
+            .lookup(&dst)
+            .ok_or(axerrno::LinuxError::ENETUNREACH)?;
+        if !self.router.devices[rule.dev].send(dst, packet, now()) {
+            return Err(axerrno::AxError::WouldBlock);
+        }
+        let mut sockets = SOCKET_SET.inner.lock();
+        while self.poll(&mut sockets) {}
+        Ok(())
+    }
+
     pub fn get_source_address(&self, dst_addr: &IpAddress) -> IpAddress {
         let Some(rule) = self.router.table.lookup(dst_addr) else {
             panic!("no route to destination: {dst_addr}");

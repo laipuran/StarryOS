@@ -1,26 +1,28 @@
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use axerrno::{AxError, AxResult};
-use linux_raw_sys::net::{SCM_RIGHTS, SOL_SOCKET, cmsghdr};
+use axnet::{CMsgData, raw::Control};
+use linux_raw_sys::net::*;
 
 use crate::{
     file::{FileLike, get_file_like},
-    mm::{UserConstPtr, UserPtr},
+    mm::UserPtr,
 };
 
 pub enum CMsg {
     Rights { fds: Vec<Arc<dyn FileLike>> },
 }
 impl CMsg {
-    pub fn parse(hdr: &cmsghdr) -> AxResult<Self> {
-        if hdr.cmsg_len < size_of::<cmsghdr>() {
-            return Err(AxError::InvalidInput);
-        }
-
-        let data =
-            UserConstPtr::<u8>::from((hdr as *const cmsghdr as usize) + size_of::<cmsghdr>())
-                .get_as_slice(hdr.cmsg_len - size_of::<cmsghdr>())?;
+    pub fn parse(hdr: cmsghdr, data: &[u8]) -> AxResult<CMsgData> {
         Ok(match (hdr.cmsg_level as u32, hdr.cmsg_type as u32) {
+            (SOL_IPV6, kind @ (IPV6_HOPLIMIT | IPV6_TCLASS)) => {
+                let value = i32::from_ne_bytes(data.try_into().map_err(|_| AxError::InvalidInput)?);
+                Box::new(if kind == IPV6_HOPLIMIT {
+                    Control::HopLimit(value)
+                } else {
+                    Control::TrafficClass(value)
+                }) as CMsgData
+            }
             (SOL_SOCKET, SCM_RIGHTS) => {
                 if data.len() % size_of::<i32>() != 0 {
                     return Err(AxError::InvalidInput);
@@ -34,7 +36,7 @@ impl CMsg {
                     let f = get_file_like(fd)?;
                     fds.push(f);
                 }
-                Self::Rights { fds }
+                Box::new(Self::Rights { fds }) as CMsgData
             }
             _ => {
                 return Err(AxError::InvalidInput);
@@ -47,16 +49,49 @@ pub struct CMsgBuilder<'a> {
     hdr: UserPtr<cmsghdr>,
     len: &'a mut usize,
     capacity: usize,
+    flags: &'a mut u32,
 }
 impl<'a> CMsgBuilder<'a> {
-    pub fn new(msg: UserPtr<cmsghdr>, len: &'a mut usize) -> Self {
-        let capacity = *len;
+    pub fn new(msg: UserPtr<cmsghdr>, len: &'a mut usize, flags: &'a mut u32) -> Self {
+        let capacity = if msg.is_null() { 0 } else { *len };
         *len = 0;
         Self {
             hdr: msg,
             len,
             capacity,
+            flags,
         }
+    }
+
+    pub fn push_ipv6(&mut self, control: &Control) -> AxResult<bool> {
+        use axnet::raw::RecvControl::*;
+        let Control::Received(kind, bytes) = control else {
+            return Err(AxError::InvalidInput);
+        };
+        let ty = match kind {
+            PacketInfo => IPV6_PKTINFO,
+            HopLimit => IPV6_HOPLIMIT,
+            TrafficClass => IPV6_TCLASS,
+            Routing => IPV6_RTHDR,
+            HopOptions => IPV6_HOPOPTS,
+            DestOptions => IPV6_DSTOPTS,
+            OldPacketInfo => IPV6_2292PKTINFO,
+            OldHopLimit => IPV6_2292HOPLIMIT,
+            OldRouting => IPV6_2292RTHDR,
+            OldHopOptions => IPV6_2292HOPOPTS,
+            OldDestOptions => IPV6_2292DSTOPTS,
+        };
+        let mut truncated = false;
+        let pushed = self.push(SOL_IPV6, ty, |dst| {
+            let n = dst.len().min(bytes.len());
+            truncated = n < bytes.len();
+            dst[..n].copy_from_slice(&bytes[..n]);
+            Ok(n)
+        })?;
+        if truncated {
+            *self.flags |= MSG_CTRUNC;
+        }
+        Ok(pushed)
     }
 
     pub fn push(
@@ -67,6 +102,7 @@ impl<'a> CMsgBuilder<'a> {
     ) -> AxResult<bool> {
         let Some(body_capacity) = (self.capacity - *self.len).checked_sub(size_of::<cmsghdr>())
         else {
+            *self.flags |= MSG_CTRUNC;
             return Ok(false);
         };
 
@@ -80,8 +116,11 @@ impl<'a> CMsgBuilder<'a> {
 
         let cmsg_len = size_of::<cmsghdr>() + body_len;
         hdr.cmsg_len = cmsg_len;
-        self.hdr = UserPtr::from(hdr as *const _ as usize + cmsg_len);
-        *self.len += cmsg_len;
+        let space = cmsg_len
+            .next_multiple_of(size_of::<usize>())
+            .min(self.capacity - *self.len);
+        self.hdr = UserPtr::from(hdr as *const _ as usize + space);
+        *self.len += space;
         Ok(true)
     }
 }

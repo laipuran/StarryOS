@@ -7,6 +7,31 @@ use crate::{
     mm::{UserConstPtr, UserPtr},
 };
 
+const ICMP6_FILTER: u32 = 1;
+
+fn ipv6_recv_option(level: u32, name: u32) -> Option<axnet::raw::RecvControl> {
+    use axnet::raw::RecvControl as R;
+    use linux_raw_sys::net::*;
+
+    if level != SOL_IPV6 {
+        return None;
+    }
+    Some(match name {
+        IPV6_RECVPKTINFO => R::PacketInfo,
+        IPV6_RECVHOPLIMIT => R::HopLimit,
+        IPV6_RECVTCLASS => R::TrafficClass,
+        IPV6_RECVRTHDR => R::Routing,
+        IPV6_RECVHOPOPTS => R::HopOptions,
+        IPV6_RECVDSTOPTS => R::DestOptions,
+        IPV6_2292PKTINFO => R::OldPacketInfo,
+        IPV6_2292HOPLIMIT => R::OldHopLimit,
+        IPV6_2292RTHDR => R::OldRouting,
+        IPV6_2292HOPOPTS => R::OldHopOptions,
+        IPV6_2292DSTOPTS => R::OldDestOptions,
+        _ => return None,
+    })
+}
+
 const PROTO_TCP: u32 = linux_raw_sys::net::IPPROTO_TCP as u32;
 
 const PROTO_IP: u32 = linux_raw_sys::net::IPPROTO_IP as u32;
@@ -98,6 +123,8 @@ macro_rules! call_dispatch {
             (PROTO_TCP, TCP_INFO) => TcpInfo,
 
             (PROTO_IP, IP_TTL) => Ttl as Int<u8>,
+            (SOL_IPV6, IPV6_CHECKSUM) => Ipv6Checksum,
+            (SOL_ICMPV6, ICMP6_FILTER) => Icmp6Filter,
         }
     }};
     ($dispatch:ident, $in:expr, $($pat:pat => $which:ident $(as $conv:ty)?),* $(,)?) => {
@@ -138,6 +165,11 @@ pub fn sys_getsockopt(
     }
 
     let socket = Socket::from_fd(fd)?;
+    if let (axnet::Socket::RawV6(raw), Some(option)) = (&socket.0, ipv6_recv_option(level, optname))
+    {
+        *get::<i32>(optval, optlen)? = raw.recv_control(option) as i32;
+        return Ok(0);
+    }
     macro_rules! dispatch {
         ($which:ident) => {
             socket.get_option(GetSocketOption::$which(get(optval, optlen)?))?;
@@ -177,6 +209,11 @@ pub fn sys_setsockopt(
     }
 
     let socket = Socket::from_fd(fd)?;
+    if let (axnet::Socket::RawV6(raw), Some(option)) = (&socket.0, ipv6_recv_option(level, optname))
+    {
+        raw.set_recv_control(option, *get::<i32>(optval, optlen)? != 0);
+        return Ok(0);
+    }
     macro_rules! dispatch {
         ($which:ident) => {
             socket.set_option(SetSocketOption::$which(get(optval, optlen)?))?;
