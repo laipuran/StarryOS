@@ -746,15 +746,23 @@ run_test_group() {
 	done
 }
 
+deferred_lmbench=
 for test_path in /musl/*_testcode.sh; do
 	case "${test_path##*/}" in
 		ltp_testcode.sh|unixbench_testcode.sh) continue ;;
+		lmbench_testcode.sh)
+			# LA calibration can exhaust the run before Lua, netperf and LTP.
+			if [ "$test_arch" = loongarch64 ]; then
+				deferred_lmbench=${test_path##*/}
+				continue
+			fi
+			;;
 	esac
 	run_test_group "${test_path##*/}"
 done
 
-# Bound each LTP invocation before the long-running UnixBench group.
 run_bounded_ltp || exit 1
+[ -z "$deferred_lmbench" ] || run_test_group "$deferred_lmbench"
 [ ! -f /musl/unixbench_testcode.sh ] || run_test_group unixbench_testcode.sh
 
 for libc_dir in /musl /glibc; do
