@@ -15,7 +15,7 @@
 
 ## 平台与本地差异
 
-- **LA 后续测试组：**平台 `lmbench`、`lua`、`netperf` 和 LTP 均为零分。前三组排在 LTP Runner 之前，需从平台串口确认最早缺少输出的测试组，区分未执行、运行中断和评分解析。公开盘 `lmbench` 默认标定在 StarryOS 和 Linux 上都曾超时；[缩小标定规模的诊断](README.md#la-lmbench-局部诊断)不能证明完整脚本通过。
+- **LA 后续测试组：**平台 `5d0c0731` 的 `lmbench`、`lua`、`netperf` 和 LTP 均为零分。当时 `lmbench` 排在其余三组之前；需从平台串口确认最早缺少输出的测试组，区分未执行、运行中断和评分解析。公开盘 `lmbench` 默认标定在 StarryOS 和 Linux 上都曾超时；[缩小标定规模的诊断](README.md#la-lmbench-局部诊断)不能证明完整脚本通过。按[当前默认顺序](README.md)复测时还需核对 LTP 停组是否阻断 `lmbench`（`T-20261209-004`）。
 - **LA musl libctest：**平台得分由 215 降至 203。`clocale_mbfuncs`、`pthread_cond_smasher`、`sscanf_long` 的静态和动态样例均失分，另有 6 个动态样例失分。需核对原始输出，确认这些样例是否执行及首个失败位置。
 - **RV musl `clock_nanosleep02`：**本地默认流程 7 项计时断言均通过，平台为 0/7。需核对平台计时输出和运行条件。LA 平台无对应明细，短睡眠修复的线上效果仍未验证。
 - **LA musl cyclictest：**公开盘四项均报 `unable to get scheduler parameters`。盘内 `libc.so` 的调度包装函数直接返回 `-ENOSYS`，未进入内核。需在独立测试环境中对照修正后的 musl。
