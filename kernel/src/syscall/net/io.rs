@@ -1,11 +1,11 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
 use axerrno::{AxError, AxResult};
 use axio::prelude::*;
 use axnet::{
-    CMsgData, RecvFlags, RecvOptions, SendFlags, SendOptions, Socket as AxnetSocket,
-    SocketAddrEx, SocketOps,
+    CMsgData, RecvFlags, RecvOptions, SendFlags, SendOptions, Socket as AxnetSocket, SocketAddrEx,
+    SocketOps,
 };
 use linux_raw_sys::net::{
     MSG_PEEK, MSG_TRUNC, SCM_RIGHTS, SOL_SOCKET, cmsghdr, msghdr, sockaddr, socklen_t,
@@ -35,6 +35,11 @@ fn send_impl(
     debug!("sys_send <= fd: {fd}, flags: {flags}, addr: {addr:?}");
 
     let socket = Socket::from_fd(fd)?;
+    if !matches!(&socket.0, AxnetSocket::RawV6(_))
+        && cmsg.iter().any(|item| item.is::<axnet::raw::Control>())
+    {
+        return Err(AxError::InvalidInput);
+    }
     let sent = socket.send(
         &mut src,
         SendOptions {
@@ -63,14 +68,22 @@ pub fn sys_sendmsg(fd: i32, msg: UserConstPtr<msghdr>, flags: u32) -> AxResult<i
     let mut cmsg = Vec::new();
     if !msg.msg_control.is_null() {
         let mut ptr = msg.msg_control as usize;
-        let ptr_end = ptr + msg.msg_controllen;
-        while ptr + size_of::<cmsghdr>() <= ptr_end {
-            let hdr = UserConstPtr::<cmsghdr>::from(ptr).get_as_ref()?;
-            if ptr_end - ptr < hdr.cmsg_len {
+        let mut remaining = msg.msg_controllen;
+        while remaining >= size_of::<cmsghdr>() {
+            // Use one snapshot for validation, body length and CMSG_NXTHDR.
+            let hdr = *UserConstPtr::<cmsghdr>::from(ptr).get_as_ref()?;
+            if remaining < hdr.cmsg_len || hdr.cmsg_len < size_of::<cmsghdr>() {
                 return Err(AxError::InvalidInput);
             }
-            cmsg.push(Box::new(CMsg::parse(hdr)?) as CMsgData);
-            ptr += hdr.cmsg_len;
+            let space = hdr
+                .cmsg_len
+                .checked_next_multiple_of(size_of::<usize>())
+                .ok_or(AxError::InvalidInput)?;
+            let body = UserConstPtr::<u8>::from(ptr + size_of::<cmsghdr>())
+                .get_as_slice(hdr.cmsg_len - size_of::<cmsghdr>())?;
+            cmsg.push(CMsg::parse(hdr, body)?);
+            ptr = ptr.checked_add(space).ok_or(AxError::InvalidInput)?;
+            remaining = remaining.saturating_sub(space);
         }
     }
     send_impl(
@@ -118,7 +131,7 @@ fn recv_impl(
                 None
             },
             flags: recv_flags,
-            cmsg: Some(&mut cmsg),
+            cmsg: cmsg_builder.as_ref().map(|_| &mut cmsg),
         },
     )?;
 
@@ -136,6 +149,12 @@ fn recv_impl(
 
     if let Some(mut builder) = cmsg_builder {
         for cmsg in cmsg {
+            if let Some(control) = cmsg.downcast_ref::<axnet::raw::Control>() {
+                if !builder.push_ipv6(control)? {
+                    break;
+                }
+                continue;
+            }
             let Ok(cmsg) = cmsg.downcast::<CMsg>() else {
                 warn!("received unexpected cmsg");
                 continue;
@@ -175,17 +194,17 @@ pub fn sys_recvfrom(
 
 pub fn sys_recvmsg(fd: i32, msg: UserPtr<msghdr>, flags: u32) -> AxResult<isize> {
     let msg = msg.get_as_mut()?;
+    msg.msg_flags = 0;
     recv_impl(
         fd,
         IoVectorBuf::new(msg.msg_iov as *mut IoVec, msg.msg_iovlen)?.into_io(),
         flags,
         UserPtr::from(msg.msg_name as usize),
         UserPtr::from(&mut msg.msg_namelen as *mut _ as *mut socklen_t),
-        (!msg.msg_control.is_null()).then(|| {
-            CMsgBuilder::new(
-                UserPtr::from(msg.msg_control as *mut cmsghdr),
-                &mut msg.msg_controllen,
-            )
-        }),
+        Some(CMsgBuilder::new(
+            UserPtr::from(msg.msg_control as *mut cmsghdr),
+            &mut msg.msg_controllen,
+            &mut msg.msg_flags,
+        )),
     )
 }

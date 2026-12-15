@@ -9,10 +9,10 @@ use axnet::{
 };
 use axtask::current;
 use linux_raw_sys::{
-    general::{O_CLOEXEC, O_NONBLOCK},
+    general::{CAP_NET_RAW, O_CLOEXEC, O_NONBLOCK},
     net::{
-        AF_INET, AF_UNIX, AF_VSOCK, IPPROTO_TCP, IPPROTO_UDP, SHUT_RD, SHUT_RDWR, SHUT_WR,
-        SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, sockaddr, socklen_t,
+        AF_INET, AF_INET6, AF_UNIX, AF_VSOCK, IPPROTO_TCP, IPPROTO_UDP, SHUT_RD, SHUT_RDWR,
+        SHUT_WR, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM, sockaddr, socklen_t,
     },
 };
 
@@ -29,6 +29,21 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> AxResult<isize> {
 
     let pid = current().as_thread().proc_data.proc.pid();
     let socket = match (domain, ty) {
+        (AF_INET6, SOCK_RAW) => {
+            let protocol = u8::try_from(proto).map_err(|_| AxError::InvalidInput)?;
+            if protocol == 0 {
+                return Err(AxError::from(LinuxError::EPROTONOSUPPORT));
+            }
+            let task = current();
+            let proc = &task.as_thread().proc_data;
+            // UID changes do not yet clear the inherited capability mask.
+            if proc.credentials().effective_uid != 0
+                || proc.capabilities().effective[0] & (1 << CAP_NET_RAW) == 0
+            {
+                return Err(AxError::from(LinuxError::EPERM));
+            }
+            SocketInner::RawV6(axnet::raw::RawV6Socket::new(protocol))
+        }
         (AF_INET, SOCK_STREAM) => {
             if proto != 0 && proto != IPPROTO_TCP as _ {
                 return Err(AxError::from(LinuxError::EPROTONOSUPPORT));
@@ -66,13 +81,17 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> AxResult<isize> {
 }
 
 pub fn sys_bind(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> AxResult<isize> {
-    let addr = SocketAddrEx::read_from_user(addr, addrlen)?;
+    let socket = Socket::from_fd(fd)?;
+    let addr = match &socket.0 {
+        SocketInner::Tcp(_) | SocketInner::Udp(_) => super::addr::read_ipv4_bind(addr, addrlen)?,
+        _ => SocketAddrEx::read_from_user(addr, addrlen)?,
+    };
     debug!("sys_bind <= fd: {fd}, addr: {addr:?}");
 
-    let socket = Socket::from_fd(fd)?;
     // UID transitions leave capability masks unchanged, so only euid 0 is trusted here.
     // Port 0 remains an ephemeral-port request.
-    if matches!(&addr, SocketAddrEx::Ip(addr) if addr.port() != 0 && addr.port() < 1024)
+    if !matches!(&socket.0, SocketInner::RawV6(_))
+        && matches!(&addr, SocketAddrEx::Ip(addr) if addr.port() != 0 && addr.port() < 1024)
         && current().as_thread().proc_data.credentials().effective_uid != 0
     {
         return Err(AxError::from(LinuxError::EACCES));

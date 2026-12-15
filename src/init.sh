@@ -30,6 +30,19 @@ prepare_libc() {
 activate_libc() {
 	activated_libc="$1"
 	libc_busybox="$activated_libc/busybox"
+	if [ ! -e /etc/protocols ]; then
+		# IANA protocol numbers for libc's files-based protocol database.
+		printf '%s\n' \
+			'ip 0 IP' 'hopopt 0 HOPOPT' 'icmp 1 ICMP' 'igmp 2 IGMP' \
+			'ipencap 4 IP-ENCAP' 'tcp 6 TCP' 'egp 8 EGP' 'igp 9 IGP' \
+			'udp 17 UDP' 'rdp 27 RDP' 'dccp 33 DCCP' 'ipv6 41 IPv6' \
+			'ipv6-route 43 IPv6-Route' 'ipv6-frag 44 IPv6-Frag' \
+			'rsvp 46 RSVP' 'gre 47 GRE' 'esp 50 IPSEC-ESP' 'ah 51 IPSEC-AH' \
+			'ipv6-icmp 58 IPv6-ICMP icmpv6' 'ipv6-nonxt 59 IPv6-NoNxt' \
+			'ipv6-opts 60 IPv6-Opts' 'ospf 89 OSPFIGP' 'pim 103 PIM' \
+			'vrrp 112 VRRP' 'sctp 132 SCTP' 'udplite 136 UDPLite' \
+			'raw 255 RAW' > /etc/protocols
+	fi
 	if [ ! -f /etc/passwd ]; then
 		printf '%s\n' \
 			'root:x:0:0:root:/root:/bin/sh' \

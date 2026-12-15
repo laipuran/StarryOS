@@ -121,10 +121,10 @@ impl EthernetDevice {
 
         match repr.ethertype {
             EthernetProtocol::Ipv4 => {
-                buffer
-                    .enqueue(frame.payload().len(), ())
-                    .unwrap()
-                    .copy_from_slice(frame.payload());
+                let Ok(dst) = buffer.enqueue(frame.payload().len(), ()) else {
+                    return false;
+                };
+                dst.copy_from_slice(frame.payload());
                 return true;
             }
             EthernetProtocol::Arp => self.process_arp(frame.payload(), timestamp),

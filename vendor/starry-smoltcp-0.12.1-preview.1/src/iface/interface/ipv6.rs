@@ -237,7 +237,16 @@ impl InterfaceInner {
         }
 
         #[cfg(feature = "socket-raw")]
-        let handled_by_raw_socket = self.raw_socket_filter(sockets, &ipv6_repr.into(), ip_payload);
+        let handled_by_raw_socket = {
+            let mut handled = false;
+            for socket in sockets
+                .items_mut()
+                .filter_map(|item| raw::Socket::downcast_mut(&mut item.socket))
+            {
+                handled |= socket.process_ipv6(ipv6_packet);
+            }
+            handled
+        };
         #[cfg(not(feature = "socket-raw"))]
         let handled_by_raw_socket = false;
 

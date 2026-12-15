@@ -71,6 +71,8 @@ define_options! {
 
     // ---- IP level options (IP_*) ----
     Ttl(u8),
+    Ipv6Checksum(i32),
+    Icmp6Filter([u32; 8]),
 
     // ---- Extra options ----
     NonBlocking(bool),

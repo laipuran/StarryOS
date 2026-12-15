@@ -18,6 +18,7 @@ use enum_dispatch::enum_dispatch;
 use crate::vsock::VsockSocket;
 use crate::{
     options::{Configurable, GetSocketOption, SetSocketOption},
+    raw::RawV6Socket,
     tcp::TcpSocket,
     udp::UdpSocket,
     unix::{UnixSocket, UnixSocketAddr},
@@ -187,6 +188,8 @@ pub trait SocketOps: Configurable {
 /// Network socket abstraction.
 #[enum_dispatch(Configurable, SocketOps)]
 pub enum Socket {
+    /// IPv6 raw socket.
+    RawV6(RawV6Socket),
     /// UDP socket.
     Udp(UdpSocket),
     /// TCP socket.
@@ -201,6 +204,7 @@ pub enum Socket {
 impl Pollable for Socket {
     fn poll(&self) -> IoEvents {
         match self {
+            Socket::RawV6(raw) => raw.poll(),
             Socket::Tcp(tcp) => tcp.poll(),
             Socket::Udp(udp) => udp.poll(),
             Socket::Unix(unix) => unix.poll(),
@@ -211,6 +215,7 @@ impl Pollable for Socket {
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
         match self {
+            Socket::RawV6(raw) => raw.register(context, events),
             Socket::Tcp(tcp) => tcp.register(context, events),
             Socket::Udp(udp) => udp.register(context, events),
             Socket::Unix(unix) => unix.register(context, events),

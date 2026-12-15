@@ -186,7 +186,9 @@ fn snoop_tcp_packet(buf: &[u8], sockets: &mut SocketSet<'_>) {
         }
     };
     if protocol == IpProtocol::Tcp {
-        let tcp_packet = TcpPacket::new_unchecked(payload);
+        let Ok(tcp_packet) = TcpPacket::new_checked(payload) else {
+            return;
+        };
         let src_addr = (src_addr, tcp_packet.src_port()).into();
         let dst_addr = (dst_addr, tcp_packet.dst_port()).into();
         let is_first = tcp_packet.syn() && !tcp_packet.ack();

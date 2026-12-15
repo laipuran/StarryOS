@@ -23,6 +23,8 @@ mod general;
 mod listen_table;
 /// Socket option types and the [`Configurable`](options::Configurable) trait.
 pub mod options;
+/// IPv6 raw sockets.
+pub mod raw;
 mod router;
 mod service;
 mod socket;
@@ -96,6 +98,14 @@ pub fn init_network(mut net_devs: AxDeviceContainer<AxNetDevice>) {
         None,
         lo_dev,
         lo_ip.address().into(),
+    ));
+
+    let lo6 = smoltcp::wire::Ipv6Address::LOCALHOST;
+    router.add_rule(Rule::new(
+        smoltcp::wire::Ipv6Cidr::new(lo6, 128).into(),
+        None,
+        lo_dev,
+        lo6.into(),
     ));
 
     let eth0_ip = if let Some(dev) = net_devs.take_one() {
