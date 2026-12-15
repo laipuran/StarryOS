@@ -6,7 +6,7 @@
 //
 // This file has been modified by KylinSoft on 2025.
 
-use alloc::vec;
+use alloc::vec::Vec;
 
 use axerrno::{AxError, AxResult};
 use axhal::paging::MappingFlags;
@@ -14,7 +14,7 @@ use axtask::current;
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use starry_vm::vm_write_slice;
 
-use crate::task::AsThread;
+use crate::{mm::check_access, task::AsThread};
 
 /// Check whether pages are resident in memory.
 ///
@@ -28,7 +28,7 @@ use crate::task::AsThread;
 ///
 /// # Return Value
 /// * `Ok(0)` on success
-/// * `Err(EAGAIN)` - Kernel is temporarily out of resources (not implemented in StarryOS)
+/// * `Err(EAGAIN)` - Kernel is temporarily out of resources
 /// * `Err(EFAULT)` - vec points to an invalid address (handled by vm_write_slice)
 /// * `Err(EINVAL)` - addr is not a multiple of the page size
 /// * `Err(ENOMEM)` - length is greater than (TASK_SIZE - addr), or negative length, or `addr` to `addr`+`length` contained unmapped memory
@@ -66,14 +66,19 @@ pub fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> AxResult<isize> 
         return Ok(0);
     }
 
-    // Calculate number of pages to check
+    // Reject oversized ranges before sizing the residency snapshot.
+    check_access(addr, length).map_err(|_| AxError::NoMemory)?;
     let page_count = length.div_ceil(PAGE_SIZE_4K);
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(page_count)
+        .map_err(|_| AxError::WouldBlock)?;
+    result.resize(page_count, 0u8);
 
     // Get current address space
     let curr = current();
     let aspace = curr.as_thread().proc_data.aspace.lock();
 
-    let mut result = vec![0u8; page_count];
     let mut i = 0;
 
     while i < page_count {
@@ -111,8 +116,8 @@ pub fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> AxResult<isize> 
         i += n;
     }
 
-    // EFAULT: Write result to user space
-    // vm_write_slice will return EFAULT if vec is invalid
+    // A fault during copyout needs to acquire the address space lock again.
+    drop(aspace);
     vm_write_slice(vec, result.as_slice())?;
 
     Ok(0)
