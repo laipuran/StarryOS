@@ -8,7 +8,6 @@ use core::{
 use axerrno::{AxError, AxResult};
 use axfs::{FS_CONTEXT, FsContext};
 use axfs_ng_vfs::{Location, MetadataUpdate, NodePermission, NodeType, path::Path};
-use axhal::time::wall_time;
 use axtask::current;
 use linux_raw_sys::{
     general::*,
@@ -22,7 +21,7 @@ use crate::{
     mm::vm_load_string,
     syscall::sys::sys_geteuid,
     task::AsThread,
-    time::TimeValueLike,
+    time::{TimeValueLike, realtime},
 };
 
 /// The ioctl() system call manipulates the underlying device parameters
@@ -459,7 +458,7 @@ pub fn sys_utime(path: *const c_char, times: *const utimbuf) -> AxResult<isize> 
             Duration::from_secs(times.modtime as _),
         )
     } else {
-        let time = wall_time();
+        let time = realtime();
         (time, time)
     };
     update_times(AT_FDCWD, path, Some(atime), Some(mtime), 0)?;
@@ -476,7 +475,7 @@ pub fn sys_utimes(
         let [atime, mtime] = unsafe { times.vm_read_uninit()?.assume_init() };
         (atime.try_into_time_value()?, mtime.try_into_time_value()?)
     } else {
-        let time = wall_time();
+        let time = realtime();
         (time, time)
     };
     update_times(AT_FDCWD, path, Some(atime), Some(mtime), 0)?;
@@ -495,7 +494,7 @@ pub fn sys_utimensat(
     fn utime_to_duration(time: &timespec) -> Option<AxResult<Duration>> {
         match time.tv_nsec {
             val if val == UTIME_OMIT as _ => None,
-            val if val == UTIME_NOW as _ => Some(Ok(wall_time())),
+            val if val == UTIME_NOW as _ => Some(Ok(realtime())),
             _ => Some(time.try_into_time_value()),
         }
     }
@@ -508,7 +507,7 @@ pub fn sys_utimensat(
             utime_to_duration(&mtime).transpose()?,
         )
     } else {
-        let time = wall_time();
+        let time = realtime();
         (Some(time), Some(time))
     };
     if atime.is_none() && mtime.is_none() {
