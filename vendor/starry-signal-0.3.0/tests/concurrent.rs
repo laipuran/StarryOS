@@ -73,7 +73,7 @@ fn concurrent_blocked() {
 
     let mut uctx = UserContext::new(0, 0.into(), 0);
     let res = wait_until(|| {
-        if let Some((si, _)) = thr.check_signals(&mut uctx, None) {
+        if let Some((si, _)) = thr.check_signals(&mut uctx, None, |_| true) {
             assert_eq!(si.signo(), signo);
             true
         } else {
@@ -95,7 +95,7 @@ fn concurrent_check_signals() {
     let first = SignalInfo::new_user(Signo::SIGTERM, 9, 9);
     assert!(thr.send_signal(first.clone()));
 
-    let (si, action) = thr.check_signals(&mut uctx, None).unwrap();
+    let (si, action) = thr.check_signals(&mut uctx, None, |_| true).unwrap();
     assert_eq!(si.signo(), Signo::SIGTERM);
     assert_eq!(action, SignalOSAction::Handler);
     assert!(thr.signal_blocked(Signo::SIGTERM));
@@ -119,7 +119,7 @@ fn concurrent_check_signals() {
 
     let mut delivered = SignalSet::default();
     assert!(wait_until(|| {
-        if let Some((sig, _)) = thr.check_signals(&mut uctx, None) {
+        if let Some((sig, _)) = thr.check_signals(&mut uctx, None, |_| true) {
             delivered.add(sig.signo());
         }
         delivered.has(Signo::SIGINT) && delivered.has(Signo::SIGTERM)

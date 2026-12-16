@@ -169,6 +169,15 @@ pub(crate) fn make_queue_signal_info(
     let signo = parse_signo(signo)?;
     let mut sig = unsafe { sig.vm_read_uninit()?.assume_init() };
     sig.set_signo(signo);
+    if sig.code() == linux_raw_sys::general::SI_TIMER {
+        // Only kernel-created timer signals may acknowledge a generation.
+        sig.0
+            .__bindgen_anon_1
+            .__bindgen_anon_1
+            ._sifields
+            ._timer
+            ._sys_private = 0;
+    }
     if current().as_thread().proc_data.proc.pid() != tgid
         && (sig.code() >= 0 || sig.code() == SI_TKILL)
     {
@@ -240,7 +249,7 @@ pub fn sys_rt_sigtimedwait(
     uctx.set_retval(-LinuxError::EINTR.code() as usize);
     let fut = poll_fn(|cx| {
         loop {
-            if let Some(sig) = signal.dequeue_signal(&set) {
+            if let Some(sig) = thr.dequeue_signal(&set) {
                 signal.set_blocked(old_blocked);
                 return Poll::Ready(Some(sig));
             }

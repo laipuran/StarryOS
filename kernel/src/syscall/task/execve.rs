@@ -70,6 +70,7 @@ pub fn sys_execve(
 
     proc_data.set_heap_top(USER_HEAP_BASE);
 
+    crate::task::posix::clear(proc_data);
     *proc_data.signal.actions.lock() = Default::default();
 
     // Clear set_child_tid after exec since the original address is no longer valid

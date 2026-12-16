@@ -1,3 +1,4 @@
+pub(crate) mod acct;
 mod fs;
 mod io_mpx;
 mod ipc;
@@ -562,7 +563,21 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         // sync
         Sysno::membarrier => sys_membarrier(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
 
+        Sysno::acct => acct::sys_acct(uctx.arg0() as _),
+
         // time
+        Sysno::timer_create => {
+            crate::task::posix::create(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _)
+        }
+        Sysno::timer_settime => crate::task::posix::set(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        Sysno::timer_gettime => crate::task::posix::get(uctx.arg0() as _, uctx.arg1() as _),
+        Sysno::timer_getoverrun => crate::task::posix::overrun(uctx.arg0() as _),
+        Sysno::timer_delete => crate::task::posix::delete(uctx.arg0() as _),
         Sysno::gettimeofday => sys_gettimeofday(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::times => sys_times(uctx.arg0() as _),
         Sysno::clock_gettime => sys_clock_gettime(uctx.arg0() as _, uctx.arg1() as _),

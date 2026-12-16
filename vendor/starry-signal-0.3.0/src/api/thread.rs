@@ -145,6 +145,7 @@ impl ThreadSignalManager {
         &self,
         uctx: &mut UserContext,
         restore_blocked: Option<SignalSet>,
+        delivered: &mut impl FnMut(&mut SignalInfo) -> bool,
     ) -> Option<(SignalInfo, SignalOSAction)> {
         let blocked = self.blocked.lock();
         let mask = !*blocked;
@@ -152,15 +153,21 @@ impl ThreadSignalManager {
         drop(blocked);
 
         loop {
-            let sig = match self.pending.lock().dequeue_signal(&mask) {
-                Some(sig) => Some(sig),
-                None => {
+            let sig = {
+                let mut pending = self.pending.lock();
+                let sig = pending.dequeue_signal(&mask);
+                if sig.is_none() {
+                    // Do not clear the hint after a concurrent enqueue.
                     self.possibly_has_signal.store(false, Ordering::Release);
-                    self.proc.dequeue_signal(&mask)
                 }
-            }?;
-            let action = self.proc.actions.lock()[sig.signo()].clone();
+                sig
+            };
+            let mut sig = sig.or_else(|| self.proc.dequeue_signal(&mask))?;
+            if !delivered(&mut sig) {
+                continue;
+            }
 
+            let action = self.proc.actions.lock()[sig.signo()].clone();
             if let Some(os_action) = self.handle_signal(uctx, restore_blocked, &sig, &action) {
                 break Some((sig, os_action));
             }
@@ -169,11 +176,16 @@ impl ThreadSignalManager {
 
     /// Checks pending signals and handle them.
     ///
+    /// The callback runs after each signal is dequeued and without holding the
+    /// pending-signal lock. Returning `false` drops that signal and checks the
+    /// next one.
+    ///
     /// Returns the signal number and the action the OS should take, if any.
     pub fn check_signals(
         &self,
         uctx: &mut UserContext,
         restore_blocked: Option<SignalSet>,
+        mut delivered: impl FnMut(&mut SignalInfo) -> bool,
     ) -> Option<(SignalInfo, SignalOSAction)> {
         // Fast path
         if !self.possibly_has_signal.load(Ordering::Acquire)
@@ -181,7 +193,7 @@ impl ThreadSignalManager {
         {
             return None;
         }
-        self.check_signals_slow(uctx, restore_blocked)
+        self.check_signals_slow(uctx, restore_blocked, &mut delivered)
     }
 
     /// Restores the signal frame. Called by `sigreturn`.
@@ -197,6 +209,26 @@ impl ThreadSignalManager {
         self.possibly_has_signal.store(true, Ordering::Release);
     }
 
+    /// Enqueues a signal to the thread.
+    ///
+    /// Returns whether the signal was added to the pending queue and whether
+    /// the task would be woken up by it (i.e. it was not blocked or ignored).
+    ///
+    /// See [`ProcessSignalManager::enqueue_signal`] for the process-level version.
+    #[must_use]
+    pub fn enqueue_signal(&self, sig: SignalInfo) -> (bool, bool) {
+        let signo = sig.signo();
+        if self.proc.signal_ignored(signo) {
+            return (false, false);
+        }
+
+        let enqueued = self.pending.lock().put_signal(sig);
+        if enqueued {
+            self.possibly_has_signal.store(true, Ordering::Release);
+        }
+        (enqueued, !self.signal_blocked(signo))
+    }
+
     /// Sends a signal to the thread.
     ///
     /// Returns `true` if the task was woken up by the signal (i.e. the signal
@@ -205,15 +237,12 @@ impl ThreadSignalManager {
     /// See [`ProcessSignalManager::send_signal`] for the process-level version.
     #[must_use]
     pub fn send_signal(&self, sig: SignalInfo) -> bool {
-        let signo = sig.signo();
-        if self.proc.signal_ignored(signo) {
-            return false;
-        }
+        self.enqueue_signal(sig).1
+    }
 
-        if self.pending.lock().put_signal(sig) {
-            self.possibly_has_signal.store(true, Ordering::Release);
-        }
-        !self.signal_blocked(signo)
+    /// Remove the pending notification of a deleted or rearmed thread timer.
+    pub fn cancel_timer(&self, signo: Signo, id: i32) {
+        self.pending.lock().cancel_timer(signo, id);
     }
 
     /// Gets the blocked signals.

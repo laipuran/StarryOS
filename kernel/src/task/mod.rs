@@ -2,6 +2,7 @@
 
 mod futex;
 mod ops;
+pub(crate) mod posix;
 mod resources;
 mod signal;
 mod stat;
@@ -176,12 +177,14 @@ impl Thread {
 #[extern_trait]
 impl TaskExt for Box<Thread> {
     fn on_enter(&self) {
+        self.time.lock().resume();
         let scope = self.proc_data.scope.read();
         unsafe { ActiveScope::set(&scope) };
         core::mem::forget(scope);
     }
 
     fn on_leave(&self) {
+        self.time.lock().pause();
         ActiveScope::set_global();
         unsafe { self.proc_data.scope.force_read_decrement() };
     }
@@ -207,6 +210,8 @@ impl AsThread for TaskInner {
 
 /// [`Process`]-shared data.
 pub struct ProcessData {
+    pub(crate) cpu: posix::ProcessTime,
+    pub(crate) started: core::time::Duration,
     /// The process.
     pub proc: Arc<Process>,
     /// The executable path
@@ -303,6 +308,8 @@ impl ProcessData {
     ) -> Arc<Self> {
         Arc::new(Self {
             proc,
+            cpu: Default::default(),
+            started: axhal::time::monotonic_time(),
             exe_path: RwLock::new(exe_path),
             cmdline: RwLock::new(cmdline),
             did_exec: AtomicBool::new(false),

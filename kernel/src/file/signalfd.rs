@@ -56,7 +56,7 @@ impl SignalfdSiginfo {
     fn from_signal_info(sig_info: &SignalInfo) -> Self {
         let errno = sig_info.errno();
 
-        SignalfdSiginfo {
+        let mut result = SignalfdSiginfo {
             ssi_signo: sig_info.signo() as u32,
             ssi_errno: errno,
             ssi_code: sig_info.code(),
@@ -75,7 +75,23 @@ impl SignalfdSiginfo {
             ssi_addr: 0,
             ssi_addr_lsb: 0,
             _pad: [0u8; 46],
+        };
+        if sig_info.code() == linux_raw_sys::general::SI_TIMER {
+            // SAFETY: SI_TIMER selects the timer payload.
+            let timer = unsafe {
+                sig_info
+                    .0
+                    .__bindgen_anon_1
+                    .__bindgen_anon_1
+                    ._sifields
+                    ._timer
+            };
+            result.ssi_tid = timer._tid as _;
+            result.ssi_overrun = timer._overrun as _;
+            result.ssi_ptr = unsafe { timer._sigval.sival_ptr } as u64;
+            result.ssi_int = result.ssi_ptr as i32;
         }
+        result
     }
 }
 
@@ -116,8 +132,7 @@ impl Signalfd {
     fn dequeue_signal(&self) -> Option<SignalInfo> {
         let mask = self.mask();
         let curr = current();
-        let signal = &curr.as_thread().signal;
-        signal.dequeue_signal(&mask)
+        curr.as_thread().dequeue_signal(&mask)
     }
 }
 
