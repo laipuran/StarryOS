@@ -82,6 +82,20 @@ impl InterfaceInner {
         })
     }
 
+    /// Select an address for multicast control traffic leaving a network interface.
+    ///
+    /// Loopback addresses are not valid sources for Ethernet multicast reports.
+    pub(super) fn multicast_ipv4_addr(&self) -> Option<Ipv4Address> {
+        self.ip_addrs
+            .iter()
+            .find_map(|addr| match *addr {
+                IpCidr::Ipv4(cidr) if cidr.address().octets()[0] != 127 => Some(cidr.address()),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            })
+            .or_else(|| self.ipv4_addr())
+    }
+
     pub(super) fn process_ipv4<'a>(
         &mut self,
         sockets: &mut SocketSet,
@@ -175,8 +189,12 @@ impl InterfaceInner {
             }
         }
 
+        #[cfg(feature = "packetmeta-id")]
+        let ingress = meta.id;
+        #[cfg(not(feature = "packetmeta-id"))]
+        let ingress = 0;
         if !self.has_ip_addr(ipv4_repr.dst_addr)
-            && !self.has_multicast_group(ipv4_repr.dst_addr)
+            && !self.has_multicast_group_on_device(IpAddress::Ipv4(ipv4_repr.dst_addr), ingress)
             && !self.is_broadcast_v4(ipv4_repr.dst_addr)
         {
             // Ignore IP packets not directed at us, or broadcast, or any of the multicast groups.

@@ -1,12 +1,15 @@
 use core::result::Result;
+
 use heapless::{LinearMap, Vec};
 
-#[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
-use super::{check, IpPayload, Packet};
 use super::{Interface, InterfaceInner};
-use crate::config::{IFACE_MAX_ADDR_COUNT, IFACE_MAX_MULTICAST_GROUP_COUNT};
-use crate::phy::{Device, PacketMeta};
-use crate::wire::*;
+#[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
+use super::{IpPayload, Packet, check};
+use crate::{
+    config::{IFACE_MAX_ADDR_COUNT, IFACE_MAX_MULTICAST_GROUP_COUNT},
+    phy::{Device, PacketMeta},
+    wire::*,
+};
 
 /// Error type for `join_multicast_group`, `leave_multicast_group`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +61,8 @@ enum GroupState {
 
 pub(crate) struct State {
     groups: LinearMap<IpAddress, GroupState, IFACE_MAX_MULTICAST_GROUP_COUNT>,
+    device_groups: LinearMap<(IpAddress, u32), (), IFACE_MAX_MULTICAST_GROUP_COUNT>,
+    legacy_groups: LinearMap<IpAddress, (), IFACE_MAX_MULTICAST_GROUP_COUNT>,
     /// When to report for (all or) the next multicast group membership via IGMP
     #[cfg(feature = "proto-ipv4")]
     igmp_report_state: IgmpReportState,
@@ -69,6 +74,8 @@ impl State {
     pub(crate) fn new() -> Self {
         Self {
             groups: LinearMap::new(),
+            device_groups: LinearMap::new(),
+            legacy_groups: LinearMap::new(),
             #[cfg(feature = "proto-ipv4")]
             igmp_report_state: IgmpReportState::Inactive,
             #[cfg(feature = "proto-ipv6")]
@@ -77,14 +84,78 @@ impl State {
     }
 
     pub(crate) fn has_multicast_group<T: Into<IpAddress>>(&self, addr: T) -> bool {
-        // Return false if we don't have the multicast group,
-        // or we're leaving it.
-        match self.groups.get(&addr.into()) {
-            None => false,
-            Some(GroupState::Joining) => true,
-            Some(GroupState::Joined) => true,
-            Some(GroupState::Leaving) => false,
+        let addr = addr.into();
+        self.has_legacy_group(addr)
+            || matches!(
+                self.groups.get(&addr),
+                Some(GroupState::Joining | GroupState::Joined)
+            )
+    }
+
+    pub(crate) fn has_legacy_group(&self, addr: IpAddress) -> bool {
+        self.legacy_groups.get(&addr).is_some()
+    }
+
+    pub(crate) fn has_multicast_group_on_device(&self, addr: IpAddress, device_index: u32) -> bool {
+        self.device_groups.get(&(addr, device_index)).is_some()
+    }
+
+    fn has_multicast_group_on_any_device(&self, addr: IpAddress) -> bool {
+        self.device_groups.keys().any(|key| key.0 == addr)
+    }
+
+    fn has_physical_multicast_group(&self, addr: IpAddress) -> bool {
+        self.device_groups
+            .keys()
+            .any(|key| key.0 == addr && key.1 != 0)
+    }
+
+    fn join_device_group(
+        &mut self,
+        addr: IpAddress,
+        device_index: u32,
+    ) -> Result<(), MulticastError> {
+        if self.has_multicast_group_on_device(addr, device_index) {
+            return Ok(());
         }
+        self.device_groups
+            .insert((addr, device_index), ())
+            .map_err(|_| MulticastError::GroupTableFull)?;
+        Ok(())
+    }
+
+    fn leave_device_group(&mut self, addr: IpAddress, device_index: u32) -> bool {
+        self.device_groups.remove(&(addr, device_index)).is_some()
+    }
+
+    pub(crate) fn poll_at(&self, now: crate::time::Instant) -> Option<crate::time::Instant> {
+        let mut next = self
+            .groups
+            .iter()
+            .any(|(_, state)| matches!(state, GroupState::Joining | GroupState::Leaving))
+            .then_some(now);
+
+        #[cfg(feature = "proto-ipv4")]
+        {
+            let deadline = match &self.igmp_report_state {
+                IgmpReportState::Inactive => None,
+                IgmpReportState::ToGeneralQuery { timeout, .. }
+                | IgmpReportState::ToSpecificQuery { timeout, .. } => Some(*timeout),
+            };
+            next = next.into_iter().chain(deadline).min();
+        }
+
+        #[cfg(feature = "proto-ipv6")]
+        {
+            let deadline = match &self.mld_report_state {
+                MldReportState::Inactive => None,
+                MldReportState::ToGeneralQuery { timeout }
+                | MldReportState::ToSpecificQuery { timeout, .. } => Some(*timeout),
+            };
+            next = next.into_iter().chain(deadline).min();
+        }
+
+        next
     }
 }
 
@@ -110,7 +181,54 @@ impl Interface {
         if !addr.is_multicast() {
             return Err(MulticastError::Unaddressable);
         }
+        if self.inner.multicast.has_legacy_group(addr) {
+            return Ok(());
+        }
+        self.inner
+            .multicast
+            .legacy_groups
+            .insert(addr, ())
+            .map_err(|_| MulticastError::GroupTableFull)?;
+        if let Err(error) = self.join_multicast_group_report(addr) {
+            self.inner.multicast.legacy_groups.remove(&addr);
+            return Err(error);
+        }
+        Ok(())
+    }
 
+    /// Subscribe to a multicast IP address on one device.
+    ///
+    /// Device index zero is the loopback device and does not emit IGMP/MLD reports.
+    pub fn join_multicast_group_on_device<T: Into<IpAddress>>(
+        &mut self,
+        addr: T,
+        device_index: u32,
+    ) -> Result<(), MulticastError> {
+        let addr = addr.into();
+        if !addr.is_multicast() {
+            return Err(MulticastError::Unaddressable);
+        }
+        if self
+            .inner
+            .multicast
+            .has_multicast_group_on_device(addr, device_index)
+        {
+            return Ok(());
+        }
+
+        let first_physical_group =
+            device_index != 0 && !self.inner.multicast.has_physical_multicast_group(addr);
+        self.inner.multicast.join_device_group(addr, device_index)?;
+        if first_physical_group {
+            if let Err(error) = self.join_multicast_group_report(addr) {
+                self.inner.multicast.leave_device_group(addr, device_index);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn join_multicast_group_report(&mut self, addr: IpAddress) -> Result<(), MulticastError> {
         if let Some(state) = self.inner.multicast.groups.get_mut(&addr) {
             *state = match state {
                 GroupState::Joining => GroupState::Joining,
@@ -136,7 +254,37 @@ impl Interface {
         if !addr.is_multicast() {
             return Err(MulticastError::Unaddressable);
         }
+        if self.inner.multicast.legacy_groups.remove(&addr).is_some()
+            && !self.inner.multicast.has_physical_multicast_group(addr)
+        {
+            self.leave_multicast_group_report(addr)?;
+        }
+        Ok(())
+    }
 
+    /// Leave a multicast IP address on one device.
+    pub fn leave_multicast_group_on_device<T: Into<IpAddress>>(
+        &mut self,
+        addr: T,
+        device_index: u32,
+    ) -> Result<(), MulticastError> {
+        let addr = addr.into();
+        if !addr.is_multicast() {
+            return Err(MulticastError::Unaddressable);
+        }
+        if !self.inner.multicast.leave_device_group(addr, device_index) {
+            return Ok(());
+        }
+        if device_index != 0
+            && !self.inner.multicast.has_physical_multicast_group(addr)
+            && !self.inner.multicast.has_legacy_group(addr)
+        {
+            self.leave_multicast_group_report(addr)?;
+        }
+        Ok(())
+    }
+
+    fn leave_multicast_group_report(&mut self, addr: IpAddress) -> Result<(), MulticastError> {
         if let Some(state) = self.inner.multicast.groups.get_mut(&addr) {
             let delete;
             (*state, delete) = match state {
@@ -153,7 +301,9 @@ impl Interface {
 
     /// Check whether the interface listens to given destination multicast IP address.
     pub fn has_multicast_group<T: Into<IpAddress>>(&self, addr: T) -> bool {
+        let addr = addr.into();
         self.inner.has_multicast_group(addr)
+            || self.inner.multicast.has_multicast_group_on_any_device(addr)
     }
 
     #[cfg(feature = "proto-ipv6")]
@@ -468,7 +618,7 @@ impl InterfaceInner {
         version: IgmpVersion,
         group_addr: Ipv4Address,
     ) -> Option<Packet<'any>> {
-        let iface_addr = self.ipv4_addr()?;
+        let iface_addr = self.multicast_ipv4_addr()?;
         let igmp_repr = IgmpRepr::MembershipReport {
             group_addr,
             version,
@@ -490,7 +640,7 @@ impl InterfaceInner {
 
     #[cfg(feature = "proto-ipv4")]
     fn igmp_leave_packet<'any>(&self, group_addr: Ipv4Address) -> Option<Packet<'any>> {
-        self.ipv4_addr().map(|iface_addr| {
+        self.multicast_ipv4_addr().map(|iface_addr| {
             let igmp_repr = IgmpRepr::LeaveGroup { group_addr };
             Packet::new_ipv4(
                 Ipv4Repr {
@@ -557,5 +707,24 @@ impl InterfaceInner {
             MldRepr::Report { .. } => None,
             MldRepr::ReportRecordReprs { .. } => None,
         }
+    }
+}
+#[cfg(all(test, feature = "proto-ipv4"))]
+mod tests {
+    use super::*;
+    use crate::time::{Duration, Instant};
+
+    #[test]
+    fn igmp_report_timeout_is_an_interface_poll_deadline() {
+        let now = Instant::from_millis(10);
+        let timeout = now + Duration::from_millis(25);
+        let mut state = State::new();
+        state.igmp_report_state = IgmpReportState::ToSpecificQuery {
+            version: IgmpVersion::Version2,
+            timeout,
+            group: Ipv4Address::new(239, 1, 2, 8),
+        };
+
+        assert_eq!(state.poll_at(now), Some(timeout));
     }
 }
