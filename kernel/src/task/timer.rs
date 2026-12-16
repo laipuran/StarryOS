@@ -9,8 +9,8 @@ use axtask::{
     future::{block_on, timeout_at},
 };
 use event_listener::{Event, listener};
+use kspin::SpinNoIrq;
 use lazy_static::lazy_static;
-use spin::Mutex;
 use starry_signal::Signo;
 use strum::FromRepr;
 
@@ -44,7 +44,8 @@ impl Ord for Entry {
 }
 
 lazy_static! {
-    static ref ALARM_LIST: Mutex<BinaryHeap<Entry>> = Mutex::new(BinaryHeap::new());
+    // Renewal holds Thread::time with IRQs off, so it must not preempt a queue owner.
+    static ref ALARM_LIST: SpinNoIrq<BinaryHeap<Entry>> = SpinNoIrq::new(BinaryHeap::new());
     static ref EVENT_NEW_TIMER: Event = Event::new();
 }
 
