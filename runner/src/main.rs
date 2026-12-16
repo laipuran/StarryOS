@@ -37,7 +37,8 @@ fn supervise(pid: libc::pid_t, name: &str, deadline: Instant) -> io::Result<()> 
         let due = Instant::now() >= deadline;
         if exited(pid)? {
             if due {
-                return Err(io::Error::other("deadline and exit ordering unknown"));
+                // The deadline was observed, but the leader may have exited before it.
+                println!("TIMEOUT LTP CASE {name}: deadline observed; exit may have raced");
             }
             return Ok(());
         }
