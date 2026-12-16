@@ -22,6 +22,7 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
 
             info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
+            set_timer_state(&curr, TimerState::User);
             while !thr.pending_exit() {
                 let reason = uctx.run();
 
@@ -66,7 +67,12 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
                 }
 
                 if !unblock_next_signal() {
-                    while check_signals(thr, &mut uctx, None) {}
+                    // A group exit may have queued SIGKILL while this thread
+                    // woke its joiner. Never re-enter do_exit after teardown.
+                    while !thr.pending_exit() && check_signals(thr, &mut uctx, None) {}
+                }
+                if thr.pending_exit() {
+                    break;
                 }
 
                 set_timer_state(&curr, TimerState::User);

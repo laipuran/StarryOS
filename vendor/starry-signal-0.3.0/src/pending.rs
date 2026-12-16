@@ -50,6 +50,33 @@ impl PendingSignals {
         true
     }
 
+    pub(crate) fn cancel_timer(&mut self, signo: crate::Signo, id: i32) {
+        let matches = |sig: &SignalInfo| {
+            if sig.code() != linux_raw_sys::general::SI_TIMER {
+                return false;
+            }
+            // SAFETY: SI_TIMER selects this payload. A zero cookie denotes
+            // user-supplied siginfo, not a kernel timer notification.
+            let timer = unsafe { &sig.0.__bindgen_anon_1.__bindgen_anon_1._sifields._timer };
+            timer._tid == id && timer._sys_private != 0
+        };
+        if signo.is_realtime() {
+            let queue = &mut self.info_rt[signo as usize - 32];
+            if let Some(index) = queue.iter().position(matches) {
+                queue.remove(index);
+                if queue.is_empty() {
+                    self.set.remove(signo);
+                }
+            }
+        } else {
+            let slot = &mut self.info_std[signo as usize];
+            if slot.as_deref().is_some_and(matches) {
+                *slot = None;
+                self.set.remove(signo);
+            }
+        }
+    }
+
     /// Dequeues the next pending signal contained in `mask`, if any.
     pub fn dequeue_signal(&mut self, mask: &SignalSet) -> Option<SignalInfo> {
         self.set.dequeue(mask).and_then(|signo| {

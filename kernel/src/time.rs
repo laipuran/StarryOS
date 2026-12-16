@@ -27,6 +27,7 @@ pub(crate) fn set_realtime(time: TimeValue) -> AxResult<()> {
         .checked_sub(monotonic_time_nanos())
         .ok_or(AxError::InvalidInput)?;
     REALTIME_EPOCH_NS.store(epoch, Ordering::Relaxed);
+    crate::task::wake_alarms();
     Ok(())
 }
 

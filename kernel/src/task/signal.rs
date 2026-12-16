@@ -13,7 +13,9 @@ pub fn check_signals(
     uctx: &mut UserContext,
     restore_blocked: Option<SignalSet>,
 ) -> bool {
-    let Some((sig, os_action)) = thr.signal.check_signals(uctx, restore_blocked) else {
+    let Some((sig, os_action)) = thr.signal.check_signals(uctx, restore_blocked, |sig| {
+        super::posix::delivered(thr, sig)
+    }) else {
         return false;
     };
 
@@ -42,6 +44,18 @@ pub fn check_signals(
         }
     }
     true
+}
+
+impl Thread {
+    /// Skip stale timer notifications and finalize overruns before user copy.
+    pub(crate) fn dequeue_signal(&self, mask: &SignalSet) -> Option<SignalInfo> {
+        loop {
+            let mut sig = self.signal.dequeue_signal(mask)?;
+            if super::posix::delivered(self, &mut sig) {
+                return Some(sig);
+            }
+        }
+    }
 }
 
 /// Returns whether the next deliverable signal requests restarting syscalls.

@@ -137,6 +137,8 @@ pub struct TimeManager {
     utime_ns: usize,
     stime_ns: usize,
     last_wall_ns: usize,
+    paused_at: Option<usize>,
+    off_cpu_ns: usize,
     state: TimerState,
     itimers: [ITimer; 3],
 }
@@ -153,9 +155,25 @@ impl TimeManager {
             utime_ns: 0,
             stime_ns: 0,
             last_wall_ns: 0,
+            paused_at: None,
+            off_cpu_ns: 0,
             state: TimerState::None,
             itimers: Default::default(),
         }
+    }
+
+    pub(super) fn pause(&mut self) {
+        self.paused_at = Some(monotonic_time_nanos() as usize);
+    }
+
+    pub(super) fn resume(&mut self) {
+        if let Some(start) = self.paused_at.take() {
+            self.off_cpu_ns += monotonic_time_nanos() as usize - start;
+        }
+    }
+
+    pub(super) fn counters(&self) -> (usize, usize) {
+        (self.utime_ns, self.stime_ns)
     }
 
     /// Returns the current user time and system time as a tuple of `TimeValue`.
@@ -169,7 +187,12 @@ impl TimeManager {
     /// necessary.
     pub fn poll(&mut self, mut emitter: impl FnMut(Signo)) {
         let now_ns = monotonic_time_nanos() as usize;
-        let delta = now_ns - self.last_wall_ns;
+        // The real-time alarm worker may also sample a sleeping thread.
+        if let Some(start) = &mut self.paused_at {
+            self.off_cpu_ns += now_ns - mem::replace(start, now_ns);
+        }
+        let elapsed = now_ns - self.last_wall_ns;
+        let delta = elapsed - mem::take(&mut self.off_cpu_ns);
         match self.state {
             TimerState::User => {
                 self.utime_ns += delta;
@@ -182,7 +205,7 @@ impl TimeManager {
             }
             TimerState::None => {}
         }
-        self.update_itimer(ITimerType::Real, delta, emitter);
+        self.update_itimer(ITimerType::Real, elapsed, emitter);
         self.last_wall_ns = now_ns;
     }
 
@@ -225,45 +248,28 @@ impl TimeManager {
     }
 }
 
+pub(crate) fn wake_alarms() {
+    EVENT_NEW_TIMER.notify(1);
+}
+
 async fn alarm_task() {
     loop {
-        let guard = ALARM_LIST.lock();
-        let Some(entry) = guard.peek() else {
-            drop(guard);
-            listener!(EVENT_NEW_TIMER => listener);
-
-            if !ALARM_LIST.lock().is_empty() {
+        listener!(EVENT_NEW_TIMER => listener);
+        let mut deadline = super::posix::poll_wall();
+        let mut guard = ALARM_LIST.lock();
+        if let Some(entry) = guard.peek() {
+            if entry.deadline <= wall_time() {
+                let entry = guard.pop().unwrap();
+                drop(guard);
+                if let Some(task) = entry.task.upgrade() {
+                    poll_timer(&task);
+                }
                 continue;
             }
-            listener.await;
-
-            continue;
-        };
-
-        let now = wall_time();
-        if entry.deadline <= now {
-            let entry_deadline = entry.deadline;
-            if let Some(task) = entry.task.upgrade() {
-                drop(guard);
-                poll_timer(&task);
-            } else {
-                drop(guard);
-            }
-            let mut guard = ALARM_LIST.lock();
-            assert!(guard.pop().is_some_and(|it| it.deadline == entry_deadline));
-        } else {
-            let deadline = entry.deadline;
-            drop(guard);
-            listener!(EVENT_NEW_TIMER => listener);
-            if ALARM_LIST
-                .lock()
-                .peek()
-                .is_none_or(|it| it.deadline != deadline)
-            {
-                continue;
-            }
-            let _ = timeout_at(Some(deadline), listener).await;
+            deadline = Some(deadline.map_or(entry.deadline, |d| d.min(entry.deadline)));
         }
+        drop(guard);
+        let _ = timeout_at(deadline, listener).await;
     }
 }
 

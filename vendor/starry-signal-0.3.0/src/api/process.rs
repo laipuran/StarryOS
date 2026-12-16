@@ -95,19 +95,21 @@ impl ProcessSignalManager {
             .contains(SignalActionFlags::RESTART)
     }
 
-    /// Sends a signal to the process.
+    /// Enqueues a signal to the process.
     ///
-    /// Returns `Some(tid)` if the signal wakes up a thread.
+    /// Returns whether the signal was added to the pending queue and, if the
+    /// signal wakes up a thread, that thread's ID.
     ///
-    /// See [`ThreadSignalManager::send_signal`] for the thread-level version.
+    /// See [`ThreadSignalManager::enqueue_signal`] for the thread-level version.
     #[must_use]
-    pub fn send_signal(&self, sig: SignalInfo) -> Option<u32> {
+    pub fn enqueue_signal(&self, sig: SignalInfo) -> (bool, Option<u32>) {
         let signo = sig.signo();
         if self.signal_ignored(signo) {
-            return None;
+            return (false, None);
         }
 
-        if self.pending.lock().put_signal(sig) {
+        let enqueued = self.pending.lock().put_signal(sig);
+        if enqueued {
             self.possibly_has_signal.store(true, Ordering::Release);
         }
         let mut result = None;
@@ -121,7 +123,22 @@ impl ProcessSignalManager {
                 false
             }
         });
-        result
+        (enqueued, result)
+    }
+
+    /// Sends a signal to the process.
+    ///
+    /// Returns `Some(tid)` if the signal wakes up a thread.
+    ///
+    /// See [`ThreadSignalManager::send_signal`] for the thread-level version.
+    #[must_use]
+    pub fn send_signal(&self, sig: SignalInfo) -> Option<u32> {
+        self.enqueue_signal(sig).1
+    }
+
+    /// Remove the pending notification of a deleted or rearmed process timer.
+    pub fn cancel_timer(&self, signo: Signo, id: i32) {
+        self.pending.lock().cancel_timer(signo, id);
     }
 
     /// Gets currently pending signals.

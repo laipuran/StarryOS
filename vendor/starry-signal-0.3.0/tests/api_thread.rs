@@ -21,6 +21,39 @@ fn dequeue_signal() {
 }
 
 #[test]
+fn enqueue_distinguishes_blocked_coalesced_and_ignored() {
+    let (proc, thr) = new_test_env();
+    let sig = SignalInfo::new_kernel(Signo::SIGUSR1);
+    let mut blocked = SignalSet::default();
+    blocked.add(sig.signo());
+    thr.set_blocked(blocked);
+    assert_eq!(proc.enqueue_signal(sig.clone()), (true, None));
+    assert_eq!(proc.enqueue_signal(sig.clone()), (false, None));
+    assert_eq!(thr.enqueue_signal(sig.clone()), (true, false));
+    assert_eq!(thr.enqueue_signal(sig.clone()), (false, false));
+    proc.actions.lock()[Signo::SIGUSR2].disposition = SignalDisposition::Ignore;
+    let ignored = SignalInfo::new_kernel(Signo::SIGUSR2);
+    assert_eq!(proc.enqueue_signal(ignored.clone()), (false, None));
+    assert_eq!(thr.enqueue_signal(ignored), (false, false));
+}
+
+#[test]
+fn stale_notification_does_not_hide_next_signal() {
+    let (proc, thr) = new_test_env();
+    assert!(thr.send_signal(SignalInfo::new_kernel(Signo::SIGUSR1)));
+    assert_eq!(
+        proc.send_signal(SignalInfo::new_kernel(Signo::SIGTERM)),
+        Some(TID)
+    );
+    let mut uctx = UserContext::new(0, initial_sp().into(), 0);
+    let (sig, action) = thr
+        .check_signals(&mut uctx, None, |s| s.signo() != Signo::SIGUSR1)
+        .unwrap();
+    assert_eq!(sig.signo(), Signo::SIGTERM);
+    assert_eq!(action, SignalOSAction::Terminate);
+}
+
+#[test]
 fn handle_signal() {
     let (proc, thr) = new_test_env();
 
@@ -85,11 +118,11 @@ fn check_signals() {
     let sig = SignalInfo::new_user(signo, 0, 1);
 
     assert_eq!(proc.send_signal(sig.clone()), Some(TID));
-    let (si, _os_action) = thr.check_signals(&mut uctx, None).unwrap();
+    let (si, _os_action) = thr.check_signals(&mut uctx, None, |_| true).unwrap();
     assert_eq!(si.signo(), signo);
 
     assert!(thr.send_signal(sig.clone()));
-    let (si, _os_action) = thr.check_signals(&mut uctx, None).unwrap();
+    let (si, _os_action) = thr.check_signals(&mut uctx, None, |_| true).unwrap();
     assert_eq!(si.signo(), signo);
 }
 

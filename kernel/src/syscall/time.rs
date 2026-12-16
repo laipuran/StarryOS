@@ -5,8 +5,8 @@ use kspin::SpinNoIrq;
 use linux_raw_sys::general::{
     __kernel_clockid_t, CAP_SYS_TIME, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC,
     CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
-    CLOCK_REALTIME_ALARM, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, itimerval, timespec,
-    timeval, timezone,
+    CLOCK_REALTIME_ALARM, CLOCK_REALTIME_COARSE, CLOCK_TAI, CLOCK_THREAD_CPUTIME_ID, itimerval,
+    timespec, timeval, timezone,
 };
 use starry_vm::{VmMutPtr, VmPtr};
 
@@ -23,7 +23,9 @@ fn clock_source(clock_id: __kernel_clockid_t) -> AxResult<fn() -> TimeValue> {
         | CLOCK_MONOTONIC_COARSE
         | CLOCK_BOOTTIME
         | CLOCK_BOOTTIME_ALARM => monotonic_time,
-        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => || {
+        CLOCK_TAI => tai_time,
+        CLOCK_PROCESS_CPUTIME_ID => || current().as_thread().proc_data.cpu.total(),
+        CLOCK_THREAD_CPUTIME_ID => || {
             let (utime, stime) = current().as_thread().time.lock().output();
             utime + stime
         },
@@ -250,6 +252,11 @@ static TIMEX_STATE: SpinNoIrq<TimexState> = SpinNoIrq::new(TimexState {
     tai: 0,
 });
 
+pub(crate) fn tai_time() -> TimeValue {
+    let offset = TIMEX_STATE.lock().tai;
+    realtime() + TimeValue::from_secs(offset.max(0) as u64)
+}
+
 fn has_sys_time_cap() -> bool {
     let task = current();
     let proc_data = &task.as_thread().proc_data;
@@ -328,6 +335,7 @@ fn do_adjtimex(tx_ptr: *mut Timex) -> AxResult<isize> {
         }
         if modes & ADJ_TAI != 0 {
             state.tai = tx.constant as i32;
+            crate::task::wake_alarms();
         }
         if modes & ADJ_TICK != 0 {
             state.tick = tx.tick;
