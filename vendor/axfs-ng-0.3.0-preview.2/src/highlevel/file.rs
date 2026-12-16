@@ -318,6 +318,8 @@ impl Default for OpenOptions {
 }
 
 const PAGE_SIZE: usize = 4096;
+// Tmpfs data has no backing store. Leave room for faults during process and mount cleanup.
+const TMPFS_RESERVE_PAGES: usize = 8 * 1024 * 1024 / PAGE_SIZE;
 
 /// A single page-sized cache entry backed by a physical page.
 #[derive(Debug)]
@@ -328,9 +330,10 @@ pub struct PageCache {
 }
 
 impl PageCache {
-    fn new(charge: Option<axfs_ng_vfs::PageCharge>) -> VfsResult<Self> {
+    fn new(charge: Option<axfs_ng_vfs::PageCharge>, in_memory: bool) -> VfsResult<Self> {
+        let reserve = if in_memory { TMPFS_RESERVE_PAGES } else { 0 };
         let addr = global_allocator()
-            .alloc_pages(1, PAGE_SIZE, UsageKind::PageCache)
+            .alloc_pages_with_reserve(1, PAGE_SIZE, UsageKind::PageCache, reserve)
             .inspect_err(|err| {
                 warn!("Failed to allocate page cache: {:?}", err);
             })?;
@@ -540,7 +543,7 @@ impl CachedFile {
         }
 
         // Page not in cache, read it
-        let mut page = PageCache::new(self.inner.filesystem().reserve_page()?)?;
+        let mut page = PageCache::new(self.inner.filesystem().reserve_page()?, self.in_memory)?;
         if self.in_memory {
             page.data().fill(0);
         } else {
@@ -804,7 +807,7 @@ impl CachedFile {
                         break;
                     };
                     added.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
-                    let mut page = PageCache::new(Some(charge))?;
+                    let mut page = PageCache::new(Some(charge), self.in_memory)?;
                     page.data().fill(0);
                     cache.put(pn, page);
                     added.push(pn);
