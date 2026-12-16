@@ -205,18 +205,39 @@ impl GlobalAllocator {
         align_pow2: usize,
         kind: UsageKind,
     ) -> AllocResult<usize> {
+        self.alloc_pages_with_reserve(num_pages, align_pow2, kind, 0)
+    }
+
+    /// Allocate pages only if at least `reserve` free pages remain under the allocator lock.
+    pub fn alloc_pages_with_reserve(
+        &self,
+        num_pages: usize,
+        align_pow2: usize,
+        kind: UsageKind,
+        reserve: usize,
+    ) -> AllocResult<usize> {
         #[cfg(feature = "level-1")]
         {
             // single-level allocator: allocate from the byte allocator.
             let mut balloc = self.balloc.lock();
             let layout = Layout::from_size_align(num_pages * PAGE_SIZE, align_pow2).unwrap();
             let ptr = balloc.alloc(layout)?;
+            if reserve != 0 && balloc.available_bytes() / PAGE_SIZE < reserve {
+                balloc.dealloc(ptr, layout);
+                return Err(axallocator::AllocError::NoMemory);
+            }
             self.usages.lock().alloc(kind, num_pages * PAGE_SIZE);
             Ok(ptr.as_ptr() as usize)
         }
         #[cfg(not(feature = "level-1"))]
         {
-            let addr = self.palloc.lock().alloc_pages(num_pages, align_pow2)?;
+            let addr = {
+                let mut pages = self.palloc.lock();
+                if reserve != 0 && pages.available_pages().saturating_sub(num_pages) < reserve {
+                    return Err(axallocator::AllocError::NoMemory);
+                }
+                pages.alloc_pages(num_pages, align_pow2)?
+            };
             if !matches!(kind, UsageKind::RustHeap) {
                 self.usages.lock().alloc(kind, num_pages * PAGE_SIZE);
             }
