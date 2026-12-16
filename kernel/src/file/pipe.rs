@@ -140,24 +140,25 @@ impl FileLike for Pipe {
         }
 
         block_on(poll_io(self, IoEvents::IN, self.nonblocking(), || {
-            let read = {
-                let cons = self.shared.buffer.lock();
-                let (left, right) = cons.as_slices();
-                let mut count = dst.write(left)?;
-                if count >= left.len() {
-                    count += dst.write(right)?;
-                }
-                unsafe { cons.advance_read_index(count) };
-                count
-            };
-            if read > 0 {
-                self.shared.poll_tx.wake();
-                Ok(read)
-            } else if self.closed() {
-                Ok(0)
-            } else {
-                Err(AxError::WouldBlock)
+            let cons = self.shared.buffer.lock();
+            let (left, right) = cons.as_slices();
+            let mut count = dst.write(left)?;
+            if count >= left.len() {
+                count += dst.write(right)?;
             }
+            // Check closure under the buffer lock so a writer cannot enqueue
+            // its last bytes and close between the empty read and the EOF check.
+            if count == 0 {
+                return if self.closed() {
+                    Ok(0)
+                } else {
+                    Err(AxError::WouldBlock)
+                };
+            }
+            unsafe { cons.advance_read_index(count) };
+            drop(cons);
+            self.shared.poll_tx.wake();
+            Ok(count)
         }))
     }
 
