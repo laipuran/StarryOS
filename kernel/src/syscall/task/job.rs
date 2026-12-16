@@ -27,7 +27,26 @@ pub fn sys_setsid() -> AxResult<isize> {
 }
 
 pub fn sys_getpgid(pid: Pid) -> AxResult<isize> {
-    Ok(get_process_data(pid)?.proc.group().pgid() as _)
+    let proc = match get_process_data(pid) {
+        Ok(data) => data.proc.clone(),
+        Err(err) if pid != 0 => {
+            // ProcessData may be dropped while an unreaped child Process is
+            // still retained by its parent.
+            current()
+                .as_thread()
+                .proc_data
+                .proc
+                .children()
+                .into_iter()
+                .find(|child| child.pid() == pid)
+                .ok_or(err)?
+        }
+        Err(err) => return Err(err),
+    };
+    if proc.is_reaped() {
+        return Err(AxError::NoSuchProcess);
+    }
+    Ok(proc.group().pgid() as _)
 }
 
 pub fn sys_setpgid(pid: Pid, pgid: Pid) -> AxResult<isize> {
@@ -39,6 +58,9 @@ pub fn sys_setpgid(pid: Pid, pgid: Pid) -> AxResult<isize> {
     let caller = &curr.as_thread().proc_data.proc;
     let target = get_process_data(pid)?;
     let proc = &target.proc;
+    if proc.is_reaped() {
+        return Err(AxError::NoSuchProcess);
+    }
     let session = proc.group().session();
     if proc.pid() != caller.pid() {
         if proc
@@ -62,12 +84,18 @@ pub fn sys_setpgid(pid: Pid, pgid: Pid) -> AxResult<isize> {
     match get_process_group(pgid) {
         Ok(group) => {
             if !proc.move_to_group(&group) {
-                return Err(AxError::OperationNotPermitted);
+                return Err(if proc.is_reaped() {
+                    AxError::NoSuchProcess
+                } else {
+                    AxError::OperationNotPermitted
+                });
             }
         }
         Err(_) if pgid == proc.pid() => {
             if let Some(group) = proc.create_group() {
                 register_process_group(&group);
+            } else if proc.is_reaped() {
+                return Err(AxError::NoSuchProcess);
             }
         }
         Err(_) => return Err(AxError::OperationNotPermitted),

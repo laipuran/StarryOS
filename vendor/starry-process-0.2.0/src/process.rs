@@ -70,14 +70,31 @@ impl Process {
         self.group.lock().clone()
     }
 
-    fn set_group(self: &Arc<Self>, group: &Arc<ProcessGroup>) {
+    fn is_reaped_from(&self, group: &Arc<ProcessGroup>) -> bool {
+        self.is_zombie() && !group.processes.lock().contains_key(&self.pid)
+    }
+
+    /// Returns whether this process has exited and been removed from its
+    /// process group.
+    pub fn is_reaped(&self) -> bool {
+        let group = self.group.lock();
+        self.is_reaped_from(&group)
+    }
+
+    fn set_group(self: &Arc<Self>, group: &Arc<ProcessGroup>) -> bool {
         let mut self_group = self.group.lock();
+        // Serialize with `free`: do not reinsert a zombie already removed
+        // from its current group.
+        if self.is_reaped_from(&self_group) {
+            return false;
+        }
 
         self_group.processes.lock().remove(&self.pid);
 
         group.processes.lock().insert(self.pid, self);
 
         *self_group = group.clone();
+        true
     }
 
     /// Creates a new [`Session`] and new [`ProcessGroup`] and moves the
@@ -85,6 +102,9 @@ impl Process {
     ///
     /// If the [`Process`] is already a session leader, this method does
     /// nothing and returns `None`.
+    ///
+    /// If the zombie [`Process`] has already been removed from its group, this
+    /// method also returns `None`.
     ///
     /// Otherwise, it returns the new [`Session`] and [`ProcessGroup`].
     ///
@@ -100,7 +120,9 @@ impl Process {
 
         let new_session = Session::new(self.pid);
         let new_group = ProcessGroup::new(self.pid, &new_session);
-        self.set_group(&new_group);
+        if !self.set_group(&new_group) {
+            return None;
+        }
 
         Some((new_session, new_group))
     }
@@ -109,6 +131,9 @@ impl Process {
     ///
     /// If the [`Process`] is already a group leader, this method does nothing
     /// and returns `None`.
+    ///
+    /// If the zombie [`Process`] has already been removed from its group, this
+    /// method also returns `None`.
     ///
     /// Otherwise, it returns the new [`ProcessGroup`].
     ///
@@ -120,29 +145,37 @@ impl Process {
         }
 
         let new_group = ProcessGroup::new(self.pid, &self.group.lock().session);
-        self.set_group(&new_group);
+        if !self.set_group(&new_group) {
+            return None;
+        }
 
         Some(new_group)
     }
 
     /// Moves the [`Process`] to a specified [`ProcessGroup`].
     ///
-    /// Returns `true` if the move succeeded. The move failed if the
+    /// Returns `true` if the move succeeded. The move fails if a zombie
+    /// [`Process`] has already been removed from its group or the
     /// [`ProcessGroup`] is not in the same [`Session`] as the [`Process`].
     ///
-    /// If the [`Process`] is already in the specified [`ProcessGroup`], this
-    /// method does nothing and returns `true`.
+    /// If the [`Process`] is still a member of the specified [`ProcessGroup`],
+    /// this method does nothing and returns `true`.
     pub fn move_to_group(self: &Arc<Self>, group: &Arc<ProcessGroup>) -> bool {
-        if Arc::ptr_eq(&self.group.lock(), group) {
-            return true;
-        }
-
-        if !Arc::ptr_eq(&self.group.lock().session, &group.session) {
+        let self_group = self.group.lock();
+        if self.is_reaped_from(&self_group) {
             return false;
         }
 
-        self.set_group(group);
-        true
+        if Arc::ptr_eq(&self_group, group) {
+            return true;
+        }
+
+        if !Arc::ptr_eq(&self_group.session, &group.session) {
+            return false;
+        }
+        drop(self_group);
+
+        self.set_group(group)
     }
 }
 
@@ -224,11 +257,17 @@ impl Process {
         (parent, adopted_zombie)
     }
 
-    /// Frees a zombie [`Process`]. Removes it from the parent.
+    /// Frees a zombie [`Process`]. Removes it from its parent and process
+    /// group.
     ///
     /// This method panics if the [`Process`] is not a zombie.
     pub fn free(&self) {
         assert!(self.is_zombie(), "only zombie process can be freed");
+
+        {
+            let group = self.group.lock();
+            group.processes.lock().remove(&self.pid);
+        }
 
         if let Some(parent) = self.parent() {
             parent.children.lock().remove(&self.pid);

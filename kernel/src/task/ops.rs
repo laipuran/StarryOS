@@ -108,10 +108,14 @@ pub fn get_process_data(pid: Pid) -> AxResult<Arc<ProcessData>> {
 
 /// Finds the process group with the given PGID.
 pub fn get_process_group(pgid: Pid) -> AxResult<Arc<ProcessGroup>> {
-    PROCESS_GROUP_TABLE
+    let group = PROCESS_GROUP_TABLE
         .read()
         .get(&pgid)
-        .ok_or(AxError::NoSuchProcess)
+        .ok_or(AxError::NoSuchProcess)?;
+    if group.is_empty() {
+        return Err(AxError::NoSuchProcess);
+    }
+    Ok(group)
 }
 
 /// Poll the timer.
