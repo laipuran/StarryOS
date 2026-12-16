@@ -11,12 +11,40 @@ use starry_vm::VmPtr;
 
 use crate::{mm::vm_load_string, pseudofs::MemoryFs};
 
+fn tmpfs_size(options: &str) -> AxResult<Option<u64>> {
+    let mut size = None;
+    for value in options.split(',').filter_map(|s| s.strip_prefix("size=")) {
+        let shift = match value.as_bytes().last().map(u8::to_ascii_lowercase) {
+            Some(b'k') => 10,
+            Some(b'm') => 20,
+            Some(b'g') => 30,
+            Some(b't') => 40,
+            Some(b'p') => 50,
+            Some(b'e') => 60,
+            _ => 0,
+        };
+        let digits = if shift == 0 {
+            value
+        } else {
+            &value[..value.len() - 1]
+        };
+        size = Some(
+            digits
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(1 << shift))
+                .ok_or(AxError::InvalidInput)?,
+        );
+    }
+    Ok(size)
+}
+
 pub fn sys_mount(
     source: *const c_char,
     target: *const c_char,
     fs_type: *const c_char,
     flags: i32,
-    _data: *const c_void,
+    data: *const c_void,
 ) -> AxResult<isize> {
     let flags = flags as u32;
     let propagation = flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE);
@@ -40,7 +68,18 @@ pub fn sys_mount(
     debug!("sys_mount <= source: {source:?}, target: {target:?}, fs_type: {fs_type:?}");
 
     let (fs, source_name) = match fs_type.as_str() {
-        "tmpfs" => (MemoryFs::new(), source.unwrap_or_else(|| "none".into())),
+        "tmpfs" => {
+            let options = data
+                .cast::<c_char>()
+                .nullable()
+                .map(vm_load_string)
+                .transpose()?;
+            let limit = tmpfs_size(options.as_deref().unwrap_or_default())?;
+            (
+                MemoryFs::with_limit(limit),
+                source.unwrap_or_else(|| "none".into()),
+            )
+        }
         "vfat" => {
             let source = source.ok_or(AxError::BadAddress)?;
             (crate::pseudofs::dev::vfat_filesystem(&source)?, source)

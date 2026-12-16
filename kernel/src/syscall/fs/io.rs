@@ -5,12 +5,12 @@ use core::{
 };
 
 use axerrno::{AxError, AxResult};
-use axfs::{FS_CONTEXT, FileFlags, OpenOptions};
+use axfs::{FS_CONTEXT, FileBackend, FileFlags, OpenOptions};
 use axfs_ng_vfs::NodeType;
 use axio::SeekFrom;
 use axpoll::{IoEvents, Pollable};
 use axtask::current;
-use linux_raw_sys::general::__kernel_off_t;
+use linux_raw_sys::general::{__kernel_off_t, FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE};
 use starry_vm::{VmMutPtr, VmPtr};
 use syscalls::Sysno;
 
@@ -141,13 +141,28 @@ pub fn sys_fallocate(
     len: __kernel_off_t,
 ) -> AxResult<isize> {
     debug!("sys_fallocate <= fd: {fd}, mode: {mode}, offset: {offset}, len: {len}");
-    if mode != 0 {
+    let punch = mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE);
+    if offset < 0 || len <= 0 || (mode != 0 && !punch) {
         return Err(AxError::InvalidInput);
     }
+    let end = offset.checked_add(len).ok_or(AxError::InvalidInput)? as u64;
     let f = File::from_fd(fd)?;
     let inner = f.inner();
     let file = inner.access(FileFlags::WRITE)?;
-    file.set_len(file.location().len()?.max(offset as u64 + len as u64))?;
+    if let FileBackend::Cached(cache) = file
+        && cache.in_memory()
+    {
+        let range = offset as u64..end;
+        if punch {
+            cache.punch_hole(range)?;
+        } else {
+            cache.preallocate(range)?;
+        }
+    } else if punch {
+        return Err(AxError::InvalidInput);
+    } else {
+        file.set_len(file.location().len()?.max(end))?;
+    }
     Ok(0)
 }
 
