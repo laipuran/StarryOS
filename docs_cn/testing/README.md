@@ -4,6 +4,7 @@
 - [2026 中西部与华南区域赛初赛评测结果](contest-results.md)：内核实现赛道的评分汇总与全部样例结果。
 - [本地测试逐项结果](local-test-results.md)：基于公开测试盘的 RISC-V 与 LoongArch 本地用例状态。
 - [离线构建验证](../development/README.md)：验证平台过滤隐藏文件后仍能构建。
+- [回归故障定位](#回归故障定位)：从启动参数、Runner 标记和首个异常定位内核代码。
 
 ## 回归证据与交接
 
@@ -15,6 +16,25 @@
 | 允许的改动 | 说明工作树、可改文件和必须保持的行为。诊断以应用已批准候选后的代码为比较基线，区分复原候选与新增诊断。 |
 | 运行边界 | 指定容器入口、快照、端口、时限、停止条件和重试范围。分别记录构建、启动虚拟机和进入测试的结果。 |
 | 完成证据 | `<架构>.log` 保存构建与运行输出，独立构建可用 `build.log`。`<架构>-timeline.log` 记录相对时间和关键事件。`summary.json` 区分宿主退出、执行覆盖和断言结果，注明首次中断点及未验证范围。 |
+
+## 回归故障定位
+
+先在原始日志中找 `Launching:`。核对 QEMU 的 `-kernel` 直接指向本轮 ELF，公开盘使用 `-snapshot`，产物目录没有裸内核 `.bin`。对实际加载的文件执行 `readelf -hlW <ELF>`，比较入口和首个 `LOAD` 的 `PhysAddr`。`make all` 的产物名分别为 `kernel-rv` 和 `kernel-la`。
+
+| 架构 | 入口 | 首个 `LOAD` 物理地址 |
+|---|---:|---:|
+| RV | `0x80200000` | `0x80200000` |
+| LA | `0x200040` | `0x200000` |
+
+进入 LTP 后，按 [Runner](../../runner/src/main.rs) 的输出顺序核对同一 libc、同一用例。`RUN LTP CASE` 表示开始尝试启动；`TIMEOUT LTP CASE` 表示观察到限时；`FAIL LTP CASE <名称> : <状态>` 记录组长的实际退出状态，状态可以为 0。取得状态后仍需确认进程组清理完成。判断断言结果时查看原始 `TPASS`、`TFAIL`、`TBROK` 和跳过记录。
+
+| 首个异常或现象 | 从哪里查 | 需要区分的情况 |
+|---|---|---|
+| `panicked at` 或创建任务时报 `ENOMEM` | [clone](../../kernel/src/syscall/task/clone.rs) → [new_user_task](../../kernel/src/task/user.rs) → [TaskInner::new](../../vendor/axtask-0.3.0-preview.2/src/task.rs) | 保存首次 panic 的下一行和回溯，按分配点区分任务栈、其他堆分配和[用户缺页](../../kernel/src/mm/aspace/mod.rs)。仅凭 `ENOMEM` 无法确定分配点。 |
+| 任务退出后内存仍紧张 | [do_exit](../../kernel/src/task/ops.rs) → [exit_current、poll_gc](../../vendor/axtask-0.3.0-preview.2/src/run_queue.rs) | 分别核对父进程可读取的退出状态、`EXITED_TASKS` 队列长度和 `Arc::try_unwrap` 失败数。任务标为 `Exited` 时，栈可能仍在队列中。 |
+| `leader not reaped` 或 `group still present` | [进程组信号投递](../../kernel/src/task/signal.rs) 与 [publish_fork、exit](../../vendor/starry-process-0.2.0/src/process.rs) | 前者检查 `waitpid` 是否取得组长状态；后者对比投递和清组探测时的活跃成员，核对期间新发布的子进程。 |
+| tmpfs 写入时内存耗尽 | [MemoryFs](../../kernel/src/pseudofs/tmp.rs) → [CachedFile、PageCache](../../vendor/axfs-ng-0.3.0-preview.2/src/highlevel/file.rs) | 比较文件逻辑长度、实际分配的缓存页和截断或删除后释放的页数。 |
+| 系统调用写回用户地址时卡住 | [mincore 写回](../../kernel/src/syscall/mm/mincore.rs) 与[缺页处理](../../kernel/src/mm/aspace/mod.rs) | 检查 `vm_write_slice` 触发缺页时是否需要再次获取调用方持有的地址空间锁。 |
 
 ## 测试盘与执行入口
 
@@ -43,11 +63,27 @@ LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP，再�
 
 | 入口 | 验证范围 |
 |---|---|
-| 宿主机 `just test-full rv` 或 `just test-full la` | 调用固定容器内的无过滤 `just test`，自动检查 [Runner](ltp-runner-design.md) 执行完整性 |
+| 宿主机 `just test-full rv` 或 `just test-full la` | 调用固定容器内的无过滤 `sh scripts/test.sh`，自动检查 [Runner](ltp-runner-design.md) 执行完整性 |
 | 容器内无过滤 `just test rv` 或 `just test la` | 运行完整默认调度，手工核对串口与产物 |
 | `just test` 的 `ltp:` 过滤和 `just test-shards` 的 LTP 分片（含 `ltp-batch:`） | 直接运行选中程序，绕过默认 Runner 的限时和清组流程 |
 
-`just test-full` 每次验证一个架构，使用公开盘快照。`FULL_TIMEOUT` 为包含构建在内的整轮秒数（默认 86400），可用 `MEM`、`SMP`、LA 的 `HOSTFWD_PORT` 指定资源。运行前确认固定镜像和测试盘已就绪。程序打印[证据目录](#回归证据与交接)，`combined.patch` 只包含已跟踪修改；未跟踪的构建输入需另行记录。
+`just test-full` 每次验证一个架构，使用公开盘快照。`FULL_TIMEOUT` 为默认流程包含构建在内的整轮秒数（默认 86400），可用 `MEM`、`SMP` 指定资源。LA 自动选择空闲转发端口，也可指定 `HOSTFWD_PORT`。运行前确认固定镜像和测试盘已就绪。程序打印[证据目录](#回归证据与交接)，`inputs.json` 列出未跟踪文件；用 `--input <相对路径>` 逐个将未跟踪的构建输入加入 `combined.patch`。
+
+宿主机自动化直接调用 `python3 -B scripts/regression.py`，参数与 `just test-full` 相同：
+
+```sh
+just test-full rv --runner musl getpid01 fork01
+just test-full la --guest glibc /path/to/probe.sh
+just test-full rv --patch /path/to/first.patch --patch /path/to/second.patch
+```
+
+`--runner` 在同一客体里按指定顺序为每项创建独立临时目录，链接原盘文件，逐项启动真实 Runner。`--guest` 将脚本放入私有辅助盘副本，客体在选定 libc 目录运行 `/bin/sh`，`$1` 是该目录的绝对路径，脚本应返回 0。两者都在准备好辅助盘后开始计时。`summary.json` 的 `mode` 区分 `runner`、`guest` 和默认的 `full`；定向结果只用于工单验证。
+
+`--patch` 在当前仓库旁创建分离工作树，先应用当前差异和指定输入，再依次应用补丁，冲突即停。工作树和证据保留供核对，`inputs.json` 记录补丁顺序、来源和 SHA-256。缺盘时硬链接主工作树的对应盘，要求同一文件系统。组合运行结束后可在该工作树核对 `git diff --binary HEAD` 与 `combined.patch`。
+
+QEMU 启动后，串口首次出现以 `panicked at ` 开头的行时，脚本继续采集 2 秒回溯，再终止本轮命令组并判为未完成。原始日志保留采集期间的全部输出。`summary.json` 的 `first_panic` 记录首次 panic 的原始行号、源码位置和可用的下一行摘要，结合 `last_ltp_case` 定位现场。
+
+单项 LTP 启动后 60 秒宿主时间仍未收到状态时，时间线和 `stalls` 记录提醒。客体时钟可能较慢，提醒不改变 Runner 限时、退出状态或调度顺序。
 
 `summary.json` 的 `complete` 要求宿主成功退出、QEMU 快照直载预期地址的 ELF、产物目录无 `.bin`、两套 libc 的 LTP 按盘上清单逐项启动并取得唯一状态、UnixBench 按脚本输出全部数值，且没有异常停组。缺项、重复、乱序或中断均返回非零。先查 `errors`、`last_group` 和 `last_ltp_case`，再按时间线回看原始日志。`nonzero` 与 `timeouts` 可以重叠；内部断言需另读原始输出，`complete` 不代表全部通过或平台得分。
 

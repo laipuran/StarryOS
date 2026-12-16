@@ -4,7 +4,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -25,9 +28,8 @@ def benchmark_names(image, libc):
     return re.findall(r'^[^#\n]*?print "Unixbench (\w+) test\(', script, re.MULTILINE)
 
 
-def check_launch(line, arch, image):
-    args = shlex.split(line)[1:]
-    if not args or args[0] != QEMU[arch] or "-snapshot" not in args:
+def check_launch(args, arch, image, snapshot=True):
+    if not args or args[0] != QEMU[arch] or ("-snapshot" in args) != snapshot:
         return "missing expected QEMU or snapshot"
     if not any(arg.startswith(f"file={image},") for arg in args):
         return "unexpected test image"
@@ -47,7 +49,7 @@ def check_launch(line, arch, image):
 
 
 def coverage(lines, cases, benchmarks):
-    groups = [f"{kind}-{libc}" for kind in ("ltp", "unixbench") for libc in cases]
+    groups = [f"ltp-{libc}" for libc in cases] + [f"unixbench-{libc}" for libc in benchmarks]
     boundaries = [(action, group) for group in groups for action in ("START", "END")]
     stats = {name: {"expected": len(names), "started": 0, "statuses": 0,
                     "nonzero": 0, "timeouts": 0} for name, names in cases.items()}
@@ -55,12 +57,21 @@ def coverage(lines, cases, benchmarks):
     errors = []
     active = pending = last_group = last_case = None
     timed_out = False
+    first_panic = None
     boundary = 0
     for number, raw in enumerate(lines, 1):
         line = ANSI.sub("", raw).strip()
         if "TEST GROUP START " in line:
             last_group = line.partition("TEST GROUP START ")[2].split(" ")[0]
-        if "LTP runner stopped" in line or "panicked at" in line or "LTP runner:" in line:
+        if line.startswith("panicked at "):
+            if first_panic is None:
+                errors.append(f"line {number}: {line[:200]}")
+                first_panic = {"line": number, "location": line[:200]}
+            continue
+        if first_panic and number == first_panic["line"] + 1 and line and line != "Backtrace:":
+            # Rust prints the allocation error on the line after the source location.
+            first_panic["next_line"] = line[:300]
+        if "LTP runner stopped" in line or "LTP runner:" in line:
             errors.append(f"line {number}: {line[:200]}")
         if match := GROUP.fullmatch(line):
             action, name = match.groups()
@@ -112,12 +123,94 @@ def coverage(lines, cases, benchmarks):
     for libc, counts in stats.items():
         if not counts["expected"] or counts["statuses"] != counts["expected"]:
             errors.append(f"incomplete LTP: {libc}")
-        if not benchmarks[libc] or measured[libc] != benchmarks[libc]:
+        if libc in benchmarks and (not benchmarks[libc] or measured[libc] != benchmarks[libc]):
             errors.append(f"missing or out-of-order UnixBench measurements: {libc}")
     return {
-        "last_group": last_group, "last_ltp_case": last_case,
+        "last_group": last_group, "last_ltp_case": last_case, "first_panic": first_panic,
         "ltp": stats, "unixbench": measured, "errors": errors, "assertions": "not evaluated",
     }
+
+
+def capture(command, raw, timeline, diagnostics=None):
+    launches = []
+    started = time.monotonic()
+    stop = None
+    deadline = None
+
+    def report_stall(case):
+        # Host time can advance faster than the guest clock. Report, never skip a case.
+        message = f"{case}: no status after 60 host seconds"
+        print(f"{time.monotonic() - started:.3f} {message}", file=timeline, flush=True)
+        print(message, flush=True)
+        if diagnostics is not None:
+            diagnostics.append(message)
+
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+        try:
+            for data in proc.stdout:
+                raw.write(data)
+                line = data.decode(errors="replace").strip()
+                if line.startswith("Launching:"):
+                    launches.append(line)
+                clean = ANSI.sub("", line).strip()
+                panic = clean.startswith("panicked at ")
+                if clean.startswith(("RUN LTP CASE ", "FAIL LTP CASE ")):
+                    if deadline:
+                        deadline.cancel()
+                        deadline.join()
+                        deadline = None
+                    if clean.startswith("RUN "):
+                        deadline = threading.Timer(60, report_stall, [clean])
+                        deadline.start()
+                if panic and launches and stop is None:
+                    # Keep reading the backtrace even if the guest falls silent.
+                    # GNU timeout forwards TERM to its own command group.
+                    stop = threading.Timer(2, proc.terminate)
+                    stop.start()
+                elif panic and stop is not None:
+                    continue
+                if panic or any(key in line for key in (
+                    "Launching:", "TEST GROUP", "LTP CASE", "LTP runner",
+                )):
+                    print(f"{time.monotonic() - started:.3f} {line}", file=timeline, flush=True)
+                    raw.flush()
+                    if "LTP CASE" not in line:
+                        print(line, flush=True)
+            proc.wait()
+        finally:
+            if deadline:
+                deadline.cancel()
+                deadline.join()
+            if stop is not None:
+                stop.cancel()
+                stop.join()
+    return proc.returncode, launches
+
+
+def prepare_replay(out, arch, replay):
+    libc = replay["libc"]
+    disk = out / "replay.img"
+    source = f"target/runner/{arch}/disk.img"
+    subprocess.run(["make", source], check=True)
+    shutil.copyfile(source, disk)
+    script = out / "guest.sh"
+    if replay["cases"]:
+        # Each directory contains one case so the runner's sort preserves request order.
+        script.write_text(f"""set -e
+echo '#### OS COMP TEST GROUP START ltp-{libc} ####'
+i=0
+for name in {shlex.join(replay["cases"])}; do
+    i=$((i+1))
+    root=/tmp/replay-$i
+    /musl/busybox mkdir "$root" "$root/ltp" "$root/ltp/testcases" "$root/ltp/testcases/bin"
+    /musl/busybox ln -s "/{libc}/ltp/testcases/bin/$name" "$root/ltp/testcases/bin/$name"
+    cd "$root"
+    /tmp/runner-disk/runner
+done
+echo '#### OS COMP TEST GROUP END ltp-{libc} ####'
+""")
+    subprocess.run(["mcopy", "-i", f"{disk}@@1048576", script, "::/guest.sh"], check=True)
+    os.environ.update(EXTRA_DISK=str(disk), TEST_OUTER_TIMEOUT="y")
 
 
 def run_full(arch, revision, container, image, cases):
@@ -125,8 +218,18 @@ def run_full(arch, revision, container, image, cases):
     timeout = int(os.environ["FULL_TIMEOUT"])
     if timeout <= 0:
         raise ValueError("FULL_TIMEOUT must be positive")
-    command = ["timeout", "-k", "20s", f"{timeout}s", "just", "test", arch]
+    command = ["timeout", "-k", "20s", f"{timeout}s", "sh", "scripts/test.sh", arch]
+    inputs = json.loads((out / "inputs.json").read_text())
+    replay = inputs.get("replay")
+    if replay:
+        libc, names = replay["libc"], replay["cases"]
+        missing = set(names) - set(cases[libc])
+        if missing:
+            raise ValueError(f"Unknown LTP cases: {sorted(missing)}")
+        cases = {libc: names} if names else {}
+        command.append(f"replay:{libc}")
     manifest = {
+        **inputs,
         "revision": revision, "patch": "combined.patch", "container": container,
         "arch": arch, "image": str(image), "command": command,
         "environment": {k: os.environ[k] for k in (
@@ -134,39 +237,46 @@ def run_full(arch, revision, container, image, cases):
         )},
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    benchmarks = {libc: benchmark_names(image, libc) for libc in cases}
+    if replay:
+        prepare_replay(out, arch, replay)
+    benchmarks = {} if replay else {libc: benchmark_names(image, libc) for libc in cases}
     if not all(cases.values()) or not all(benchmarks.values()):
         raise ValueError("missing LTP or UnixBench reference data")
     log = out / f"{arch}.log"
-    launches = []
-    started = time.monotonic()
+    stalls = []
     with log.open("xb") as raw, (out / f"{arch}-timeline.log").open("x") as timeline:
-        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
-            for data in proc.stdout:
-                raw.write(data)
-                line = data.decode(errors="replace").strip()
-                if line.startswith("Launching:"):
-                    launches.append(line)
-                if any(key in line for key in (
-                    "Launching:", "TEST GROUP", "LTP CASE", "LTP runner", "panicked at",
-                )):
-                    print(f"{time.monotonic() - started:.3f} {line}", file=timeline, flush=True)
-                    raw.flush()
-                    if "LTP CASE" not in line:
-                        print(line, flush=True)
+        status, launches = capture(command, raw, timeline, stalls)
     with log.open(errors="replace") as stream:
         summary = coverage(stream, cases, benchmarks)
-    summary["host_exit"] = proc.returncode
+    if replay:
+        with log.open(errors="replace") as stream:
+            statuses = [int(m[1]) for line in stream if
+                        (m := re.fullmatch(r"REPLAY_STATUS=(\d+)", ANSI.sub("", line).strip()))]
+        summary["guest_status"] = statuses
+        if statuses != [0]:
+            summary["errors"].append(f"unexpected guest status: {statuses}")
+    summary["host_exit"] = status
+    summary["stalls"] = stalls
+    summary["mode"] = "full" if not replay else ("runner" if cases else "guest")
+    if status == 124:
+        summary["errors"].append("host timeout")
     if len(launches) != 1:
         summary["errors"].append(f"expected one QEMU launch, found {len(launches)}")
     else:
         try:
-            error = check_launch(launches[0], arch, image)
+            error = check_launch(shlex.split(launches[0])[1:], arch, image)
         except (ValueError, OSError, subprocess.CalledProcessError) as exc:
             error = f"cannot verify kernel: {exc}"
         if error:
             summary["errors"].append(error)
-    summary["complete"] = not summary["errors"] and proc.returncode == 0
+    summary["complete"] = not summary["errors"] and status == 0
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(f"complete={summary['complete']} host_exit={proc.returncode} {summary['errors'][:3]}")
+    if summary["first_panic"]:
+        print(f"last_case={summary['last_ltp_case']} first_panic={summary['first_panic']}")
+    print(f"complete={summary['complete']} host_exit={status} {summary['errors'][:3]}")
     return 0 if summary["complete"] else 1
+
+
+if __name__ == "__main__":
+    arch, image, snapshot, *args = sys.argv[1:]
+    sys.exit(check_launch(args, arch, image, snapshot == "y"))

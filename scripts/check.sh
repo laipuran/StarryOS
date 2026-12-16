@@ -6,6 +6,10 @@ cd "$root"
 
 if [[ "${1:-}" != "--lint-only" ]]; then
     cargo fmt --all -- --check
+    cargo fmt --manifest-path runner/Cargo.toml -- --check
+    if [[ "${1:-}" == "--fmt-only" ]]; then exit 0; fi
+    sh scripts/vendor.sh check
+    python3 -B -m unittest scripts.test_test_shards
 fi
 
 make prepare-vendor
@@ -40,3 +44,9 @@ check_target() {
 
 check_target riscv64 rv riscv64gc-unknown-none-elf
 check_target loongarch64 la loongarch64-unknown-none-softfloat
+
+if [[ "${1:-}" != "--lint-only" ]]; then
+    for arch in rv la; do
+        sh scripts/build-runner.sh "$arch" --build-only
+    done
+fi

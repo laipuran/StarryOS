@@ -24,7 +24,7 @@ else:
     parser.error("arch must be riscv64 or loongarch64")
 
 if not os.path.isfile(test_image):
-    parser.error(f"missing {test_image}; prepare it with just images")
+    parser.error(f"missing {test_image}; prepare it with sh scripts/fetch-test-images.sh")
 
 p = subprocess.Popen(
     [
