@@ -16,8 +16,8 @@ use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::{
     task::{
-        AsThread, block_next_signal, check_signals, processes, send_signal_to_process,
-        send_signal_to_process_group, send_signal_to_thread,
+        AsThread, block_next_signal, check_signals, processes, send_user_signal_to_process,
+        send_user_signal_to_process_group, send_user_signal_to_thread,
     },
     time::TimeValueLike,
 };
@@ -116,11 +116,11 @@ pub fn sys_kill(pid: i32, signo: u32) -> AxResult<isize> {
 
     match pid {
         1.. => {
-            send_signal_to_process(pid as _, sig)?;
+            send_user_signal_to_process(pid as _, sig)?;
         }
         0 => {
             let pgid = current().as_thread().proc_data.proc.group().pgid();
-            send_signal_to_process_group(pgid, sig)?;
+            send_user_signal_to_process_group(pgid, sig)?;
         }
         -1 => {
             let curr_pid = current().as_thread().proc_data.proc.pid();
@@ -134,12 +134,12 @@ pub fn sys_kill(pid: i32, signo: u32) -> AxResult<isize> {
                     if proc_data.proc.is_init() || proc_data.proc.pid() == curr_pid {
                         continue;
                     }
-                    let _ = send_signal_to_process(proc_data.proc.pid(), Some(sig.clone()));
+                    let _ = send_user_signal_to_process(proc_data.proc.pid(), Some(sig.clone()));
                 }
             }
         }
         ..-1 => {
-            send_signal_to_process_group((-pid) as Pid, sig)?;
+            send_user_signal_to_process_group((-pid) as Pid, sig)?;
         }
     }
     Ok(0)
@@ -147,13 +147,13 @@ pub fn sys_kill(pid: i32, signo: u32) -> AxResult<isize> {
 
 pub fn sys_tkill(tid: Pid, signo: u32) -> AxResult<isize> {
     let sig = make_siginfo(signo, SI_TKILL)?;
-    send_signal_to_thread(None, tid, sig)?;
+    send_user_signal_to_thread(None, tid, sig)?;
     Ok(0)
 }
 
 pub fn sys_tgkill(tgid: Pid, tid: Pid, signo: u32) -> AxResult<isize> {
     let sig = make_siginfo(signo, SI_TKILL)?;
-    send_signal_to_thread(Some(tgid), tid, sig)?;
+    send_user_signal_to_thread(Some(tgid), tid, sig)?;
     Ok(0)
 }
 
@@ -195,7 +195,7 @@ pub fn sys_rt_sigqueueinfo(
     check_sigset_size(sigsetsize)?;
 
     let sig = make_queue_signal_info(tgid, signo, sig)?;
-    send_signal_to_process(tgid, sig)?;
+    send_user_signal_to_process(tgid, sig)?;
     Ok(0)
 }
 
@@ -209,7 +209,7 @@ pub fn sys_rt_tgsigqueueinfo(
     check_sigset_size(sigsetsize)?;
 
     let sig = make_queue_signal_info(tgid, signo, sig)?;
-    send_signal_to_thread(Some(tgid), tid, sig)?;
+    send_user_signal_to_thread(Some(tgid), tid, sig)?;
     Ok(0)
 }
 

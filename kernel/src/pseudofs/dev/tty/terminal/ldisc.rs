@@ -19,7 +19,7 @@ use ringbuf::{
 use starry_signal::SignalInfo;
 
 use super::{Terminal, termios::Termios2};
-use crate::task::send_signal_to_process_group;
+use crate::task::send_user_signal_to_process_group;
 
 const BUF_SIZE: usize = 80;
 
@@ -162,7 +162,7 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
             && let Some(pg) = self.terminal.job_control.foreground()
         {
             let sig = SignalInfo::new_kernel(signo);
-            if let Err(err) = send_signal_to_process_group(pg.pgid(), Some(sig)) {
+            if let Err(err) = send_user_signal_to_process_group(pg.pgid(), Some(sig)) {
                 warn!("Failed to send signal: {err:?}");
             }
         }
