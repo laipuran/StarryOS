@@ -118,6 +118,9 @@ features = [
     "socket-udp",
     "socket-tcp",
     "socket-dns",
+    "multicast",
+    "packetmeta-id",
+    "iface-max-multicast-group-count-32",
 ]
 default-features = false
 package = "starry-smoltcp"

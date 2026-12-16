@@ -1,5 +1,7 @@
+use core::mem::{offset_of, size_of};
+
 use axerrno::{AxError, AxResult, LinuxError};
-use axnet::options::{Configurable, GetSocketOption, SetSocketOption};
+use axnet::options::{Configurable, GetSocketOption, Ipv4MulticastGroup, SetSocketOption};
 use linux_raw_sys::net::socklen_t;
 
 use crate::{
@@ -35,6 +37,41 @@ fn ipv6_recv_option(level: u32, name: u32) -> Option<axnet::raw::RecvControl> {
 const PROTO_TCP: u32 = linux_raw_sys::net::IPPROTO_TCP as u32;
 
 const PROTO_IP: u32 = linux_raw_sys::net::IPPROTO_IP as u32;
+fn parse_multicast_group(
+    optval: UserConstPtr<u8>,
+    optlen: socklen_t,
+) -> AxResult<Ipv4MulticastGroup> {
+    use linux_raw_sys::net::{AF_INET, group_req, sockaddr_in};
+
+    let required = size_of::<group_req>();
+    if (optlen as usize) < required {
+        return Err(AxError::InvalidInput);
+    }
+    let request = optval.get_as_slice(required)?;
+    let group_offset = offset_of!(group_req, gr_group);
+    let family_offset = group_offset + offset_of!(sockaddr_in, sin_family);
+    let address_offset = group_offset + offset_of!(sockaddr_in, sin_addr);
+    let family = u16::from_ne_bytes(
+        request[family_offset..family_offset + size_of::<u16>()]
+            .try_into()
+            .map_err(|_| AxError::InvalidInput)?,
+    );
+    if family != AF_INET as u16 {
+        return Err(AxError::from(LinuxError::EAFNOSUPPORT));
+    }
+    let address: [u8; 4] = request[address_offset..address_offset + 4]
+        .try_into()
+        .map_err(|_| AxError::InvalidInput)?;
+
+    Ok(Ipv4MulticastGroup {
+        interface_index: u32::from_ne_bytes(
+            request[..size_of::<u32>()]
+                .try_into()
+                .map_err(|_| AxError::InvalidInput)?,
+        ),
+        group: core::net::Ipv4Addr::from(address),
+    })
+}
 
 mod conv {
     use axerrno::{AxError, AxResult};
@@ -123,6 +160,7 @@ macro_rules! call_dispatch {
             (PROTO_TCP, TCP_INFO) => TcpInfo,
 
             (PROTO_IP, IP_TTL) => Ttl as Int<u8>,
+            (PROTO_IP, IP_MULTICAST_ALL) => MulticastAll as IntBool,
             (SOL_IPV6, IPV6_CHECKSUM) => Ipv6Checksum,
             (SOL_ICMPV6, ICMP6_FILTER) => Icmp6Filter,
         }
@@ -223,7 +261,17 @@ pub fn sys_setsockopt(
             socket.set_option(SetSocketOption::$which(&mut val))?;
         };
     }
-    call_dispatch!(dispatch, (level, optname));
+    match (level, optname) {
+        (PROTO_IP, linux_raw_sys::net::MCAST_JOIN_GROUP) => {
+            let group = parse_multicast_group(optval, optlen)?;
+            socket.set_option(SetSocketOption::JoinMulticastGroup(&group))?;
+        }
+        (PROTO_IP, linux_raw_sys::net::MCAST_LEAVE_GROUP) => {
+            let group = parse_multicast_group(optval, optlen)?;
+            socket.set_option(SetSocketOption::LeaveMulticastGroup(&group))?;
+        }
+        _ => call_dispatch!(dispatch, (level, optname)),
+    }
 
     Ok(0)
 }

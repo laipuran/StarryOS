@@ -1,4 +1,4 @@
-use core::time::Duration;
+use core::{net::Ipv4Addr, time::Duration};
 
 use axerrno::{AxError, AxResult, LinuxError};
 use enum_dispatch::enum_dispatch;
@@ -26,6 +26,14 @@ macro_rules! define_options {
             )*
         }
     };
+}
+/// IPv4 multicast group and the Linux interface index used for membership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv4MulticastGroup {
+    /// Linux interface index, or zero to select the route's outgoing interface.
+    pub interface_index: u32,
+    /// IPv4 multicast group address.
+    pub group: Ipv4Addr,
 }
 
 /// Corresponds to `struct ucred` in Linux.
@@ -73,6 +81,9 @@ define_options! {
     Ttl(u8),
     Ipv6Checksum(i32),
     Icmp6Filter([u32; 8]),
+    MulticastAll(bool),
+    JoinMulticastGroup(Ipv4MulticastGroup),
+    LeaveMulticastGroup(Ipv4MulticastGroup),
 
     // ---- Extra options ----
     NonBlocking(bool),

@@ -42,8 +42,8 @@ mod wrapper;
 
 use alloc::{borrow::ToOwned, boxed::Box};
 
-use axerrno::{AxError, AxResult, LinuxError};
 use axdriver::{AxDeviceContainer, prelude::*};
+use axerrno::{AxError, AxResult, LinuxError};
 use axsync::Mutex;
 use smoltcp::wire::{EthernetAddress, IpAddress, Ipv4Address, Ipv4Cidr};
 use spin::{Lazy, Once};
@@ -70,6 +70,16 @@ fn get_service() -> axsync::MutexGuard<'static, Service> {
         .get()
         .expect("Network service not initialized")
         .lock()
+}
+/// Remove a socket while holding the service lock through membership cleanup and handle release.
+///
+/// Multicast option changes take locks in service-then-socket-set order. Keeping the service lock
+/// until the socket-set slot is removed prevents a newly allocated socket from reusing the handle
+/// before stale memberships are cleared.
+pub(crate) fn remove_socket(handle: smoltcp::iface::SocketHandle) {
+    let mut service = get_service();
+    service.release_multicast_memberships(handle);
+    SOCKET_SET.remove(handle);
 }
 
 pub(crate) fn check_local_ip(addr: IpAddress) -> AxResult<()> {

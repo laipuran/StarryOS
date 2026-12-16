@@ -113,6 +113,7 @@ impl EthernetDevice {
         };
 
         if !repr.dst_addr.is_broadcast()
+            && !repr.dst_addr.is_multicast()
             && repr.dst_addr != EMPTY_MAC
             && repr.dst_addr != self.hardware_address()
         {
@@ -287,6 +288,22 @@ impl Device for EthernetDevice {
     }
 
     fn send(&mut self, next_hop: IpAddress, packet: &[u8], timestamp: Instant) -> bool {
+        if let IpAddress::Ipv4(group) = next_hop {
+            if group.is_multicast() {
+                let octets = group.octets();
+                let hardware_address =
+                    EthernetAddress([0x01, 0x00, 0x5e, octets[1] & 0x7f, octets[2], octets[3]]);
+                Self::send_to(
+                    &mut self.inner,
+                    hardware_address,
+                    packet.len(),
+                    |buf| buf.copy_from_slice(packet),
+                    EthernetProtocol::Ipv4,
+                );
+                return false;
+            }
+        }
+
         if next_hop.is_broadcast() || self.ip.broadcast().map(IpAddress::Ipv4) == Some(next_hop) {
             Self::send_to(
                 &mut self.inner,

@@ -24,6 +24,7 @@ use crate::{
     get_service,
     options::{Configurable, GetSocketOption, SetSocketOption},
     poll_interfaces,
+    service::MulticastSocketKind,
     state::*,
 };
 
@@ -40,6 +41,7 @@ pub struct TcpSocket {
     handle: SocketHandle,
 
     general: GeneralOptions,
+    multicast_all: AtomicBool,
     rx_closed: AtomicBool,
     poll_rx_closed: PollSet,
 }
@@ -54,6 +56,7 @@ impl TcpSocket {
             handle: SOCKET_SET.add(new_tcp_socket()),
 
             general: GeneralOptions::new(),
+            multicast_all: AtomicBool::new(true),
             rx_closed: AtomicBool::new(false),
             poll_rx_closed: PollSet::new(),
         }
@@ -67,6 +70,7 @@ impl TcpSocket {
 
             general: GeneralOptions::new(),
             rx_closed: AtomicBool::new(false),
+            multicast_all: AtomicBool::new(true),
             poll_rx_closed: PollSet::new(),
         };
         let endpoint = result.with_smol_socket(|socket| socket.get_bound_endpoint());
@@ -80,6 +84,27 @@ impl TcpSocket {
 impl Default for TcpSocket {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectProgress {
+    Pending,
+    Connected,
+    Failed,
+}
+
+fn connect_progress(state: smol::State) -> ConnectProgress {
+    match state {
+        smol::State::SynSent | smol::State::SynReceived => ConnectProgress::Pending,
+        smol::State::Closed | smol::State::Listen => ConnectProgress::Failed,
+        smol::State::Established
+        | smol::State::FinWait1
+        | smol::State::FinWait2
+        | smol::State::CloseWait
+        | smol::State::Closing
+        | smol::State::LastAck
+        | smol::State::TimeWait => ConnectProgress::Connected,
     }
 }
 
@@ -108,10 +133,14 @@ impl TcpSocket {
 
     fn poll_connect(&self) -> IoEvents {
         let mut events = IoEvents::empty();
-        let writable = self.with_smol_socket(|socket| match socket.state() {
-            smol::State::SynSent => false, // wait for connection
-            smol::State::Established => {
-                self.state.set(State::Connected); // connected
+        let writable = self.with_smol_socket(|socket| match connect_progress(socket.state()) {
+            ConnectProgress::Pending => false,
+            ConnectProgress::Failed => {
+                self.state.set(State::Closed);
+                true
+            }
+            ConnectProgress::Connected => {
+                self.state.set(State::Connected);
                 debug!(
                     "TCP socket {}: connected to {}",
                     self.handle,
@@ -119,11 +148,8 @@ impl TcpSocket {
                 );
                 true
             }
-            _ => {
-                self.state.set(State::Closed); // connection failed
-                true
-            }
         });
+
         events.set(IoEvents::OUT, writable);
         events
     }
@@ -168,6 +194,9 @@ impl Configurable for TcpSocket {
             O::KeepAlive(keep_alive) => {
                 **keep_alive = self.with_smol_socket(|socket| socket.keep_alive().is_some());
             }
+            O::MulticastAll(enabled) => {
+                **enabled = self.multicast_all.load(Ordering::Relaxed);
+            }
             O::MaxSegment(max_segment) => {
                 // TODO(mivik): get actual MSS
                 **max_segment = 1460;
@@ -204,6 +233,17 @@ impl Configurable for TcpSocket {
                     socket.set_keep_alive(keep_alive.then(|| Duration::from_secs(75)));
                 });
             }
+            O::MulticastAll(enabled) => {
+                self.multicast_all.store(*enabled, Ordering::Relaxed);
+            }
+            O::JoinMulticastGroup(group) => {
+                get_service().join_multicast_group(self.handle, *group, MulticastSocketKind::Tcp)?
+            }
+            O::LeaveMulticastGroup(group) => get_service().leave_multicast_group(
+                self.handle,
+                *group,
+                MulticastSocketKind::Tcp,
+            )?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -505,7 +545,8 @@ impl Drop for TcpSocket {
         if let Err(err) = self.shutdown(Shutdown::Both) {
             warn!("TCP socket {}: shutdown failed: {}", self.handle, err);
         }
-        SOCKET_SET.remove(self.handle);
+        crate::remove_socket(self.handle);
+
         // This is crucial for the close messages to be sent.
         poll_interfaces();
     }
@@ -532,4 +573,20 @@ fn get_ephemeral_port() -> AxResult<u16> {
         tries += 1;
     }
     ax_bail!(AddrInUse, "no available ports");
+}
+#[cfg(test)]
+mod tests {
+    use super::{ConnectProgress, connect_progress};
+
+    #[test]
+    fn simultaneous_open_waits_for_the_final_ack() {
+        assert_eq!(
+            connect_progress(smoltcp::socket::tcp::State::SynReceived),
+            ConnectProgress::Pending
+        );
+        assert_eq!(
+            connect_progress(smoltcp::socket::tcp::State::CloseWait),
+            ConnectProgress::Connected
+        );
+    }
 }

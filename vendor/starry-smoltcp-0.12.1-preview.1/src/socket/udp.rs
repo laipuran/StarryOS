@@ -1,14 +1,20 @@
+#[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
+use alloc::vec::Vec;
 use core::cmp::min;
 #[cfg(feature = "async")]
 use core::task::Waker;
 
-use crate::iface::Context;
-use crate::phy::PacketMeta;
-use crate::socket::PollAt;
+#[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
+use crate::iface::MulticastError;
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
-use crate::storage::Empty;
-use crate::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, UdpRepr};
+use crate::{
+    iface::Context,
+    phy::PacketMeta,
+    socket::PollAt,
+    storage::Empty,
+    wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, UdpRepr},
+};
 
 /// Metadata for a sent or received UDP packet.
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -124,6 +130,10 @@ pub struct Socket<'a> {
     tx_buffer: PacketBuffer<'a>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
+    #[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
+    multicast_groups: Vec<(IpAddress, u32)>,
+    #[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
+    multicast_all: bool,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -139,11 +149,79 @@ impl<'a> Socket<'a> {
             rx_buffer,
             tx_buffer,
             hop_limit: None,
+            #[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
+            multicast_groups: Vec::new(),
+            #[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
+            multicast_all: true,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
         }
+    }
+    /// Join a multicast group on the supplied device identifier.
+    #[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
+    pub fn join_multicast_group(
+        &mut self,
+        group: IpAddress,
+        device_index: u32,
+    ) -> Result<(), MulticastError> {
+        if !group.is_multicast() {
+            return Err(MulticastError::Unaddressable);
+        }
+        if self
+            .multicast_groups
+            .iter()
+            .any(|member| *member == (group, device_index))
+        {
+            return Ok(());
+        }
+        self.multicast_groups
+            .try_reserve(1)
+            .map_err(|_| MulticastError::GroupTableFull)?;
+        self.multicast_groups.push((group, device_index));
+        Ok(())
+    }
+    /// Set whether this socket accepts groups joined on the ingress interface by other sockets.
+    #[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
+    pub fn set_multicast_all(&mut self, enabled: bool) {
+        self.multicast_all = enabled;
+    }
+
+    /// Return whether this socket accepts groups joined on the ingress interface by other sockets.
+    #[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
+    pub fn multicast_all(&self) -> bool {
+        self.multicast_all
+    }
+
+    /// Leave a multicast group on the supplied device identifier.
+    #[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
+    pub fn leave_multicast_group(&mut self, group: IpAddress, device_index: u32) -> bool {
+        let Some(index) = self
+            .multicast_groups
+            .iter()
+            .position(|member| *member == (group, device_index))
+        else {
+            return false;
+        };
+        self.multicast_groups.swap_remove(index);
+        true
+    }
+
+    #[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
+    pub(crate) fn accepts_multicast(
+        &self,
+        meta: PacketMeta,
+        ip_repr: &IpRepr,
+        joined_on_ingress: bool,
+    ) -> bool {
+        if !ip_repr.dst_addr().is_multicast() {
+            return true;
+        }
+        (self.multicast_all && joined_on_ingress)
+            || self.multicast_groups.iter().any(|(group, device_index)| {
+                *group == ip_repr.dst_addr() && *device_index == meta.id
+            })
     }
 
     /// Filter received datagrams by the connected peer endpoint.
@@ -494,7 +572,6 @@ impl<'a> Socket<'a> {
         if self.endpoint.addr.is_some()
             && self.endpoint.addr != Some(ip_repr.dst_addr())
             && !cx.is_broadcast(&ip_repr.dst_addr())
-            && !ip_repr.dst_addr().is_multicast()
         {
             return false;
         }
@@ -622,12 +699,14 @@ impl<'a> Socket<'a> {
 
 #[cfg(test)]
 mod test {
-    use super::*;
-    use crate::wire::{IpRepr, UdpRepr};
-
-    use crate::phy::Medium;
-    use crate::tests::setup;
     use rstest::*;
+
+    use super::*;
+    use crate::{
+        phy::Medium,
+        tests::setup,
+        wire::{IpRepr, UdpRepr},
+    };
 
     fn buffer(packets: usize) -> PacketBuffer<'static> {
         PacketBuffer::new(
@@ -801,7 +880,7 @@ mod test {
     #[case::ieee802154(Medium::Ieee802154)]
     #[cfg(feature = "medium-ieee802154")]
     fn test_send_dispatch(#[case] medium: Medium) {
-        let (mut iface, _, _) = setup(medium);
+        let (mut iface, ..) = setup(medium);
         let cx = iface.context();
         let mut socket = socket(buffer(0), buffer(1));
 
@@ -851,7 +930,7 @@ mod test {
     #[case::ieee802154(Medium::Ieee802154)]
     #[cfg(feature = "medium-ieee802154")]
     fn test_recv_process(#[case] medium: Medium) {
-        let (mut iface, _, _) = setup(medium);
+        let (mut iface, ..) = setup(medium);
         let cx = iface.context();
 
         let mut socket = socket(buffer(1), buffer(0));
@@ -895,7 +974,7 @@ mod test {
     #[case::ieee802154(Medium::Ieee802154)]
     #[cfg(feature = "medium-ieee802154")]
     fn test_peek_process(#[case] medium: Medium) {
-        let (mut iface, _, _) = setup(medium);
+        let (mut iface, ..) = setup(medium);
         let cx = iface.context();
 
         let mut socket = socket(buffer(1), buffer(0));
@@ -930,7 +1009,7 @@ mod test {
     #[case::ieee802154(Medium::Ieee802154)]
     #[cfg(feature = "medium-ieee802154")]
     fn test_recv_truncated_slice(#[case] medium: Medium) {
-        let (mut iface, _, _) = setup(medium);
+        let (mut iface, ..) = setup(medium);
         let cx = iface.context();
 
         let mut socket = socket(buffer(1), buffer(0));
@@ -958,7 +1037,7 @@ mod test {
     #[case::ieee802154(Medium::Ieee802154)]
     #[cfg(feature = "medium-ieee802154")]
     fn test_peek_truncated_slice(#[case] medium: Medium) {
-        let (mut iface, _, _) = setup(medium);
+        let (mut iface, ..) = setup(medium);
         let cx = iface.context();
 
         let mut socket = socket(buffer(1), buffer(0));
@@ -987,7 +1066,7 @@ mod test {
     #[case::ieee802154(Medium::Ieee802154)]
     #[cfg(feature = "medium-ieee802154")]
     fn test_set_hop_limit(#[case] medium: Medium) {
-        let (mut iface, _, _) = setup(medium);
+        let (mut iface, ..) = setup(medium);
         let cx = iface.context();
 
         let mut s = socket(buffer(0), buffer(1));
@@ -997,7 +1076,7 @@ mod test {
         s.set_hop_limit(Some(0x2a));
         assert_eq!(s.send_slice(b"abcdef", REMOTE_END), Ok(()));
         assert_eq!(
-            s.dispatch(cx, |_, _, (ip_repr, _, _)| {
+            s.dispatch(cx, |_, _, (ip_repr, ..)| {
                 assert_eq!(
                     ip_repr,
                     IpReprIpvX(IpvXRepr {
@@ -1022,7 +1101,7 @@ mod test {
     #[case::ieee802154(Medium::Ieee802154)]
     #[cfg(feature = "medium-ieee802154")]
     fn test_doesnt_accept_wrong_port(#[case] medium: Medium) {
-        let (mut iface, _, _) = setup(medium);
+        let (mut iface, ..) = setup(medium);
         let cx = iface.context();
 
         let mut socket = socket(buffer(1), buffer(0));
@@ -1043,7 +1122,7 @@ mod test {
     #[case::ieee802154(Medium::Ieee802154)]
     #[cfg(feature = "medium-ieee802154")]
     fn test_doesnt_accept_wrong_ip(#[case] medium: Medium) {
-        let (mut iface, _, _) = setup(medium);
+        let (mut iface, ..) = setup(medium);
         let cx = iface.context();
 
         let mut port_bound_socket = socket(buffer(1), buffer(0));
@@ -1081,7 +1160,7 @@ mod test {
         let recv_buffer = PacketBuffer::new(&mut meta[..], vec![]);
         let mut socket = socket(recv_buffer, buffer(0));
 
-        let (mut iface, _, _) = setup(medium);
+        let (mut iface, ..) = setup(medium);
         let cx = iface.context();
 
         assert_eq!(socket.bind(LOCAL_PORT), Ok(()));
@@ -1121,7 +1200,7 @@ mod test {
             payload_len: 8 + PAYLOAD.len(),
             hop_limit: 64,
         });
-        let (mut iface, _, _) = setup(Medium::Ip);
+        let (mut iface, ..) = setup(Medium::Ip);
         let cx = iface.context();
         socket.process(
             cx,

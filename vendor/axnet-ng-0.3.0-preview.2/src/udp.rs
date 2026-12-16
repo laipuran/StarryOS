@@ -26,6 +26,7 @@ use crate::{
     get_service,
     options::{Configurable, GetSocketOption, SetSocketOption},
     poll_interfaces,
+    service::MulticastSocketKind,
 };
 
 pub(crate) fn new_udp_socket() -> smol::Socket<'static> {
@@ -82,7 +83,6 @@ impl UdpSocket {
     }
 }
 
-
 impl Configurable for UdpSocket {
     fn get_option_inner(&self, option: &mut GetSocketOption) -> AxResult<bool> {
         use GetSocketOption as O;
@@ -102,6 +102,9 @@ impl Configurable for UdpSocket {
             O::ReceiveBuffer(size) => {
                 **size = UDP_RX_BUF_LEN;
             }
+            O::MulticastAll(enabled) => {
+                self.with_smol_socket(|socket| **enabled = socket.multicast_all());
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -118,6 +121,17 @@ impl Configurable for UdpSocket {
                 self.with_smol_socket(|socket| {
                     socket.set_hop_limit(Some(*ttl));
                 });
+            }
+            O::JoinMulticastGroup(group) => {
+                get_service().join_multicast_group(self.handle, *group, MulticastSocketKind::Udp)?
+            }
+            O::LeaveMulticastGroup(group) => get_service().leave_multicast_group(
+                self.handle,
+                *group,
+                MulticastSocketKind::Udp,
+            )?,
+            O::MulticastAll(enabled) => {
+                self.with_smol_socket(|socket| socket.set_multicast_all(*enabled));
             }
             _ => return Ok(false),
         }
@@ -249,9 +263,7 @@ impl SocketOps for UdpSocket {
         let mut remote_addr = options.from;
         let mut from_set = options.from_set;
         let flags = options.flags;
-        let shutdown_generation = self
-            .rx_shutdown_generation
-            .load(Ordering::Acquire);
+        let shutdown_generation = self.rx_shutdown_generation.load(Ordering::Acquire);
 
         self.general.recv_poller(self, || {
             poll_interfaces();
@@ -280,17 +292,12 @@ impl SocketOps for UdpSocket {
                         match result {
                             Ok((src, meta)) => {
                                 if let Some(remote_addr) = remote_addr.as_mut() {
-                                    **remote_addr =
-                                        SocketAddrEx::Ip(meta.endpoint.into());
+                                    **remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
                                 }
 
                                 let read = dst.write(src)?;
                                 if read < src.len() {
-                                    warn!(
-                                        "UDP message truncated: {} -> {} bytes",
-                                        src.len(),
-                                        read
-                                    );
+                                    warn!("UDP message truncated: {} -> {} bytes", src.len(), read);
                                 }
                                 if let Some(from_set) = from_set.as_mut() {
                                     **from_set = true;
@@ -387,7 +394,7 @@ impl Pollable for UdpSocket {
 impl Drop for UdpSocket {
     fn drop(&mut self) {
         self.shutdown(Shutdown::Both).ok();
-        SOCKET_SET.remove(self.handle);
+        crate::remove_socket(self.handle);
     }
 }
 
