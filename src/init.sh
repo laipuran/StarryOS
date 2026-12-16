@@ -56,6 +56,7 @@ activate_libc() {
 			> /etc/group
 	fi
 	"$libc_busybox" ln -sf "$libc_busybox" /bin/busybox
+	"$libc_busybox" ln -sf "$libc_busybox" /bin/true
 	if [ "$test_arch" = loongarch64 ]; then
 		# LA BusyBox defaults to Hush, which hides caller locals used by LTP.
 		# Use its Ash applet for both PATH lookups and /bin/sh shebangs.
