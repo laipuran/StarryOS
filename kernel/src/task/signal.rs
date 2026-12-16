@@ -4,9 +4,13 @@ use axerrno::{AxError, AxResult};
 use axhal::uspace::UserContext;
 use axtask::{TaskInner, current};
 use starry_process::Pid;
-use starry_signal::{SignalInfo, SignalOSAction, SignalSet, Signo};
+use starry_signal::{
+    DefaultSignalAction, SignalDisposition, SignalInfo, SignalOSAction, SignalSet, Signo,
+};
 
-use super::{AsThread, Thread, do_exit, get_process_data, get_process_group, get_task};
+use super::{
+    AsThread, ProcessData, Thread, do_exit, get_process_data, get_process_group, get_task,
+};
 
 pub fn check_signals(
     thr: &Thread,
@@ -111,6 +115,25 @@ pub(super) fn send_signal_thread_inner(task: &TaskInner, thr: &Thread, sig: Sign
 
 /// Sends a signal to a thread.
 pub fn send_signal_to_thread(tgid: Option<Pid>, tid: Pid, sig: Option<SignalInfo>) -> AxResult<()> {
+    send_signal_to_thread_with_policy(tgid, tid, sig, false)
+}
+
+/// Sends a user-requested signal to a thread, protecting the global init
+/// process from signals with a default fatal or stop action.
+pub fn send_user_signal_to_thread(
+    tgid: Option<Pid>,
+    tid: Pid,
+    sig: Option<SignalInfo>,
+) -> AxResult<()> {
+    send_signal_to_thread_with_policy(tgid, tid, sig, true)
+}
+
+fn send_signal_to_thread_with_policy(
+    tgid: Option<Pid>,
+    tid: Pid,
+    sig: Option<SignalInfo>,
+    protect_init: bool,
+) -> AxResult<()> {
     let task = get_task(tid)?;
     let thread = task.try_as_thread().ok_or(AxError::OperationNotPermitted)?;
     if tgid.is_some_and(|tgid| thread.proc_data.proc.pid() != tgid) {
@@ -118,6 +141,9 @@ pub fn send_signal_to_thread(tgid: Option<Pid>, tid: Pid, sig: Option<SignalInfo
     }
 
     if let Some(sig) = sig {
+        if protect_init && should_ignore_init_signal(&thread.proc_data, &sig) {
+            return Ok(());
+        }
         info!("Send signal {:?} to thread {}", sig.signo(), tid);
         send_signal_thread_inner(&task, thread, sig);
     }
@@ -127,9 +153,26 @@ pub fn send_signal_to_thread(tgid: Option<Pid>, tid: Pid, sig: Option<SignalInfo
 
 /// Sends a signal to a process.
 pub fn send_signal_to_process(pid: Pid, sig: Option<SignalInfo>) -> AxResult<()> {
+    send_signal_to_process_with_policy(pid, sig, false)
+}
+
+/// Sends a user-requested signal to a process, protecting the global init
+/// process from signals with a default fatal or stop action.
+pub fn send_user_signal_to_process(pid: Pid, sig: Option<SignalInfo>) -> AxResult<()> {
+    send_signal_to_process_with_policy(pid, sig, true)
+}
+
+fn send_signal_to_process_with_policy(
+    pid: Pid,
+    sig: Option<SignalInfo>,
+    protect_init: bool,
+) -> AxResult<()> {
     let proc_data = get_process_data(pid)?;
 
     if let Some(sig) = sig {
+        if protect_init && should_ignore_init_signal(&proc_data, &sig) {
+            return Ok(());
+        }
         let signo = sig.signo();
         info!("Send signal {signo:?} to process {pid}");
         if signo == Signo::SIGCONT {
@@ -145,8 +188,9 @@ pub fn send_signal_to_process(pid: Pid, sig: Option<SignalInfo>) -> AxResult<()>
     Ok(())
 }
 
-/// Sends a signal to a process group.
-pub fn send_signal_to_process_group(pgid: Pid, sig: Option<SignalInfo>) -> AxResult<()> {
+/// Sends a user-requested signal to a process group, protecting the global
+/// init process from signals with a default fatal or stop action.
+pub fn send_user_signal_to_process_group(pgid: Pid, sig: Option<SignalInfo>) -> AxResult<()> {
     let pg = get_process_group(pgid)?;
 
     if let Some(sig) = sig {
@@ -155,7 +199,7 @@ pub fn send_signal_to_process_group(pgid: Pid, sig: Option<SignalInfo>) -> AxRes
         // suffices for kill(2), but every remaining member must be attempted.
         let mut result = Err(AxError::NoSuchProcess);
         for proc in pg.processes() {
-            match send_signal_to_process(proc.pid(), Some(sig.clone())) {
+            match send_signal_to_process_with_policy(proc.pid(), Some(sig.clone()), true) {
                 Ok(()) => result = Ok(()),
                 Err(AxError::NoSuchProcess) => {}
                 Err(err) if result.is_err() => result = Err(err),
@@ -166,6 +210,25 @@ pub fn send_signal_to_process_group(pgid: Pid, sig: Option<SignalInfo>) -> AxRes
     }
 
     Ok(())
+}
+
+fn should_ignore_init_signal(proc_data: &ProcessData, sig: &SignalInfo) -> bool {
+    if !proc_data.proc.is_init() {
+        return false;
+    }
+
+    let signo = sig.signo();
+    if matches!(signo, Signo::SIGKILL | Signo::SIGSTOP) {
+        return true;
+    }
+
+    matches!(
+        signo.default_action(),
+        DefaultSignalAction::Terminate | DefaultSignalAction::CoreDump | DefaultSignalAction::Stop
+    ) && matches!(
+        &proc_data.signal.actions.lock()[signo].disposition,
+        SignalDisposition::Default
+    )
 }
 
 /// Sends a fatal signal to the current process.

@@ -5,7 +5,7 @@ use starry_signal::SignalInfo;
 use crate::{
     file::{FileLike, PidFd, add_file_like},
     syscall::signal::make_queue_signal_info,
-    task::{AsThread, get_process_data, get_task, send_signal_to_process},
+    task::{AsThread, get_process_data, get_task, send_user_signal_to_process},
 };
 
 bitflags! {
@@ -70,6 +70,6 @@ pub fn sys_pidfd_send_signal(
     let pid = pidfd.process_data()?.proc.pid();
 
     let sig = make_queue_signal_info(pid, signo, sig)?;
-    send_signal_to_process(pid, sig)?;
+    send_user_signal_to_process(pid, sig)?;
     Ok(0)
 }
