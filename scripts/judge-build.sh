@@ -21,8 +21,7 @@ docker run --rm --pull=never --platform linux/amd64 --network none \
             -cf /tmp/starryos-judge-source.tar .
         tar -xf /tmp/starryos-judge-source.tar -C "$source"
         start=$(date +%s)
-        CARGO_HOME="$cargo_home" RUSTUP_AUTO_INSTALL=0 \
-            make -C "$source" all TARGET_DIR="$target_dir"
+        CARGO_HOME="$cargo_home" make -C "$source" all TARGET_DIR="$target_dir"
         echo "Offline make all: $(($(date +%s) - start))s"
         readelf -h "$source/kernel-rv" | grep -q "Machine:.*RISC-V"
         readelf -h "$source/kernel-la" | grep -q "Machine:.*LoongArch"

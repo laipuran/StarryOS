@@ -1,7 +1,7 @@
 [toolchain]
 profile = "minimal"
 channel = "nightly-2025-05-20"
-components = ["rust-src", "rust-analyzer" ,"llvm-tools-preview"]
+components = ["rust-src", "llvm-tools-preview"]
 targets = [
     "riscv64gc-unknown-none-elf",
     "loongarch64-unknown-none-softfloat",
