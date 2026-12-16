@@ -785,6 +785,76 @@ impl CachedFile {
             .map(|written| (written, len + written as u64))
     }
 
+    /// Reserve space on capacity-limited tmpfs mounts before extending the file.
+    pub fn preallocate(&self, range: Range<u64>) -> VfsResult<()> {
+        if !self.in_memory || range.is_empty() {
+            return Err(VfsError::InvalidInput);
+        }
+        let size = PAGE_SIZE as u64;
+        let last = u32::try_from((range.end - 1) / size).map_err(|_| VfsError::InvalidInput)?;
+        let file = self.inner.entry().as_file()?;
+        let mut cache = self.shared.page_cache.lock();
+        let old_len = file.len()?;
+        let mut added = Vec::new();
+        let result = (|| {
+            for pn in (range.start / size) as u32..=last {
+                if !cache.contains(&pn) {
+                    // Unmetered tmpfs has no quota to reserve. Keep its sparse backing.
+                    let Some(charge) = self.inner.filesystem().reserve_page()? else {
+                        break;
+                    };
+                    added.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
+                    let mut page = PageCache::new(Some(charge))?;
+                    page.data().fill(0);
+                    cache.put(pn, page);
+                    added.push(pn);
+                }
+            }
+            self.extend_len_locked(file, &mut cache, old_len, range.end)
+        })();
+        if result.is_err() {
+            // Existing pages, including reservations by earlier calls, must survive.
+            for pn in added {
+                cache.pop(&pn);
+            }
+        }
+        result
+    }
+
+    /// Release whole tmpfs pages and zero partial pages without changing file size.
+    pub fn punch_hole(&self, range: Range<u64>) -> VfsResult<()> {
+        if !self.in_memory || range.is_empty() {
+            return Err(VfsError::InvalidInput);
+        }
+        let mut cache = self.shared.page_cache.lock();
+        // Mapped pages cannot be freed until all address spaces have unmapped them.
+        if !self.shared.evict_listeners.lock().is_empty() {
+            return Err(VfsError::ResourceBusy);
+        }
+        let size = PAGE_SIZE as u64;
+        let mut remove = Vec::new();
+        for (&pn, _) in cache.iter() {
+            let start = u64::from(pn) * size;
+            if range.start <= start && start + size <= range.end {
+                remove.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
+                remove.push(pn);
+            }
+        }
+        for pn in remove {
+            cache.pop(&pn);
+        }
+        for pn in [range.start / size, (range.end - 1) / size] {
+            if let Ok(key) = u32::try_from(pn)
+                && let Some(page) = cache.get_mut(&key)
+            {
+                let start = range.start.saturating_sub(pn * size) as usize;
+                let end = (range.end - pn * size).min(size) as usize;
+                page.data()[start..end].fill(0);
+            }
+        }
+        Ok(())
+    }
+
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
         let file = self.inner.entry().as_file()?;

@@ -182,7 +182,7 @@ impl Inode {
             uid: 0,
             gid: 0,
             size: 0,
-            block_size: 0,
+            block_size: PAGE_SIZE_4K as u64,
             blocks: 0,
             rdev: DeviceId::default(),
             atime: Duration::default(),
