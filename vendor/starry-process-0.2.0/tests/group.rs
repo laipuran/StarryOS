@@ -139,3 +139,58 @@ fn cleanup_processes() {
 
     assert!(group.processes().is_empty());
 }
+
+#[test]
+fn zombie_remains_a_member_until_reaped() {
+    let child = init_proc().new_child();
+    let group = child.create_group().unwrap();
+
+    assert!(!group.is_empty());
+    child.exit();
+    assert!(!group.is_empty());
+    assert!(
+        group
+            .processes()
+            .iter()
+            .any(|member| Arc::ptr_eq(member, &child))
+    );
+
+    let init_group = init_proc().group();
+    assert!(child.move_to_group(&init_group));
+    assert!(group.is_empty());
+    assert!(
+        init_group
+            .processes()
+            .iter()
+            .any(|member| Arc::ptr_eq(member, &child))
+    );
+
+    child.free();
+    assert!(
+        init_group
+            .processes()
+            .iter()
+            .all(|member| !Arc::ptr_eq(member, &child))
+    );
+    assert!(!child.move_to_group(&init_group));
+    assert!(group.is_empty());
+}
+
+#[test]
+fn reaped_leader_does_not_remove_live_descendants() {
+    let leader = init_proc().new_child();
+    let group = leader.create_group().unwrap();
+    let descendant = leader.new_child();
+
+    leader.exit();
+    leader.free();
+
+    let members = group.processes();
+    assert!(
+        members
+            .iter()
+            .any(|member| Arc::ptr_eq(member, &descendant))
+    );
+    assert!(members.iter().all(|member| !Arc::ptr_eq(member, &leader)));
+    assert!(!group.is_empty());
+}

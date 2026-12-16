@@ -35,6 +35,11 @@ impl ProcessGroup {
         self.pgid
     }
 
+    /// Whether this group has no valid process members.
+    pub fn is_empty(&self) -> bool {
+        self.processes.lock().values().next().is_none()
+    }
+
     /// The [`Session`] that the [`ProcessGroup`] belongs to.
     pub fn session(&self) -> Arc<Session> {
         self.session.clone()
