@@ -120,10 +120,13 @@ impl CloneArgs {
             return Err(AxError::InvalidInput);
         }
 
+        if flags.contains(CloneFlags::NEWPID) {
+            return Err(AxError::InvalidInput);
+        }
+
         let namespace_flags = CloneFlags::NEWNS
             | CloneFlags::NEWIPC
             | CloneFlags::NEWNET
-            | CloneFlags::NEWPID
             | CloneFlags::NEWUSER
             | CloneFlags::NEWUTS
             | CloneFlags::NEWCGROUP;
