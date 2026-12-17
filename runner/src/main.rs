@@ -140,7 +140,12 @@ fn suite() -> io::Result<()> {
         .map(|entry| entry.map(|e| e.path()))
         .collect::<io::Result<Vec<_>>>()?;
     paths.sort_unstable();
-    let mut ran = false;
+    let profile = std::env::var_os("LTP_PROFILE").as_deref() == Some("contest".as_ref());
+    let selected = include_str!("../contest.txt").lines().collect::<Vec<_>>();
+    if profile {
+        eprintln!("LTP profile: contest ({} requested)", selected.len());
+    }
+    let mut ran = 0;
     for path in paths {
         let name = path.file_name().unwrap();
         if name.as_bytes().starts_with(b".") || !fs::metadata(&path)?.is_file() {
@@ -149,11 +154,22 @@ fn suite() -> io::Result<()> {
         let name = name
             .to_str()
             .ok_or_else(|| io::Error::other("invalid case name"))?;
+        if profile && selected.binary_search(&name).is_err() {
+            continue;
+        }
         run(&path, name).map_err(|e| io::Error::other(format!("{name}: {e}")))?;
-        ran = true;
+        ran += 1;
     }
-    if !ran {
-        return Err(io::Error::other("no regular files in LTP directory"));
+    if profile {
+        eprintln!(
+            "LTP profile: contest ({ran} executed, {} requested)",
+            selected.len()
+        );
+    }
+    if ran == 0 {
+        return Err(io::Error::other(
+            "no matching regular files in LTP directory",
+        ));
     }
     Ok(())
 }
