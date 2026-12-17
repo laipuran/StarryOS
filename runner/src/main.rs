@@ -10,7 +10,10 @@ use std::{
 
 const LIMIT: Duration = Duration::from_secs(30);
 const GRACE: Duration = Duration::from_millis(200);
-const CLEANUP: Duration = Duration::from_secs(2);
+// A leader handling TERM may still be in kill(-pgid, SIGKILL) for its
+// own children. It cannot publish its exit until that syscall returns.
+const REAP_LIMIT: Duration = Duration::from_secs(5);
+const GROUP_LIMIT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(5);
 
 fn signal_group(pid: libc::pid_t, signal: i32) -> io::Result<()> {
@@ -52,10 +55,56 @@ fn supervise(pid: libc::pid_t, name: &str, deadline: Instant) -> io::Result<()> 
     }
 }
 
+// LTP can move its workers to a new process group with setpgid(). They
+// still share the session created by the runner child before exec.
+// Return true only after a complete scan finds no remaining members.
+fn clean_session(sid: libc::pid_t) -> io::Result<bool> {
+    let mut empty = true;
+    for entry in fs::read_dir("/proc")? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // A task vanished during readdir. Require a complete new scan.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<libc::pid_t>().ok()) else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        let session = unsafe { libc::getsid(pid) };
+        if session < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(err);
+        }
+        if session == sid {
+            empty = false;
+            if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(empty)
+}
+
 fn finish(pid: libc::pid_t, name: &str) -> io::Result<()> {
     let kill = signal_group(pid, libc::SIGKILL);
-    let deadline = Instant::now() + CLEANUP;
+    // If the leader is still handling TERM, do not depend on it to finish
+    // killing workers in other groups before we can reap it.
+    if !exited(pid)? {
+        clean_session(pid)?;
+    }
+    let deadline = Instant::now() + REAP_LIMIT;
     loop {
+        let due = Instant::now() >= deadline;
         let mut raw = 0;
         let waited = unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) };
         if waited < 0 {
@@ -69,7 +118,7 @@ fn finish(pid: libc::pid_t, name: &str) -> io::Result<()> {
             println!("FAIL LTP CASE {name} : {code}");
             break;
         }
-        if Instant::now() >= deadline {
+        if due {
             return Err(io::Error::other("leader not reaped"));
         }
         thread::sleep(POLL);
@@ -79,24 +128,32 @@ fn finish(pid: libc::pid_t, name: &str) -> io::Result<()> {
             return Err(error);
         }
     }
-    let deadline = Instant::now() + CLEANUP;
+    let deadline = Instant::now() + GROUP_LIMIT;
     loop {
+        let due = Instant::now() >= deadline;
         match signal_group(pid, 0) {
-            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(()),
-            Err(e) => return Err(e),
-            Ok(()) if Instant::now() >= deadline => {
-                return Err(io::Error::other("group still present"));
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
+                if clean_session(pid)? {
+                    return Ok(());
+                }
+                if due {
+                    return Err(io::Error::other("session cleanup incomplete"));
+                }
             }
+            Err(e) => return Err(e),
             Ok(()) => {
+                if due {
+                    return Err(io::Error::other("group still present"));
+                }
                 // A dead leader may have interrupted the first group delivery.
                 if let Err(e) = signal_group(pid, libc::SIGKILL) {
                     if e.raw_os_error() != Some(libc::ESRCH) {
                         return Err(e);
                     }
                 }
-                thread::sleep(POLL);
             }
         }
+        thread::sleep(POLL);
     }
 }
 

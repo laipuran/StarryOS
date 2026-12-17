@@ -234,14 +234,9 @@ impl BackendOps for CowBackend {
         let cow_flags = flags - MappingFlags::WRITE;
 
         for vaddr in pages_in(range, self.size)? {
-            // Copy data from old memory area to new memory area.
             match old_pt.query(vaddr) {
-                Ok((paddr, _, page_size)) => {
+                Ok((paddr, page_flags, page_size)) => {
                     assert_eq!(page_size, self.size);
-                    // If the page is mapped in the old page table:
-                    // - Update its permissions in the old page table using `flags`.
-                    // - Map the same physical page into the new page table at the same
-                    // virtual address, with the same page size and `flags`.
                     let frame = FRAME_TABLE
                         .lock()
                         .get_frame_ref(paddr)
@@ -249,7 +244,11 @@ impl BackendOps for CowBackend {
                     let mut frame = frame.lock();
                     assert!(frame.0 > 0, "referencing unreferenced frame");
                     frame.0 = frame.0.checked_add(1).ok_or(AxError::NoMemory)?;
-                    old_pt.protect(vaddr, cow_flags)?;
+                    // Read-only pages and pages shared by an earlier fork
+                    // already have the right permissions. Avoid a TLB flush.
+                    if page_flags != cow_flags {
+                        old_pt.protect(vaddr, cow_flags)?;
+                    }
                     new_pt.map(vaddr, paddr, self.size, cow_flags)?;
                 }
                 // If the page is not mapped, skip it.

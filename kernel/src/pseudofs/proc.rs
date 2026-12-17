@@ -356,6 +356,9 @@ impl SimpleDirOps for ProcFsHandler {
         Box::new(
             tasks()
                 .into_iter()
+                // A task awaiting deferred destruction can outlive waitpid.
+                // It no longer names a process in /proc after reaping.
+                .filter(|task| !task.as_thread().proc_data.proc.is_reaped())
                 .map(|task| task.as_thread().tid().to_string().into())
                 .chain([Cow::Borrowed("self")]),
         )
@@ -366,7 +369,11 @@ impl SimpleDirOps for ProcFsHandler {
             current().clone()
         } else {
             let tid = name.parse::<u32>().map_err(|_| VfsError::NotFound)?;
-            get_task(tid).map_err(|_| VfsError::NotFound)?
+            let task = get_task(tid).map_err(|_| VfsError::NotFound)?;
+            if task.as_thread().proc_data.proc.is_reaped() {
+                return Err(VfsError::NotFound);
+            }
+            task
         };
         let node = NodeOpsMux::Dir(SimpleDir::new_maker(
             self.0.clone(),
