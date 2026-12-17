@@ -18,9 +18,9 @@
 
 RV、LA 串口均显示 `LTP profile: contest (618 requested)`，启动顺序与 `3f8d79c2` 清单前 248 项完全一致。`futex_cmp_requeue01` 到期后，Runner 尝试终止进程组，随后在 2 秒回收窗口内未取得组长状态，报 `leader not reaped`。`src/init.sh:318–326,368–370` 在 Runner 返回失败时结束流程，因此 glibc LTP、lmbench 和 UnixBench 都未启动。此前 RV 一项、LA 三项到期后均取得了状态并继续执行。
 
-两架构均通过 Test 0–4，随后大量子进程报告 `ETIMEDOUT`，未见 Test 5 的准备完成标记。按 [LTP 20240524 源码](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/futex/futex_cmp_requeue01.c#L83-L119)，Test 5 把等待者从 100 增至 1000，父进程逐个确认睡眠状态后才打印标记并调用 `FUTEX_CMP_REQUEUE`。优先检查创建和确认 1000 个等待者时，早期子进程的等待是否已到期；现有日志不能证明重排调用本身出错。
+两架构均通过 Test 0–4，随后大量子进程报告 `ETIMEDOUT`，未见 Test 5 的准备完成标记。[LTP 20240524](https://github.com/linux-test-project/ltp/blob/20240524/testcases/kernel/syscalls/futex/futex_cmp_requeue01.c#L83-L119) 要先创建 1000 个等待者并逐个确认睡眠，才会打印标记并调用 `FUTEX_CMP_REQUEUE`。准备超过 5 秒时，早期等待者已可能到期；[组长响应 TERM](https://github.com/linux-test-project/ltp/blob/20240524/lib/tst_test.c#L1557-L1564) 时还要终止独立进程组，可能延迟自身退出。平台未提供内核时间线，无法确认具体耗时。
 
-本地两架构 musl 均完成该项并返回 0；RV glibc 在两个各含 1000 个等待进程的子测试中分别有 25、30 个进程未正常唤醒，返回 1 后仍能继续。需分别记录父进程准备耗时、首次等待超时、组长最后阻塞点、信号投递与退出状态发布时间（`T-20261217-062`）。
+待核对包含改动的评测版本（`T-20261217-062`）：分别确认 LA/RV 双 libc 的 7 条断言、实际退出状态、无跨项输出和第 249 项 `futex_cmp_requeue02` 的 3 条断言。若仍停组，区分用例到期、组长回收超限和会话清理未完成；进入下一项不代表本项通过。
 
 ### musl 分差与其他测试组
 

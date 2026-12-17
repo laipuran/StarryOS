@@ -351,11 +351,12 @@ fn load_user_app_with_execfn(
 
     let heap_start = VirtAddr::from_usize(crate::config::USER_HEAP_BASE);
     let heap_size = crate::config::USER_HEAP_SIZE;
+    // Like brk extensions, reserve the range but fault in only touched pages.
     uspace.map(
         heap_start,
         heap_size,
         MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
-        true,
+        false,
         Backend::new_alloc(heap_start, PageSize::Size4K),
     )?;
 

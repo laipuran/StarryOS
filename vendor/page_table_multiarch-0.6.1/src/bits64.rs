@@ -111,7 +111,20 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     fn alloc_table() -> PagingResult<PhysAddr> {
         if let Some(paddr) = H::alloc_frame() {
             let ptr = H::phys_to_virt(paddr).as_mut_ptr();
-            unsafe { core::ptr::write_bytes(ptr, 0, PAGE_SIZE_4K) };
+            // Keep the aligned word stores from folding back to the slower
+            // bare-metal memset when creating page tables during fork.
+            #[cfg(any(target_arch = "loongarch64", target_arch = "riscv64"))]
+            for base in (0..ENTRY_COUNT).step_by(8) {
+                for i in 0..8 {
+                    // SAFETY: the newly allocated, aligned frame is exclusively
+                    // ours and has not yet been linked into the page table.
+                    unsafe { ptr.cast::<u64>().add(base + i).write_volatile(0) };
+                }
+            }
+            #[cfg(not(any(target_arch = "loongarch64", target_arch = "riscv64")))]
+            unsafe {
+                core::ptr::write_bytes(ptr, 0, PAGE_SIZE_4K)
+            };
             Ok(paddr)
         } else {
             Err(PagingError::NoMemory)
