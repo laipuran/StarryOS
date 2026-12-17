@@ -45,6 +45,8 @@ fn main() {
         runtime_test_only().or_else(|| option_env!("TEST_ONLY").filter(|test| !test.is_empty()));
     if let Some(test) = test {
         envs.push(format!("TEST_ONLY={test}"));
+    } else if option_env!("LTP_PROFILE") == Some("contest") {
+        envs.push("LTP_PROFILE=contest".to_owned());
     }
 
     starry_kernel::entry::init(&args, &envs);

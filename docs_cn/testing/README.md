@@ -55,7 +55,7 @@ just test rv
 just test la
 ```
 
-LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP，再运行 lmbench，最后运行 UnixBench，避免 lmbench 自动标定耗尽后续测试时间。若 LTP 监控异常导致停组，lmbench 和 UnixBench 也不会启动。RV 仍在 LTP 前运行 lmbench。定向过滤和分片不受此顺序影响。
+RV 和 LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP，再运行 lmbench，最后运行 UnixBench，避免 lmbench 自动标定耗尽后续测试时间。若 LTP 监控异常导致停组，lmbench 和 UnixBench 也不会启动。定向过滤和分片不受此顺序影响。`make all` 默认使用[竞赛清单](ltp-runner-design.md#竞赛清单)，`make all LTP_PROFILE=full` 和本地 `just test-full` 使用全量路径。
 
 默认测试从只读辅助盘启动 [Rust Runner](ltp-runner-design.md)，每项限时 30 秒。`TIMEOUT LTP CASE` 记录到期事件；若此时组长已经退出，`exit may have raced` 表示无法判断退出和到期的先后，取得真实退出状态并确认清组后继续。`FAIL LTP CASE` 沿用原脚本的状态格式，内部断言需结合原始输出判读。监控出错、状态或清组无法确认时停止后续测试。
 
