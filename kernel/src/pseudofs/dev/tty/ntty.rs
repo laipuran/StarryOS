@@ -1,5 +1,6 @@
 use alloc::{boxed::Box, sync::Arc};
 
+use axsync::Mutex;
 use axtask::future::register_irq_waker;
 use lazy_static::lazy_static;
 
@@ -19,6 +20,10 @@ impl TtyRead for Console {
 }
 impl TtyWrite for Console {
     fn write(&self, buf: &[u8]) {
+        // The UART locks one byte at a time. Serialize TTY buffers without
+        // disabling interrupts for the duration of a console write.
+        static OUTPUT: Mutex<()> = Mutex::new(());
+        let _guard = OUTPUT.lock();
         axhal::console::write_bytes(buf);
     }
 }
