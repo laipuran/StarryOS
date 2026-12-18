@@ -7,7 +7,7 @@ use axhal::{
 };
 use axsync::Mutex;
 use axtask::current;
-use linux_raw_sys::{ctypes::c_ushort, general::*};
+use linux_raw_sys::{ctypes::c_ulong, general::*};
 use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use starry_process::Pid;
 
@@ -49,7 +49,10 @@ pub struct ShmidDs {
     /// pid of last shmop
     shm_lpid: __kernel_pid_t,
     /// number of current attaches
-    shm_nattch: c_ushort,
+    shm_nattch: c_ulong,
+    /// ABI padding after shm_nattch in the 64-bit userspace layout.
+    _unused0: c_ulong,
+    _unused1: c_ulong,
 }
 
 impl ShmidDs {
@@ -74,6 +77,8 @@ impl ShmidDs {
             shm_cpid: pid,
             shm_lpid: pid,
             shm_nattch: 0,
+            _unused0: 0,
+            _unused1: 0,
         }
     }
 }
