@@ -39,8 +39,12 @@ impl Pollable for DummyFd {
     fn register(&self, _context: &mut Context<'_>, _events: IoEvents) {}
 }
 
+pub(crate) fn should_fallback_to_qemu() -> bool {
+    current().name().starts_with("qemu-")
+}
+
 pub fn sys_dummy_fd(sysno: Sysno) -> AxResult<isize> {
-    if current().name().starts_with("qemu-") {
+    if should_fallback_to_qemu() {
         // We need to be honest to qemu, since it can automatically fallback to
         // other strategies.
         return Err(AxError::Unsupported);
