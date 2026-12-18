@@ -59,16 +59,16 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> AxResult<isize> {
     let uid = sys_geteuid()? as u32;
     let gid = sys_getegid()? as u32;
     let mut sets = SEMAPHORE_SETS.lock();
-    if key != IPC_PRIVATE {
-        if let Some((&semid, set)) = sets.iter().find(|(_, set)| set.key == key) {
-            if semflg & IPC_CREAT != 0 && semflg & IPC_EXCL != 0 {
-                return Err(AxError::AlreadyExists);
-            }
-            if nsems < 0 || nsems as u64 > set.ds.sem_nsems {
-                return Err(AxError::InvalidInput);
-            }
-            return Ok(semid as isize);
+    if key != IPC_PRIVATE
+        && let Some((&semid, set)) = sets.iter().find(|(_, set)| set.key == key)
+    {
+        if semflg & IPC_CREAT != 0 && semflg & IPC_EXCL != 0 {
+            return Err(AxError::AlreadyExists);
         }
+        if nsems < 0 || nsems as u64 > set.ds.sem_nsems {
+            return Err(AxError::InvalidInput);
+        }
+        return Ok(semid as isize);
     }
     if nsems <= 0 || (key != IPC_PRIVATE && semflg & IPC_CREAT == 0) {
         return Err(AxError::InvalidInput);
