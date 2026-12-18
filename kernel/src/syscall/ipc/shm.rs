@@ -84,7 +84,8 @@ pub struct ShmInner {
     pub shmid: i32,
     /// Number of pages in the shared memory segment.
     pub page_num: usize,
-    va_range: BTreeMap<Pid, VirtAddrRange>,
+    /// Virtual ranges for each attachment, grouped by process.
+    va_range: BTreeMap<Pid, BTreeMap<VirtAddr, VirtAddrRange>>,
     /// physical pages
     pub phys_pages: Option<Arc<SharedPages>>,
     /// whether remove on last detach, see shm_ctl
@@ -136,30 +137,34 @@ impl ShmInner {
         self.phys_pages = Some(phys_pages);
     }
 
-    /// Returns the number of processes currently attached to this shared memory
-    /// segment.
+    /// Returns the number of active attachments to this shared memory segment.
     pub fn attach_count(&self) -> usize {
-        self.va_range.len()
+        self.va_range.values().map(BTreeMap::len).sum()
     }
 
-    /// Returns the virtual address range associated with the given Pid.
-    pub fn get_addr_range(&self, pid: Pid) -> Option<VirtAddrRange> {
-        self.va_range.get(&pid).cloned()
+    /// Returns the virtual address range associated with an attachment.
+    pub fn get_addr_range(&self, pid: Pid, addr: VirtAddr) -> Option<VirtAddrRange> {
+        self.va_range.get(&pid)?.get(&addr).cloned()
     }
 
     /// Called by sys_shmat
     pub fn attach_process(&mut self, pid: Pid, va_range: VirtAddrRange) {
-        assert!(self.get_addr_range(pid).is_none());
-        self.va_range.insert(pid, va_range);
+        self.va_range
+            .entry(pid)
+            .or_default()
+            .insert(va_range.start, va_range);
         self.shmid_ds.shm_nattch += 1;
         self.shmid_ds.shm_lpid = pid as __kernel_pid_t;
         self.shmid_ds.shm_atime = monotonic_time_nanos() as __kernel_time_t;
     }
 
     /// Called by sys_shmdt
-    pub fn detach_process(&mut self, pid: Pid) {
-        assert!(self.get_addr_range(pid).is_some());
-        self.va_range.remove(&pid);
+    pub fn detach_process(&mut self, pid: Pid, addr: VirtAddr) {
+        let ranges = self.va_range.get_mut(&pid).expect("attached shm process");
+        assert!(ranges.remove(&addr).is_some());
+        if ranges.is_empty() {
+            self.va_range.remove(&pid);
+        }
         self.shmid_ds.shm_nattch -= 1;
         self.shmid_ds.shm_lpid = pid as __kernel_pid_t;
         self.shmid_ds.shm_dtime = monotonic_time_nanos() as __kernel_time_t;
@@ -208,12 +213,6 @@ where
         self.forward.get(key)
     }
 
-    /// Returns a reference to the key corresponding to the given value, if it
-    /// exists.
-    pub fn get_by_value(&self, value: &V) -> Option<&K> {
-        self.reverse.get(value)
-    }
-
     /// Removes a key-value pair by value, returning the key if it existed.
     pub fn remove_by_value(&mut self, value: &V) -> Option<K> {
         if let Some(key) = self.reverse.remove(value) {
@@ -243,8 +242,8 @@ pub struct ShmManager {
     key_shmid: BiBTreeMap<i32, i32>,
     /// shm_id -> shm_inner
     shmid_inner: BTreeMap<i32, Arc<Mutex<ShmInner>>>,
-    /// pid -> shm_id <-> vaddr
-    pid_shmid_vaddr: BTreeMap<Pid, BiBTreeMap<i32, VirtAddr>>,
+    /// pid -> vaddr -> shm_id. A segment can be attached repeatedly by one process.
+    pid_shmid_vaddr: BTreeMap<Pid, BTreeMap<VirtAddr, i32>>,
 }
 
 impl ShmManager {
@@ -272,26 +271,17 @@ impl ShmManager {
     pub fn get_shmid_by_vaddr(&self, pid: Pid, vaddr: VirtAddr) -> Option<i32> {
         self.pid_shmid_vaddr
             .get(&pid)
-            .and_then(|map| map.get_by_value(&vaddr))
+            .and_then(|map| map.get(&vaddr))
             .cloned()
-    }
-
-    fn get_shmids_by_pid(&self, pid: Pid) -> Option<Vec<i32>> {
-        let map = self.pid_shmid_vaddr.get(&pid)?;
-        let mut res = Vec::new();
-        for key in map.forward.keys() {
-            res.push(*key);
-        }
-        Some(res)
     }
 
     // used by garbage collection
     #[allow(dead_code)]
     fn find_vaddr_by_shmid(&self, pid: Pid, shmid: i32) -> Option<VirtAddr> {
-        self.pid_shmid_vaddr
-            .get(&pid)
-            .and_then(|map| map.get_by_key(&shmid))
-            .cloned()
+        self.pid_shmid_vaddr.get(&pid).and_then(|map| {
+            map.iter()
+                .find_map(|(addr, id)| (*id == shmid).then_some(*addr))
+        })
     }
 
     /// Inserts a mapping from a key to a shared memory ID.
@@ -305,22 +295,20 @@ impl ShmManager {
         self.shmid_inner.insert(shmid, shm_inner);
     }
 
-    /// Inserts a mapping from a process and shared memory ID to a virtual
-    /// address.
+    /// Indexes an attachment by process and virtual address.
     pub fn insert_shmid_vaddr(&mut self, pid: Pid, shmid: i32, vaddr: VirtAddr) {
-        // maintain the map 'shmid_vaddr'
         self.pid_shmid_vaddr
             .entry(pid)
             .or_default()
-            .insert(shmid, vaddr);
+            .insert(vaddr, shmid);
     }
 
     /// Removes the mapping from a process and shared memory address.
     pub fn remove_shmaddr(&mut self, pid: Pid, shmaddr: VirtAddr) {
         let mut empty: bool = false;
         if let Some(map) = self.pid_shmid_vaddr.get_mut(&pid) {
-            map.remove_by_value(&shmaddr);
-            empty = map.forward.is_empty();
+            map.remove(&shmaddr);
+            empty = map.is_empty();
         }
         if empty {
             self.pid_shmid_vaddr.remove(&pid);
@@ -343,14 +331,21 @@ impl ShmManager {
 
     /// Clear all shared memory segments related to the process.
     pub fn clear_proc_shm(&mut self, pid: Pid) {
-        if let Some(shmids) = self.get_shmids_by_pid(pid) {
-            for shmid in shmids {
-                if let Some(shm_inner) = self.get_inner_by_shmid(shmid) {
-                    let mut shm_inner = shm_inner.lock();
-                    shm_inner.detach_process(pid);
-                    if shm_inner.rmid && shm_inner.attach_count() == 0 {
-                        self.remove_shmid(shmid);
-                    }
+        let attachments = self
+            .pid_shmid_vaddr
+            .get(&pid)
+            .map(|map| {
+                map.iter()
+                    .map(|(addr, shmid)| (*addr, *shmid))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for (addr, shmid) in attachments {
+            if let Some(shm_inner) = self.get_inner_by_shmid(shmid) {
+                let mut shm_inner = shm_inner.lock();
+                shm_inner.detach_process(pid, addr);
+                if shm_inner.rmid && shm_inner.attach_count() == 0 {
+                    self.remove_shmid(shmid);
                 }
             }
         }
@@ -414,8 +409,20 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> AxResult<isize> {
             .get_inner_by_shmid(shmid)
             .ok_or(AxError::InvalidInput)?
     };
-    let mut shm_inner = shm_inner.lock();
-    let mut mapping_flags = shm_inner.mapping_flags;
+    let (mut mapping_flags, length, phys_pages) = {
+        let mut shm_inner = shm_inner.lock();
+        let mapping_flags = shm_inner.mapping_flags;
+        let length = shm_inner.page_num * PAGE_SIZE_4K;
+        let phys_pages = match shm_inner.phys_pages.clone() {
+            Some(pages) => pages,
+            None => {
+                let pages = Arc::new(SharedPages::new(length, PageSize::Size4K)?);
+                shm_inner.map_to_phys(pages.clone());
+                pages
+            }
+        };
+        (mapping_flags, length, phys_pages)
+    };
     let shm_flg = ShmAtFlags::from_bits_truncate(shmflg);
 
     if shm_flg.contains(ShmAtFlags::SHM_RDONLY) {
@@ -430,10 +437,7 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> AxResult<isize> {
     let mut aspace = proc_data.aspace.lock();
 
     let start_aligned = memory_addr::align_down_4k(addr);
-    let length = shm_inner.page_num * PAGE_SIZE_4K;
-
-    // alloc the virtual address range
-    assert!(shm_inner.get_addr_range(pid).is_none());
+    // Allocate a distinct virtual address range for each attachment.
     let start_addr = aspace
         .find_free_area(
             VirtAddr::from(start_aligned),
@@ -453,8 +457,6 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> AxResult<isize> {
     let end_addr = VirtAddr::from(start_addr.as_usize() + length);
     let va_range = VirtAddrRange::new(start_addr, end_addr);
 
-    let mut shm_manager = SHM_MANAGER.lock();
-    shm_manager.insert_shmid_vaddr(pid, shm_inner.shmid, start_addr);
     info!(
         "Process {} alloc shm virt addr start: {:#x}, size: {}, mapping_flags: {:#x?}",
         pid,
@@ -463,22 +465,32 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> AxResult<isize> {
         mapping_flags
     );
 
-    // map the virtual address range to the physical address
-    if let Some(phys_pages) = shm_inner.phys_pages.clone() {
-        // Another proccess has attached the shared memory
-        // TODO(mivik): shm page size
-        let backend = Backend::new_shared(start_addr, phys_pages);
-        aspace.map(start_addr, length, mapping_flags, false, backend)?;
-    } else {
-        // This is the first process to attach the shared memory
-        let pages = Arc::new(SharedPages::new(length, PageSize::Size4K)?);
-        let backend = Backend::new_shared(start_addr, pages.clone());
-        aspace.map(start_addr, length, mapping_flags, false, backend)?;
-
-        shm_inner.map_to_phys(pages);
+    // Map this attachment to the segment's shared page set.
+    let backend = Backend::new_shared(start_addr, phys_pages);
+    // Reserve the attachment before mapping so IPC_RMID cannot remove the
+    // segment between mapping and attachment bookkeeping.
+    {
+        let mut shm_manager = SHM_MANAGER.lock();
+        let shm_inner_ref = shm_manager
+            .get_inner_by_shmid(shmid)
+            .ok_or(AxError::InvalidInput)?;
+        let mut shm_inner = shm_inner_ref.lock();
+        shm_manager.insert_shmid_vaddr(pid, shmid, start_addr);
+        shm_inner.attach_process(pid, va_range);
     }
 
-    shm_inner.attach_process(pid, va_range);
+    if let Err(error) = aspace.map(start_addr, length, mapping_flags, false, backend) {
+        let mut shm_manager = SHM_MANAGER.lock();
+        shm_manager.remove_shmaddr(pid, start_addr);
+        if let Some(shm_inner_ref) = shm_manager.get_inner_by_shmid(shmid) {
+            let mut shm_inner = shm_inner_ref.lock();
+            shm_inner.detach_process(pid, start_addr);
+            if shm_inner.rmid && shm_inner.attach_count() == 0 {
+                shm_manager.remove_shmid(shmid);
+            }
+        }
+        return Err(error);
+    }
     Ok(start_addr.as_usize() as isize)
 }
 
@@ -529,28 +541,32 @@ pub fn sys_shmdt(shmaddr: usize) -> AxResult<isize> {
     let proc_data = &curr.as_thread().proc_data;
 
     let pid = proc_data.proc.pid();
-    let shmid = {
+    let (shmid, va_range) = {
         let shm_manager = SHM_MANAGER.lock();
-        shm_manager
+        let shmid = shm_manager
             .get_shmid_by_vaddr(pid, shmaddr)
-            .ok_or(AxError::InvalidInput)?
-    };
-
-    let shm_inner = {
-        let shm_manager = SHM_MANAGER.lock();
-        shm_manager
+            .ok_or(AxError::InvalidInput)?;
+        let shm_inner = shm_manager
             .get_inner_by_shmid(shmid)
-            .ok_or(AxError::InvalidInput)?
+            .ok_or(AxError::InvalidInput)?;
+        let va_range = shm_inner
+            .lock()
+            .get_addr_range(pid, shmaddr)
+            .ok_or(AxError::InvalidInput)?;
+        (shmid, va_range)
     };
-    let mut shm_inner = shm_inner.lock();
-    let va_range = shm_inner.get_addr_range(pid).ok_or(AxError::InvalidInput)?;
 
     let mut aspace = proc_data.aspace.lock();
     aspace.unmap(va_range.start, va_range.size())?;
+    drop(aspace);
 
     let mut shm_manager = SHM_MANAGER.lock();
     shm_manager.remove_shmaddr(pid, shmaddr);
-    shm_inner.detach_process(pid);
+    let shm_inner_ref = shm_manager
+        .get_inner_by_shmid(shmid)
+        .ok_or(AxError::InvalidInput)?;
+    let mut shm_inner = shm_inner_ref.lock();
+    shm_inner.detach_process(pid, shmaddr);
 
     if shm_inner.rmid && shm_inner.attach_count() == 0 {
         shm_manager.remove_shmid(shmid);
