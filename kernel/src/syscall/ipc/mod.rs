@@ -1,5 +1,6 @@
 use core::sync::atomic::{AtomicI32, Ordering};
 
+mod mq;
 mod msg;
 mod shm;
 use bytemuck::AnyBitPattern;
@@ -8,7 +9,7 @@ use linux_raw_sys::{
     general::*,
 };
 
-pub use self::{msg::*, shm::*};
+pub use self::{mq::*, msg::*, shm::*};
 
 static IPC_ID: AtomicI32 = AtomicI32::new(0);
 
