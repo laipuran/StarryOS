@@ -1,7 +1,9 @@
+pub(crate) mod async_io;
 pub mod epoll;
 pub mod event;
 pub(crate) mod flock;
 mod fs;
+pub(crate) mod lease;
 pub(crate) mod locks;
 mod net;
 mod pidfd;
@@ -192,6 +194,15 @@ pub struct FileDescriptor {
     pub cloexec: bool,
 }
 
+impl FileDescriptor {
+    pub(crate) fn close(self) {
+        locks::release_on_close(
+            self.inner.as_ref(),
+            current().as_thread().proc_data.proc.pid(),
+        );
+    }
+}
+
 pub(crate) type FdTable = RwLock<FlattenObjects<FileDescriptor, AX_FILE_LIMIT>>;
 
 pub(crate) fn current_fd_table() -> Arc<FdTable> {
@@ -228,6 +239,7 @@ pub fn close_file_like(fd: c_int) -> AxResult {
         .remove(fd as usize)
         .ok_or(AxError::BadFileDescriptor)?;
     debug!("close_file_like <= count: {}", Arc::strong_count(&f.inner));
+    f.close();
     Ok(())
 }
 

@@ -3,9 +3,12 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-#[cfg(feature = "times")]
-use core::sync::atomic::{AtomicU8, Ordering};
-use core::{num::NonZeroUsize, ops::Range, task::Context};
+use core::{
+    num::NonZeroUsize,
+    ops::Range,
+    sync::atomic::{AtomicU8, Ordering},
+    task::Context,
+};
 
 use axalloc::{UsageKind, global_allocator};
 use axfs_ng_vfs::{
@@ -1084,7 +1087,7 @@ impl FileBackend {
 /// Provides `std::fs::File`-like interface.
 pub struct File {
     inner: FileBackend,
-    flags: FileFlags,
+    flags: AtomicU8,
     position: Option<Mutex<u64>>,
     #[cfg(feature = "times")]
     access_flags: AtomicU8,
@@ -1104,7 +1107,7 @@ impl File {
         };
         Self {
             inner,
-            flags,
+            flags: AtomicU8::new(flags.bits()),
             position,
             #[cfg(feature = "times")]
             access_flags: AtomicU8::new(0),
@@ -1132,7 +1135,8 @@ impl File {
 
     /// Checks that the file has the required `flags` and returns the backend.
     pub fn access(&self, flags: FileFlags) -> VfsResult<&FileBackend> {
-        if self.flags.contains(flags) && !self.is_path() {
+        let current = self.flags();
+        if current.contains(flags) && !current.contains(FileFlags::PATH) {
             Ok(&self.inner)
         } else {
             Err(VfsError::BadFileDescriptor)
@@ -1141,12 +1145,23 @@ impl File {
 
     /// Returns `true` if this is a path-only handle (no I/O permitted).
     pub fn is_path(&self) -> bool {
-        self.flags.contains(FileFlags::PATH)
+        self.flags().contains(FileFlags::PATH)
     }
 
-    /// Returns the access flags this file was opened with.
+    /// Returns the current access and status flags of this open file.
     pub fn flags(&self) -> FileFlags {
-        self.flags
+        FileFlags::from_bits_retain(self.flags.load(Ordering::Relaxed))
+    }
+
+    /// Changes append mode without changing the original access rights.
+    pub fn set_append(&self, append: bool) {
+        if append {
+            self.flags
+                .fetch_or(FileFlags::APPEND.bits(), Ordering::Relaxed);
+        } else {
+            self.flags
+                .fetch_and(!FileFlags::APPEND.bits(), Ordering::Relaxed);
+        }
     }
 
     /// Returns a reference to the underlying [`FileBackend`].
@@ -1211,7 +1226,7 @@ impl File {
         }
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
-            if let Ok(f) = self.access(FileFlags::APPEND) {
+            if let Ok(f) = self.access(FileFlags::WRITE | FileFlags::APPEND) {
                 f.append(src).map(|(written, new_size)| {
                     *pos = new_size;
                     written

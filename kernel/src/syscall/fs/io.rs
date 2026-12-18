@@ -109,6 +109,7 @@ pub fn sys_truncate(path: UserConstPtr<c_char>, length: __kernel_off_t) -> AxRes
         .write(true)
         .open(&FS_CONTEXT.lock(), path)?
         .into_file()?;
+    let _lease = crate::file::lease::Lease::open(file.location(), true, true, false)?;
     file.access(FileFlags::WRITE)?.set_len(length as _)?;
     Ok(0)
 }

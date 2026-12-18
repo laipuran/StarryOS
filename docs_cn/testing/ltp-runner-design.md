@@ -16,7 +16,7 @@ just container bash scripts/run-contest.sh rv starryos_riscv64-qemu-virt.elf tes
 just container bash scripts/run-contest.sh la starryos_loongarch64-qemu-virt.elf testdata/sdcard-la.img y
 ```
 
-竞赛构建使用 [618 项共同清单](../../runner/contest.txt)，每行一个文件名，按字节序严格递增。来源为 `T-20261217-003` 四组均有 TPASS、无失败、中断、跳过、告警或到期且退出 0 的交集，排除依赖未合入数据报修复的 `sendfile07` 和 `sendfile07_64`。单例结果仅用于选取候选，串行稳定性需重新验证。
+竞赛构建使用[两架构、两套 libc 的共同清单](../../runner/contest.txt)，每行一个文件名，按字节序严格递增。初始清单来自 `T-20261217-003`，排除依赖未合入数据报修复的 `sendfile07` 和 `sendfile07_64`。新增项同样要求四组均有 TPASS、无失败、中断、跳过、告警或到期且退出 0。定向结果仅用于选取候选，串行稳定性需重新验证。
 
 Runner 仍按原目录顺序运行清单内的普通文件，报告请求数和实际执行数。清单外或盘上不存在的文件均记为未运行。核对每组的名称、状态、限时和原始断言；清单结果不代表全量回归。平台对组内筛选的规则待确认。全量构建用 `just container make all LTP_PROFILE=full`。
 

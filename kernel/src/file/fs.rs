@@ -159,6 +159,9 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
 /// File wrapper for `axfs::fops::File`.
 pub struct File {
     pub(super) flock: Flock,
+    pub(super) ofd_locks: super::locks::OfdLocks,
+    pub(crate) lease: Option<super::lease::Lease>,
+    pub(crate) io_signals: super::async_io::IoSignals,
     inner: axfs::File,
     nonblock: AtomicBool,
     no_atime: bool,
@@ -167,12 +170,19 @@ pub struct File {
 
 impl File {
     pub fn new(inner: axfs::File) -> Self {
-        Self::new_with_noatime(inner, false)
+        Self::new_opened(inner, false, None)
     }
 
-    pub fn new_with_noatime(inner: axfs::File, no_atime: bool) -> Self {
+    pub(crate) fn new_opened(
+        inner: axfs::File,
+        no_atime: bool,
+        lease: Option<super::lease::Lease>,
+    ) -> Self {
         Self {
             flock: Flock::default(),
+            ofd_locks: Default::default(),
+            lease,
+            io_signals: Default::default(),
             inner,
             nonblock: AtomicBool::new(false),
             no_atime,
