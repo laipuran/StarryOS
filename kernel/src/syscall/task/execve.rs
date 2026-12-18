@@ -84,7 +84,7 @@ pub fn sys_execve(
         .filter(|it| fd_table.get(*it).unwrap().cloexec)
         .collect::<Vec<_>>();
     for fd in cloexec_fds {
-        fd_table.remove(fd);
+        fd_table.remove(fd).unwrap().close();
     }
     drop(fd_table);
 

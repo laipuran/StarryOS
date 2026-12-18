@@ -450,6 +450,37 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     root.add("sys", {
         let mut sys = DirMapping::new();
 
+        sys.add("fs", {
+            let mut params = DirMapping::new();
+            params.add(
+                "lease-break-time",
+                SimpleFile::new_regular(
+                    fs.clone(),
+                    RwFile::new(|req| {
+                        use crate::file::lease::BREAK_SECONDS;
+                        match req {
+                            SimpleFileOperation::Read => Ok(Some(
+                                format!("{}\n", BREAK_SECONDS.load(Ordering::Relaxed)).into_bytes(),
+                            )),
+                            SimpleFileOperation::Write(data) => {
+                                if current().as_thread().proc_data.credentials().effective_uid != 0
+                                {
+                                    return Err(VfsError::PermissionDenied);
+                                }
+                                let value = str::from_utf8(data)
+                                    .ok()
+                                    .and_then(|s| s.trim().parse().ok())
+                                    .ok_or(VfsError::InvalidInput)?;
+                                BREAK_SECONDS.store(value, Ordering::Relaxed);
+                                Ok(None)
+                            }
+                        }
+                    }),
+                ),
+            );
+            SimpleDir::new_maker(fs.clone(), Arc::new(params))
+        });
+
         sys.add("kernel", {
             let mut kernel = DirMapping::new();
 

@@ -13,7 +13,7 @@ use axtask::{
     future::{block_on, poll_io},
 };
 use linux_raw_sys::{
-    general::{PIPE_BUF, S_IFIFO},
+    general::{PIPE_BUF, POLL_IN, POLL_OUT, S_IFIFO},
     ioctl::FIONREAD,
 };
 use memory_addr::PAGE_SIZE_4K;
@@ -26,6 +26,7 @@ use starry_vm::VmMutPtr;
 
 use super::{
     FileLike, Kstat,
+    async_io::IoSignals,
     flock::{Flock, LockKey},
 };
 use crate::{
@@ -41,10 +42,13 @@ struct Shared {
     poll_rx: PollSet,
     poll_tx: PollSet,
     poll_close: PollSet,
+    reader: IoSignals,
+    writer: IoSignals,
 }
 
 pub struct Pipe {
     pub(super) flock: Flock,
+    pub(super) ofd_locks: super::locks::OfdLocks,
     read_side: bool,
     shared: Arc<Shared>,
     non_blocking: AtomicBool,
@@ -52,8 +56,14 @@ pub struct Pipe {
 impl Drop for Pipe {
     fn drop(&mut self) {
         // Publish closure before waking the peer: shared is dropped after this method.
+        self.signals().enable(None);
         self.shared.closed.store(true, Ordering::Release);
         self.shared.poll_close.wake();
+        if self.read_side {
+            self.shared.writer.notify(POLL_OUT, None);
+        } else {
+            self.shared.reader.notify(POLL_IN, None);
+        }
     }
 }
 
@@ -65,20 +75,32 @@ impl Pipe {
             poll_rx: PollSet::new(),
             poll_tx: PollSet::new(),
             poll_close: PollSet::new(),
+            reader: IoSignals::default(),
+            writer: IoSignals::default(),
         });
         let read_end = Pipe {
             flock: Flock::default(),
+            ofd_locks: Default::default(),
             read_side: true,
             shared: shared.clone(),
             non_blocking: AtomicBool::new(false),
         };
         let write_end = Pipe {
             flock: Flock::default(),
+            ofd_locks: Default::default(),
             read_side: false,
             shared,
             non_blocking: AtomicBool::new(false),
         };
         (read_end, write_end)
+    }
+
+    pub(crate) fn signals(&self) -> &IoSignals {
+        if self.read_side {
+            &self.shared.reader
+        } else {
+            &self.shared.writer
+        }
     }
 
     pub(super) fn lock_key(&self) -> LockKey {
@@ -158,6 +180,7 @@ impl FileLike for Pipe {
             unsafe { cons.advance_read_index(count) };
             drop(cons);
             self.shared.poll_tx.wake();
+            self.shared.writer.notify(POLL_OUT, None);
             Ok(count)
         }))
     }
@@ -198,6 +221,7 @@ impl FileLike for Pipe {
             };
             if written > 0 {
                 self.shared.poll_rx.wake();
+                self.shared.reader.notify(POLL_IN, None);
                 total_written += written;
                 if total_written == size || self.nonblocking() {
                     return Ok(total_written);

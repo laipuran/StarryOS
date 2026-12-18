@@ -25,7 +25,10 @@ pub fn sys_memfd_create(_name: UserConstPtr<c_char>, flags: u32) -> AxResult<isi
                 .open(&fs, &name)?
                 .into_file()?;
             let cloexec = flags & MFD_CLOEXEC != 0;
-            return File::new(file).add_to_fd_table(cloexec).map(|fd| fd as _);
+            let lease = crate::file::lease::Lease::open(file.location(), true, false, false)?;
+            return File::new_opened(file, false, lease)
+                .add_to_fd_table(cloexec)
+                .map(|fd| fd as _);
         }
     }
     Err(AxError::TooManyOpenFiles)

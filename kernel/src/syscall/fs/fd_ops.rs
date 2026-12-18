@@ -5,19 +5,19 @@ use core::{
 };
 
 use axerrno::{AxError, AxResult, LinuxError};
-use axfs::{FS_CONTEXT, FileBackend, OpenOptions, OpenResult};
+use axfs::{FS_CONTEXT, FileBackend, FileFlags, OpenOptions, OpenResult};
 use axfs_ng_vfs::{DirEntry, FileNode, Location, NodePermission, NodeType, Reference};
 use axtask::current;
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
-use starry_vm::{VmPtr, vm_read_slice};
+use starry_vm::{VmMutPtr, VmPtr, vm_read_slice};
 
 use crate::{
     file::{
         Directory, File, FileLike, Pipe, add_file_like, close_file_like, current_fd_table,
-        get_file_like, locks, with_fs_at,
+        get_file_like, lease::Lease, locks, with_fs_at,
     },
-    mm::{UserPtr, vm_load_string},
+    mm::vm_load_string,
     pseudofs::{Device, dev::tty},
     syscall::sys::{sys_getegid, sys_geteuid},
     task::AsThread,
@@ -33,7 +33,7 @@ fn flags_to_options(flags: c_int, mode: __kernel_mode_t, (uid, gid): (u32, u32))
         O_WRONLY => options.write(true),
         _ => options.read(true).write(true),
     };
-    if flags & O_APPEND != 0 {
+    if flags & O_APPEND != 0 && flags & O_ACCMODE != O_RDONLY {
         options.append(true);
     }
     if flags & O_TRUNC != 0 {
@@ -105,7 +105,7 @@ fn check_create_file_parent(parent: &Location, uid: u32, gid: u32) -> AxResult {
     Ok(())
 }
 
-fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
+fn add_to_fd(result: OpenResult, flags: u32, truncate: bool) -> AxResult<i32> {
     let f: Arc<dyn FileLike> = match result {
         OpenResult::File(mut file) => {
             // /dev/xx handling
@@ -143,7 +143,28 @@ fn add_to_fd(result: OpenResult, flags: u32) -> AxResult<i32> {
                     file = axfs::File::new(FileBackend::Direct(loc), file.flags());
                 }
             }
-            Arc::new(File::new_with_noatime(file, flags & O_NOATIME != 0))
+            // OpenOptions::append also grants write access. O_RDONLY must
+            // retain the status bit without gaining that permission.
+            if flags & (O_ACCMODE | O_APPEND | O_PATH) == O_APPEND {
+                file.set_append(true);
+            }
+            let lease = if file.is_path() {
+                None
+            } else {
+                Lease::open(
+                    file.location(),
+                    file.flags().contains(FileFlags::WRITE),
+                    truncate,
+                    flags & O_NONBLOCK != 0,
+                )?
+            };
+            if truncate {
+                file.backend()?.set_len(0)?;
+                if flags & O_APPEND != 0 {
+                    axio::Seek::seek(&mut &file, axio::SeekFrom::Start(0))?;
+                }
+            }
+            Arc::new(File::new_opened(file, flags & O_NOATIME != 0, lease))
         }
         OpenResult::Dir(dir) => Arc::new(Directory::new(dir, flags & O_PATH != 0)),
     };
@@ -172,6 +193,7 @@ pub fn sys_openat(
 
     let uid = sys_geteuid()? as u32;
     let gid = sys_getegid()? as u32;
+    let mut truncate = false;
     with_fs_at(dirfd, &path, |fs| {
         let existing = if flags as u32 & O_CREAT != 0 {
             match fs.resolve(path.as_str()) {
@@ -201,7 +223,7 @@ pub fn sys_openat(
         } else {
             flags
         };
-        let options = flags_to_options(effective_flags, mode, (uid, gid));
+        let mut options = flags_to_options(effective_flags, mode, (uid, gid));
         if flags as u32 & O_NOFOLLOW != 0
             && flags as u32 & O_PATH == 0
             && let Ok(loc) = fs.resolve_no_follow(path.as_str())
@@ -230,8 +252,14 @@ pub fn sys_openat(
                 uid,
                 sys_getegid()? as u32,
                 access_mode != O_WRONLY,
-                access_mode != O_RDONLY,
+                access_mode != O_RDONLY || flags as u32 & O_TRUNC != 0,
             )?;
+            // Never sleep for a lease while holding FS_CONTEXT, or truncate
+            // the inode before its holder has relinquished the lease.
+            if flags as u32 & O_TRUNC != 0 && loc.node_type() == NodeType::RegularFile {
+                truncate = true;
+                options.truncate(false);
+            }
         }
         if flags as u32 & O_CREAT != 0
             && flags as u32 & O_ACCMODE == O_RDONLY
@@ -249,7 +277,7 @@ pub fn sys_openat(
             options.open(fs, path.as_str())
         }
     })
-    .and_then(|it| add_to_fd(it, flags as _))
+    .and_then(|it| add_to_fd(it, flags as _, truncate))
     .map(|fd| fd as isize)
 }
 
@@ -413,8 +441,8 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> AxResult<isize> {
                 if let Some(f) = fd_table.get_mut(fd) {
                     f.cloexec = true;
                 }
-            } else {
-                fd_table.remove(fd);
+            } else if let Some(file) = fd_table.remove(fd) {
+                file.close();
             }
         }
     }
@@ -480,7 +508,9 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> AxResult<isize> {
         .ok_or(AxError::BadFileDescriptor)?;
     f.cloexec = flags.contains(Dup3Flags::O_CLOEXEC);
 
-    fd_table.remove(new_fd as _);
+    if let Some(replaced) = fd_table.remove(new_fd as _) {
+        replaced.close();
+    }
     fd_table
         .add_at(new_fd as _, f)
         .map_err(|_| AxError::BadFileDescriptor)?;
@@ -493,46 +523,79 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> AxResult<isize> {
 
     match cmd as u32 {
         F_DUPFD | F_DUPFD_CLOEXEC => fcntl_dupfd(fd, arg as u32, cmd as u32 == F_DUPFD_CLOEXEC),
-        F_SETLK | F_SETLKW | F_GETLK => {
+        F_SETLK | F_SETLKW | F_GETLK | F_OFD_SETLK | F_OFD_SETLKW | F_OFD_GETLK => {
             let file = get_file_like(fd)?;
-            let arg = UserPtr::<flock64>::from(arg);
-            let mut lock = *arg.get_as_mut()?;
+            let arg = arg as *mut flock64;
+            // SAFETY: flock64 contains only integers. SETLK accepts read-only input.
+            let mut lock = unsafe { arg.vm_read_uninit()?.assume_init() };
             locks::fcntl_record_lock(
                 file.as_ref(),
                 current().as_thread().proc_data.proc.pid(),
                 cmd as u32,
                 &mut lock,
             )?;
-            if cmd as u32 == F_GETLK {
-                *arg.get_as_mut()? = lock;
+            if matches!(cmd as u32, F_GETLK | F_OFD_GETLK) {
+                arg.vm_write(lock)?;
             }
             Ok(0)
         }
-        F_OFD_SETLK | F_OFD_SETLKW | F_OFD_GETLK => {
-            get_file_like(fd)?;
-            Ok(0)
+        F_SETOWN | F_GETOWN | F_SETOWN_EX | F_GETOWN_EX | F_SETSIG | F_GETSIG => {
+            let file = get_file_like(fd)?;
+            if file.is_path_only() {
+                return Err(AxError::BadFileDescriptor);
+            }
+            let signals = if let Some(pipe) = file.downcast_ref::<Pipe>() {
+                pipe.signals()
+            } else if let Some(file) = file.downcast_ref::<File>() {
+                &file.io_signals
+            } else {
+                return Err(AxError::InvalidInput);
+            };
+            signals.fcntl(cmd as u32, arg)
         }
         F_SETFL => {
-            get_file_like(fd)?.set_nonblocking(arg & (O_NONBLOCK as usize) > 0)?;
+            let f = get_file_like(fd)?;
+            if f.is_path_only() {
+                return Err(AxError::BadFileDescriptor);
+            }
+            f.set_nonblocking(arg as u32 & O_NONBLOCK != 0)?;
+            if let Some(file) = f.downcast_ref::<File>() {
+                file.inner().set_append(arg as u32 & O_APPEND != 0);
+            } else if let Some(pipe) = f.downcast_ref::<Pipe>() {
+                pipe.signals()
+                    .enable((arg as u32 & FASYNC != 0).then_some(fd));
+            }
             Ok(0)
         }
         F_GETFL => {
             let f = get_file_like(fd)?;
 
-            let mut ret = 0;
-            if f.nonblocking() {
-                ret |= O_NONBLOCK;
+            if f.is_path_only() {
+                return Ok(O_PATH as _);
             }
-
-            let perm = NodePermission::from_bits_truncate(f.stat()?.mode as _);
-            if perm.contains(NodePermission::OWNER_WRITE) {
-                if perm.contains(NodePermission::OWNER_READ) {
-                    ret |= O_RDWR;
-                } else {
+            let mut ret = if f.nonblocking() { O_NONBLOCK } else { 0 };
+            if let Some(file) = f.downcast_ref::<File>() {
+                let flags = file.inner().flags();
+                if flags.contains(FileFlags::WRITE) {
+                    ret |= if flags.contains(FileFlags::READ) {
+                        O_RDWR
+                    } else {
+                        O_WRONLY
+                    };
+                }
+                if flags.contains(FileFlags::APPEND) {
+                    ret |= O_APPEND;
+                }
+            } else if let Some(pipe) = f.downcast_ref::<Pipe>() {
+                if pipe.is_write() {
                     ret |= O_WRONLY;
                 }
+                if pipe.signals().enabled() {
+                    ret |= FASYNC;
+                }
+            } else if !f.is::<Directory>() {
+                ret |= O_RDWR;
             }
-
             Ok(ret as _)
         }
         F_GETFD => {
@@ -552,6 +615,24 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> AxResult<isize> {
                 .cloexec = cloexec;
             Ok(0)
         }
+        F_GETLEASE | F_SETLEASE => {
+            let file = get_file_like(fd)?
+                .downcast_arc::<File>()
+                .map_err(|_| AxError::InvalidInput)?;
+            let lease = file.lease.as_ref().ok_or(AxError::InvalidInput)?;
+            if cmd as u32 == F_GETLEASE {
+                return Ok(lease.get(&file) as _);
+            }
+            let task = current();
+            let process = &task.as_thread().proc_data;
+            if process.capabilities().effective[0] & (1 << CAP_LEASE) == 0
+                && process.credentials().effective_uid != file.inner().location().metadata()?.uid
+            {
+                return Err(AxError::PermissionDenied);
+            }
+            lease.set(&file, fd, arg as u32)?;
+            Ok(0)
+        }
         F_GETPIPE_SZ => {
             let pipe = Pipe::from_fd(fd)?;
             Ok(pipe.capacity() as _)
@@ -562,8 +643,8 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> AxResult<isize> {
             Ok(0)
         }
         _ => {
-            warn!("unsupported fcntl parameters: cmd: {cmd}");
-            Ok(0)
+            get_file_like(fd)?;
+            Err(AxError::InvalidInput)
         }
     }
 }
