@@ -8,6 +8,16 @@
 - `docs_cn/testing/results.md` 只留仍影响开发的问题：结论、关键证据、复现条件、影响、下一步和未验证范围。验证修复后移除对应问题及失效线索。
 - 工单统一在 [laipuran/StarryOS Issues](https://github.com/laipuran/StarryOS/issues) 跟踪，调查结论、修复进度和定向验证证据写入对应 Issue 的评论。`.tickets/` 仅作历史归档。PR 正文汇总本次变更的验证结果及未验证范围。派发诊断、交接任务或保存原始日志时按[回归证据与交接](docs_cn/testing/README.md#回归证据与交接)执行。
 
+## GitHub Issue 状态
+
+用 Assignees 表示负责人，Labels 标注优先级和方向，GitHub 原生 Status 表示整票进度。认领不等于开工。阶段变化时同步 Status 并回读确认；阻塞时保留当前阶段，在评论中说明原因和解除条件。
+
+- `Draft`：信息待补。需求已确认但尚未安排时用 `Backlog`；目标和验收条件明确、待实施时用 `Todo`。
+- `In progress`：已开始调查、复现或修复。部分修复用 `Refs #编号` 关联 PR，合入后仍有工作则保持此状态并列出剩余项。
+- `In review`：整票所需的 PR 已提交，等待审阅、回归或验收。需要继续修复时退回 `In progress`。
+- `Done`：整票验收通过。调查票须有足以决定下一步的证据；源码修复还须通过目标及关联用例验证、固定容器检查和所需回归，并合入目标分支。依赖官方回分的工单须等平台结果。仅当合并即可结案时使用 `Closes #编号`。
+- `Not planned`：明确不再处理，评论说明理由。`Duplicate`：确认重复，关联原工单。
+
 ## 构建与运行
 
 - PR 验证通过 `just container ...` 在项目 Dev Container 内执行；固定镜像缺失时，先取得确认再拉取或构建。
