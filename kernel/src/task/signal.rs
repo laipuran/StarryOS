@@ -62,8 +62,7 @@ impl Thread {
     }
 }
 
-/// Returns whether the next deliverable signal requests restarting syscalls.
-pub fn should_restart_syscall() -> bool {
+fn pending_signal_restart() -> Option<bool> {
     let curr = current();
     let thr = curr.as_thread();
     let pending = thr.signal.pending() & !thr.signal.blocked();
@@ -75,11 +74,21 @@ pub fn should_restart_syscall() -> bool {
             continue;
         };
         if pending.has(signo) && !process.signal_ignored(signo) {
-            return process.can_restart(signo);
+            return Some(process.can_restart(signo));
         }
     }
 
-    false
+    None
+}
+
+/// Returns whether the current task has a pending, unblocked signal to deliver.
+pub fn has_deliverable_signal() -> bool {
+    pending_signal_restart().is_some()
+}
+
+/// Returns whether the next deliverable signal requests restarting syscalls.
+pub fn should_restart_syscall() -> bool {
+    pending_signal_restart() == Some(true)
 }
 
 static BLOCK_NEXT_SIGNAL_CHECK: AtomicBool = AtomicBool::new(false);

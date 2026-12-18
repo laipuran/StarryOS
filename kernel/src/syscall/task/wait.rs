@@ -72,17 +72,29 @@ impl WaitPid {
 }
 
 fn wait_for_child(event: &PollSet, check: impl Fn() -> AxResult<Option<isize>>) -> AxResult<isize> {
-    let result = block_on(interruptible(poll_fn(|cx| {
-        if let Some(result) = check().transpose() {
-            return Poll::Ready(result);
+    loop {
+        let result = block_on(interruptible(poll_fn(|cx| {
+            if let Some(result) = check().transpose() {
+                return Poll::Ready(result);
+            }
+            event.register(cx.waker());
+            // A child may change state before the waiter is registered.
+            check().transpose().map_or(Poll::Pending, Poll::Ready)
+        })));
+        match result {
+            Ok(result) => return result,
+            Err(_) => match check() {
+                Ok(Some(result)) => return Ok(result),
+                Ok(None) if !crate::task::has_deliverable_signal() => {
+                    // A signal can be delivered before its sender sets the
+                    // task's interrupt flag. Do not expose that late wakeup
+                    // as EINTR after the signal has already been handled.
+                    continue;
+                }
+                Ok(None) => return Err(AxError::Interrupted),
+                Err(error) => return Err(error),
+            },
         }
-        event.register(cx.waker());
-        // A child may change state before the waiter is registered.
-        check().transpose().map_or(Poll::Pending, Poll::Ready)
-    })));
-    match result {
-        Ok(result) => result,
-        Err(_) => check().transpose().unwrap_or(Err(AxError::Interrupted)),
     }
 }
 
