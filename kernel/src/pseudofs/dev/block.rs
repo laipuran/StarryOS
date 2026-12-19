@@ -65,6 +65,10 @@ impl DeviceOps for BlockDeviceOps {
         write_bytes(&self.region, buf, offset).map_err(map_device_error)
     }
 
+    fn size(&self) -> VfsResult<u64> {
+        Ok(self.region.byte_len())
+    }
+
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
