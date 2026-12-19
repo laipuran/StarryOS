@@ -113,6 +113,17 @@ pub enum Backend {
     File(file::FileBackend),
 }
 
+impl Backend {
+    /// Checks whether the backend allows changing the mapping to `flags`.
+    pub(crate) fn check_protect(&self, flags: MappingFlags) -> AxResult<()> {
+        match self {
+            Self::File(file) => file.check_flags(flags),
+            Self::Shared(shared) => shared.check_protect(flags),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl MappingBackend for Backend {
     type Addr = VirtAddr;
     type Flags = MappingFlags;

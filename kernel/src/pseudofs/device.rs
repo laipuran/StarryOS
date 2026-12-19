@@ -18,6 +18,8 @@ pub enum DeviceMmap {
     None,
     /// Maps to a physical address range.
     Physical(PhysAddrRange),
+    /// Maps to zero-filled anonymous memory (/dev/zero).
+    Zero,
     /// The device is read-only and will be mapped as CoW.
     #[allow(dead_code)] // Retained as a supported mapping mode for device drivers.
     ReadOnly,
