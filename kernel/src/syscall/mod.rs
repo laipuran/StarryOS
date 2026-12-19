@@ -764,7 +764,6 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         Sysno::userfaultfd
         | Sysno::perf_event_open
         | Sysno::io_uring_setup
-        | Sysno::bpf
         | Sysno::memfd_secret => sys_dummy_fd(sysno),
 
         _ => {
