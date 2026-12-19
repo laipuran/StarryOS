@@ -1,6 +1,7 @@
 use alloc::{borrow::Cow, sync::Arc, vec};
 use core::{
     ffi::{c_char, c_int},
+    sync::atomic::{AtomicBool, Ordering},
     task::Context,
 };
 
@@ -10,7 +11,10 @@ use axfs_ng_vfs::NodeType;
 use axio::SeekFrom;
 use axpoll::{IoEvents, Pollable};
 use axtask::current;
-use linux_raw_sys::general::{__kernel_off_t, FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE};
+use linux_raw_sys::general::{
+    __kernel_off_t, FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, IN_CLOEXEC, IN_NONBLOCK, O_ACCMODE,
+    O_APPEND, O_CLOEXEC, O_DSYNC, O_LARGEFILE, O_NOATIME, O_NONBLOCK, O_SYNC,
+};
 use starry_vm::{VmMutPtr, VmPtr};
 use syscalls::Sysno;
 
@@ -21,6 +25,7 @@ use crate::{
 
 struct DummyFd {
     path_only: bool,
+    non_blocking: AtomicBool,
 }
 impl FileLike for DummyFd {
     fn path(&self) -> Cow<'_, str> {
@@ -29,6 +34,15 @@ impl FileLike for DummyFd {
 
     fn is_path_only(&self) -> bool {
         self.path_only
+    }
+
+    fn nonblocking(&self) -> bool {
+        self.non_blocking.load(Ordering::Acquire)
+    }
+
+    fn set_nonblocking(&self, non_blocking: bool) -> AxResult {
+        self.non_blocking.store(non_blocking, Ordering::Release);
+        Ok(())
     }
 }
 impl Pollable for DummyFd {
@@ -43,7 +57,7 @@ pub(crate) fn should_fallback_to_qemu() -> bool {
     current().name().starts_with("qemu-")
 }
 
-pub fn sys_dummy_fd(sysno: Sysno) -> AxResult<isize> {
+fn add_dummy_fd(sysno: Sysno, cloexec: bool, non_blocking: bool) -> AxResult<isize> {
     if should_fallback_to_qemu() {
         // We need to be honest to qemu, since it can automatically fallback to
         // other strategies.
@@ -52,9 +66,104 @@ pub fn sys_dummy_fd(sysno: Sysno) -> AxResult<isize> {
     warn!("Dummy fd created: {sysno}");
     DummyFd {
         path_only: sysno == Sysno::open_tree,
+        non_blocking: AtomicBool::new(non_blocking),
     }
-    .add_to_fd_table(false)
+    .add_to_fd_table(cloexec)
     .map(|fd| fd as isize)
+}
+
+pub fn sys_dummy_fd(sysno: Sysno) -> AxResult<isize> {
+    add_dummy_fd(sysno, false, false)
+}
+
+pub fn sys_inotify_init1(flags: u32) -> AxResult<isize> {
+    debug!("sys_inotify_init1 <= flags: {flags:#x}");
+    if flags & !(IN_CLOEXEC | IN_NONBLOCK) != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    add_dummy_fd(
+        Sysno::inotify_init1,
+        flags & IN_CLOEXEC != 0,
+        flags & IN_NONBLOCK != 0,
+    )
+}
+
+pub fn sys_fanotify_init(flags: u32, event_f_flags: u32) -> AxResult<isize> {
+    debug!("sys_fanotify_init <= flags: {flags:#x}, event_f_flags: {event_f_flags:#x}");
+
+    const FAN_CLOEXEC: u32 = 0x0000_0001;
+    const FAN_NONBLOCK: u32 = 0x0000_0002;
+    const FAN_CLASS_CONTENT: u32 = 0x0000_0004;
+    const FAN_CLASS_PRE_CONTENT: u32 = 0x0000_0008;
+    const FAN_UNLIMITED_QUEUE: u32 = 0x0000_0010;
+    const FAN_UNLIMITED_MARKS: u32 = 0x0000_0020;
+    const FAN_ENABLE_AUDIT: u32 = 0x0000_0040;
+    const FAN_REPORT_PIDFD: u32 = 0x0000_0080;
+    const FAN_REPORT_TID: u32 = 0x0000_0100;
+    const FAN_REPORT_FID: u32 = 0x0000_0200;
+    const FAN_REPORT_DIR_FID: u32 = 0x0000_0400;
+    const FAN_REPORT_NAME: u32 = 0x0000_0800;
+    const FAN_REPORT_TARGET_FID: u32 = 0x0000_1000;
+    const FAN_REPORT_FD_ERROR: u32 = 0x0000_2000;
+    const FAN_REPORT_MNT: u32 = 0x0000_4000;
+
+    const FAN_ALL_INIT_FLAGS: u32 = FAN_CLOEXEC
+        | FAN_NONBLOCK
+        | FAN_CLASS_CONTENT
+        | FAN_CLASS_PRE_CONTENT
+        | FAN_UNLIMITED_QUEUE
+        | FAN_UNLIMITED_MARKS
+        | FAN_ENABLE_AUDIT
+        | FAN_REPORT_PIDFD
+        | FAN_REPORT_TID
+        | FAN_REPORT_FID
+        | FAN_REPORT_DIR_FID
+        | FAN_REPORT_NAME
+        | FAN_REPORT_TARGET_FID
+        | FAN_REPORT_FD_ERROR
+        | FAN_REPORT_MNT;
+    const FAN_CLASS_BITS: u32 = FAN_CLASS_CONTENT | FAN_CLASS_PRE_CONTENT;
+    const FAN_FID_BITS: u32 =
+        FAN_REPORT_FID | FAN_REPORT_DIR_FID | FAN_REPORT_NAME | FAN_REPORT_TARGET_FID;
+    const FAN_ALL_EVENT_F_BITS: u32 =
+        O_ACCMODE | O_APPEND | O_NONBLOCK | O_SYNC | O_DSYNC | O_CLOEXEC | O_LARGEFILE | O_NOATIME;
+
+    if flags & !FAN_ALL_INIT_FLAGS != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    let class = flags & FAN_CLASS_BITS;
+    if class == FAN_CLASS_BITS {
+        return Err(AxError::InvalidInput);
+    }
+    let fid_mode = flags & FAN_FID_BITS;
+    if fid_mode != 0 && class != 0 {
+        return Err(AxError::InvalidInput);
+    }
+    if flags & FAN_REPORT_NAME != 0 && flags & FAN_REPORT_DIR_FID == 0 {
+        return Err(AxError::InvalidInput);
+    }
+    if flags & FAN_REPORT_TARGET_FID != 0
+        && (flags & FAN_REPORT_NAME == 0 || flags & FAN_REPORT_FID == 0)
+    {
+        return Err(AxError::InvalidInput);
+    }
+    if flags & FAN_REPORT_MNT != 0 {
+        if class != 0 {
+            return Err(AxError::InvalidInput);
+        }
+        if flags & (FAN_FID_BITS | FAN_REPORT_FD_ERROR) != 0 {
+            return Err(AxError::InvalidInput);
+        }
+    }
+    if event_f_flags & !FAN_ALL_EVENT_F_BITS != 0 || event_f_flags & O_ACCMODE == O_ACCMODE {
+        return Err(AxError::InvalidInput);
+    }
+
+    add_dummy_fd(
+        Sysno::fanotify_init,
+        flags & FAN_CLOEXEC != 0,
+        flags & FAN_NONBLOCK != 0,
+    )
 }
 
 /// Read data from the file indicated by `fd`.
