@@ -59,11 +59,11 @@ struct Attachment {
 pub struct Mountpoint {
     pub(super) root: DirEntry,
     superblock: Arc<Superblock>,
-    attachment: Option<Attachment>,
+    attachment: Mutex<Option<Attachment>>,
     children: Mutex<HashMap<usize, Arc<Self>>>,
     propagation: Mutex<Propagation>,
     // All copies originating from one mount event have the same ID.
-    event: u64,
+    event: AtomicU64,
 }
 
 impl Mountpoint {
@@ -78,10 +78,10 @@ impl Mountpoint {
                 read_only: AtomicBool::new(false),
             }),
             root,
-            attachment: None,
+            attachment: Mutex::new(None),
             children: Mutex::default(),
             propagation: Mutex::default(),
-            event: device,
+            event: AtomicU64::new(device),
         })
     }
 
@@ -95,14 +95,14 @@ impl Mountpoint {
         Arc::new(Self {
             root,
             superblock,
-            attachment: Some(Attachment {
+            attachment: Mutex::new(Some(Attachment {
                 parent: Arc::downgrade(&target.mountpoint),
                 entry: target.entry.clone(),
-                name: target.name().into(),
-            }),
+                name: target.name(),
+            })),
             children: Mutex::default(),
             propagation: Mutex::new(propagation),
-            event,
+            event: AtomicU64::new(event),
         })
     }
 
@@ -111,20 +111,21 @@ impl Mountpoint {
     }
 
     pub fn location(&self) -> Option<Location> {
-        let at = self.attachment.as_ref()?;
+        let at = self.attachment.lock();
+        let at = at.as_ref()?;
         Some(Location::new(at.parent.upgrade()?, at.entry.clone()))
     }
 
-    pub(super) fn attachment_entry(&self) -> Option<&DirEntry> {
-        self.attachment.as_ref().map(|at| &at.entry)
+    pub(super) fn attachment_entry(&self) -> Option<DirEntry> {
+        self.attachment.lock().as_ref().map(|at| at.entry.clone())
     }
 
-    pub(super) fn attachment_name(&self) -> &str {
-        self.attachment.as_ref().map_or("", |at| at.name.as_str())
+    pub(super) fn attachment_name(&self) -> Option<String> {
+        self.attachment.lock().as_ref().map(|at| at.name.clone())
     }
 
     pub fn is_root(&self) -> bool {
-        self.attachment.is_none()
+        self.attachment.lock().is_none()
     }
 
     pub fn device(self: &Arc<Self>) -> u64 {
@@ -216,8 +217,10 @@ impl Mountpoint {
         while let Some((src, dst)) = pending.pop() {
             for child in src.mountpoint.children.lock().values() {
                 let propagation = *child.propagation.lock();
-                let entry = child.attachment_entry().unwrap();
-                if propagation.unbindable || !src.entry.is_ancestor_of(entry)? {
+                let Some(entry) = child.attachment_entry() else {
+                    continue;
+                };
+                if propagation.unbindable || !src.entry.is_ancestor_of(&entry)? {
                     continue;
                 }
                 let target = Location::new(dst.clone(), entry.clone());
@@ -226,7 +229,7 @@ impl Mountpoint {
                     child.root.clone(),
                     child.superblock.clone(),
                     propagation,
-                    child.event,
+                    child.event.load(Ordering::Relaxed),
                 );
                 clone.install();
                 pending.push((child.root_location(), clone));
@@ -243,7 +246,7 @@ impl Location {
             .subtree()
             .iter()
             .filter_map(|mount| mount.attachment_entry())
-            .any(|at| entry.is_ancestor_of(at).unwrap_or(false))
+            .any(|at| entry.is_ancestor_of(&at).unwrap_or(false))
     }
 
     /// Mounts a new filesystem at this location.
@@ -296,7 +299,7 @@ impl Location {
         bind: Option<(&Location, bool)>,
     ) -> VfsResult<Arc<Mountpoint>> {
         let _tree = TREE.lock();
-        let mut prop = bind.map_or_else(Propagation::default, |(source, _)| {
+        let prop = bind.map_or_else(Propagation::default, |(source, _)| {
             *source.mountpoint.propagation.lock()
         });
         if prop.unbindable {
@@ -305,54 +308,18 @@ impl Location {
         if self.is_mountpoint() {
             return Err(VfsError::ResourceBusy);
         }
-        let target_group = self.mountpoint.propagation.lock().group;
-        if target_group.is_some() && prop.group.is_none() {
-            prop.group = Some(next_id());
-        }
+        let (prop, copies) = self.propagation_plan(prop)?;
         let event = next_id();
         let mount = Mountpoint::new_child(self, root.clone(), superblock.clone(), prop, event);
         let mut mounts = vec![mount.clone()];
-        if let Some(target_group) = target_group {
-            let mut groups = HashMap::new();
-            groups.insert(target_group, prop.group.unwrap());
-            let mut peers = Vec::new();
-            for (peer, group) in self.mountpoint.peers_and_slaves() {
-                if !peer.root.is_ancestor_of(&self.entry)? {
-                    continue;
-                }
-                peers.push((peer, group));
-            }
-            // Allocate new peer-group IDs before constructing any propagated
-            // mount so shared slaves can resolve their master regardless of
-            // mount traversal order.
-            for (peer, _) in &peers {
-                let peer_prop = *peer.propagation.lock();
-                if let Some(group) = peer_prop.group {
-                    groups.entry(group).or_insert_with(next_id);
-                }
-            }
-            for (peer, group) in peers {
-                let peer_prop = *peer.propagation.lock();
-                let prop = if group == target_group && peer_prop.group.is_some() {
-                    prop
-                } else {
-                    Propagation {
-                        group: peer_prop
-                            .group
-                            .map(|g| *groups.entry(g).or_insert_with(next_id)),
-                        master: peer_prop.master.and_then(|g| groups.get(&g).copied()),
-                        unbindable: false,
-                    }
-                };
-                let target = Location::new(peer, self.entry.clone()).resolve_mountpoint();
-                mounts.push(Mountpoint::new_child(
-                    &target,
-                    root.clone(),
-                    superblock.clone(),
-                    prop,
-                    event,
-                ));
-            }
+        for (target, prop) in copies {
+            mounts.push(Mountpoint::new_child(
+                &target,
+                root.clone(),
+                superblock.clone(),
+                prop,
+                event,
+            ));
         }
         if let Some((source, true)) = bind {
             for mount in &mounts {
@@ -363,6 +330,135 @@ impl Location {
             mount.install();
         }
         Ok(mount)
+    }
+
+    /// Computes the propagation relationship for a new mount rooted at `self`,
+    /// returning the source's propagation and the target locations for every
+    /// propagated copy.
+    fn propagation_plan(
+        &self,
+        mut prop: Propagation,
+    ) -> VfsResult<(Propagation, Vec<(Location, Propagation)>)> {
+        let Some(target_group) = self.mountpoint.propagation.lock().group else {
+            return Ok((prop, Vec::new()));
+        };
+        if prop.group.is_none() {
+            prop.group = Some(next_id());
+        }
+        let mut groups = HashMap::new();
+        groups.insert(target_group, prop.group.unwrap());
+        let mut peers = Vec::new();
+        for (peer, group) in self.mountpoint.peers_and_slaves() {
+            if !peer.root.is_ancestor_of(&self.entry)? {
+                continue;
+            }
+            peers.push((peer, group));
+        }
+        // Allocate new peer-group IDs before constructing any propagated
+        // mount so shared slaves can resolve their master regardless of
+        // mount traversal order.
+        for (peer, _) in &peers {
+            let peer_prop = *peer.propagation.lock();
+            if let Some(group) = peer_prop.group {
+                groups.entry(group).or_insert_with(next_id);
+            }
+        }
+        let mut copies = Vec::with_capacity(peers.len());
+        for (peer, group) in peers {
+            let peer_prop = *peer.propagation.lock();
+            let copy_prop = if group == target_group && peer_prop.group.is_some() {
+                prop
+            } else {
+                Propagation {
+                    group: peer_prop
+                        .group
+                        .map(|g| *groups.entry(g).or_insert_with(next_id)),
+                    master: peer_prop.master.and_then(|g| groups.get(&g).copied()),
+                    unbindable: false,
+                }
+            };
+            let target = Location::new(peer, self.entry.clone()).resolve_mountpoint();
+            copies.push((target, copy_prop));
+        }
+        Ok((prop, copies))
+    }
+
+    /// Moves the mount rooted at `source` to this location.
+    pub fn move_mount(&self, source: &Location) -> VfsResult<()> {
+        if !source.is_root_of_mount() {
+            return Err(VfsError::InvalidInput);
+        }
+        if self.is_dir() != source.is_dir() {
+            return Err(VfsError::InvalidInput);
+        }
+        let _tree = TREE.lock();
+        let old = source.mountpoint.clone();
+        let old_location = old.location().ok_or(VfsError::InvalidInput)?;
+        if old_location.mountpoint.propagation.lock().group.is_some() {
+            return Err(VfsError::InvalidInput);
+        }
+        if self.is_mountpoint() {
+            return Err(VfsError::ResourceBusy);
+        }
+        let mut ancestor = Some(self.mountpoint.clone());
+        while let Some(mount) = ancestor {
+            if Arc::ptr_eq(&mount, &old) {
+                return Err(VfsError::FilesystemLoop);
+            }
+            ancestor = mount.location().map(|location| location.mountpoint);
+        }
+        let target_group = self.mountpoint.propagation.lock().group;
+        if target_group.is_some()
+            && old
+                .subtree()
+                .iter()
+                .any(|mount| mount.propagation.lock().unbindable)
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        let source_prop = *old.propagation.lock();
+        let (prop, copies) = self.propagation_plan(source_prop)?;
+        if target_group.is_some() {
+            *old.propagation.lock() = prop;
+            for mount in old.subtree().iter().skip(1) {
+                let mut child_prop = *mount.propagation.lock();
+                if child_prop.group.is_none() {
+                    child_prop.group = Some(next_id());
+                    *mount.propagation.lock() = child_prop;
+                }
+            }
+        }
+        let event = next_id();
+        old.event.store(event, Ordering::Relaxed);
+        let source_root = old.root_location();
+        let mut new_copies = Vec::with_capacity(copies.len());
+        for (target, copy_prop) in copies {
+            let copy = Mountpoint::new_child(
+                &target,
+                old.root.clone(),
+                old.superblock.clone(),
+                copy_prop,
+                event,
+            );
+            copy.clone_submounts(&source_root)?;
+            new_copies.push(copy);
+        }
+        old_location
+            .mountpoint
+            .children
+            .lock()
+            .remove(&old_location.entry.as_ptr());
+        let name = self.name();
+        *old.attachment.lock() = Some(Attachment {
+            parent: Arc::downgrade(&self.mountpoint),
+            entry: self.entry.clone(),
+            name,
+        });
+        old.install();
+        for copy in new_copies {
+            copy.install();
+        }
+        Ok(())
     }
 
     pub fn set_mount_propagation(&self, kind: MountPropagation, recursive: bool) -> VfsResult<()> {
@@ -424,12 +520,19 @@ impl Location {
         let mut mounts = vec![self.mountpoint.clone()];
         for (peer, _) in target.mountpoint.peers_and_slaves() {
             if let Some(child) = peer.child(&target.entry)
-                && child.event == self.mountpoint.event
+                && child.event.load(Ordering::Relaxed)
+                    == self.mountpoint.event.load(Ordering::Relaxed)
             {
                 mounts.push(child);
             }
         }
-        if mounts.iter().any(|mount| !mount.children.lock().is_empty()) {
+        if mounts.iter().any(|mount| {
+            mount
+                .children
+                .lock()
+                .values()
+                .any(|child| !mounts.iter().any(|other| Arc::ptr_eq(other, child)))
+        }) {
             return Err(VfsError::ResourceBusy);
         }
         for mount in &mounts {

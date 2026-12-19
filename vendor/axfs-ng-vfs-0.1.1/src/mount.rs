@@ -66,11 +66,11 @@ impl Location {
         self.entry.ptr_eq(&self.mountpoint.root)
     }
 
-    pub fn name(&self) -> &str {
+    pub fn name(&self) -> String {
         if self.is_root_of_mount() {
-            self.mountpoint.attachment_name()
+            self.mountpoint.attachment_name().unwrap_or_default()
         } else {
-            self.entry.name()
+            String::from(self.entry.name())
         }
     }
 
