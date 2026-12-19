@@ -147,6 +147,7 @@ impl SimpleDirOps for ProcessTaskDir {
             Arc::new(ThreadDir {
                 fs: self.fs.clone(),
                 task: Arc::downgrade(&task),
+                show_task: false,
             }),
         )))
     }
@@ -221,10 +222,14 @@ impl SimpleDirOps for ThreadFdDir {
 struct ThreadDir {
     fs: Arc<SimpleFs>,
     task: WeakAxTaskRef,
+    /// Linux only exposes `task` at the top-level /proc/[pid] view, not in
+    /// /proc/[pid]/task/[tid], to keep the task hierarchy acyclic.
+    show_task: bool,
 }
 
 impl SimpleDirOps for ThreadDir {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+        let show_task = self.show_task;
         Box::new(
             [
                 "stat",
@@ -239,6 +244,7 @@ impl SimpleDirOps for ThreadDir {
                 "fd",
             ]
             .into_iter()
+            .filter(move |name| show_task || *name != "task")
             .map(Cow::Borrowed),
         )
     }
@@ -271,7 +277,7 @@ impl SimpleDirOps for ThreadDir {
                 }),
             )
             .into(),
-            "task" => SimpleDir::new_maker(
+            "task" if self.show_task => SimpleDir::new_maker(
                 fs.clone(),
                 Arc::new(ProcessTaskDir {
                     fs,
@@ -447,6 +453,7 @@ impl SimpleDirOps for ProcFsHandler {
             Arc::new(ThreadDir {
                 fs: self.0.clone(),
                 task: Arc::downgrade(&task),
+                show_task: true,
             }),
         ));
         Ok(node)
