@@ -261,9 +261,11 @@ pub struct CredentialIds {
     pub real_uid: u32,
     pub effective_uid: u32,
     pub saved_uid: u32,
+    pub fsuid: u32,
     pub real_gid: u32,
     pub effective_gid: u32,
     pub saved_gid: u32,
+    pub fsgid: u32,
 }
 
 impl CredentialIds {
@@ -271,9 +273,11 @@ impl CredentialIds {
         real_uid: 0,
         effective_uid: 0,
         saved_uid: 0,
+        fsuid: 0,
         real_gid: 0,
         effective_gid: 0,
         saved_gid: 0,
+        fsgid: 0,
     };
 }
 

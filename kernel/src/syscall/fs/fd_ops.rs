@@ -19,7 +19,6 @@ use crate::{
     },
     mm::vm_load_string,
     pseudofs::{Device, dev::tty},
-    syscall::sys::{sys_getegid, sys_geteuid},
     task::AsThread,
 };
 
@@ -191,8 +190,10 @@ pub fn sys_openat(
 
     let mode = mode & !current().as_thread().proc_data.umask();
 
-    let uid = sys_geteuid()? as u32;
-    let gid = sys_getegid()? as u32;
+    let credentials = current().as_thread().proc_data.credentials();
+    let uid = credentials.fsuid;
+    let fsgid = credentials.fsgid;
+    let gid = fsgid;
     let mut truncate = false;
     with_fs_at(dirfd, &path, |fs| {
         let existing = if flags as u32 & O_CREAT != 0 {
@@ -250,7 +251,7 @@ pub fn sys_openat(
             check_open_permissions(
                 &loc.metadata()?,
                 uid,
-                sys_getegid()? as u32,
+                fsgid,
                 access_mode != O_WRONLY,
                 access_mode != O_RDONLY || flags as u32 & O_TRUNC != 0,
             )?;

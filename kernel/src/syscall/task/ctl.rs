@@ -87,6 +87,35 @@ pub fn sys_umask(mask: u32) -> AxResult<isize> {
     Ok(old as isize)
 }
 
+pub fn sys_reboot(magic1: u32, magic2: u32, cmd: u32, _arg: usize) -> AxResult<isize> {
+    use linux_raw_sys::general::*;
+
+    if current().as_thread().proc_data.credentials().effective_uid != 0 {
+        return Err(AxError::from(LinuxError::EPERM));
+    }
+    if magic1 != LINUX_REBOOT_MAGIC1
+        || !matches!(
+            magic2,
+            LINUX_REBOOT_MAGIC2
+                | LINUX_REBOOT_MAGIC2A
+                | LINUX_REBOOT_MAGIC2B
+                | LINUX_REBOOT_MAGIC2C
+        )
+    {
+        return Err(AxError::InvalidInput);
+    }
+    match cmd {
+        LINUX_REBOOT_CMD_CAD_ON | LINUX_REBOOT_CMD_CAD_OFF => Ok(0),
+        LINUX_REBOOT_CMD_RESTART
+        | LINUX_REBOOT_CMD_RESTART2
+        | LINUX_REBOOT_CMD_HALT
+        | LINUX_REBOOT_CMD_POWER_OFF
+        | LINUX_REBOOT_CMD_SW_SUSPEND
+        | LINUX_REBOOT_CMD_KEXEC => Err(AxError::Unsupported),
+        _ => Err(AxError::InvalidInput),
+    }
+}
+
 pub fn sys_setreuid(ruid: u32, euid: u32) -> AxResult<isize> {
     let data = current().as_thread().proc_data.clone();
     let mut ids = data.credentials();
@@ -114,6 +143,7 @@ pub fn sys_setreuid(ruid: u32, euid: u32) -> AxResult<isize> {
     if new_real.is_some() || new_effective.is_some_and(|uid| uid != old_real) {
         ids.saved_uid = ids.effective_uid;
     }
+    ids.fsuid = ids.effective_uid;
     data.set_credentials(ids);
     Ok(0)
 }
@@ -141,6 +171,7 @@ pub fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> AxResult<isize> {
     if suid != u32::MAX {
         ids.saved_uid = suid;
     }
+    ids.fsuid = ids.effective_uid;
     data.set_credentials(ids);
     Ok(0)
 }
@@ -168,6 +199,7 @@ pub fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> AxResult<isize> {
     if sgid != u32::MAX {
         ids.saved_gid = sgid;
     }
+    ids.fsgid = ids.effective_gid;
     data.set_credentials(ids);
     Ok(0)
 }
@@ -199,6 +231,7 @@ pub fn sys_setregid(rgid: u32, egid: u32) -> AxResult<isize> {
     if new_real.is_some() || new_effective.is_some_and(|gid| gid != old_real) {
         ids.saved_gid = ids.effective_gid;
     }
+    ids.fsgid = ids.effective_gid;
     data.set_credentials(ids);
     Ok(0)
 }
