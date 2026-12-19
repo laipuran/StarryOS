@@ -4,7 +4,7 @@ use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
 use axfs_ng_vfs::MountPropagation;
 use linux_raw_sys::general::{
-    MS_BIND, MS_PRIVATE, MS_RDONLY, MS_REC, MS_REMOUNT, MS_SHARED, MS_SILENT, MS_SLAVE,
+    MS_BIND, MS_MOVE, MS_PRIVATE, MS_RDONLY, MS_REC, MS_REMOUNT, MS_SHARED, MS_SILENT, MS_SLAVE,
     MS_UNBINDABLE,
 };
 use starry_vm::VmPtr;
@@ -59,6 +59,16 @@ pub fn sys_mount(
             return Err(AxError::InvalidInput);
         }
         target.mountpoint().set_read_only(flags & MS_RDONLY != 0);
+        return Ok(0);
+    }
+
+    if flags & MS_MOVE != 0 {
+        let source = vm_load_string(source)?;
+        let target = vm_load_string(target)?;
+        let ctx = FS_CONTEXT.lock();
+        let source = ctx.resolve(source)?;
+        let target = ctx.resolve(target)?;
+        target.move_mount(&source)?;
         return Ok(0);
     }
 
