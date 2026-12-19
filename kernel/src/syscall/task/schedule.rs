@@ -130,7 +130,20 @@ pub fn sys_sched_setscheduler(_pid: i32, _policy: i32, _param: *const ()) -> AxR
     Ok(0)
 }
 
-pub fn sys_sched_getparam(_pid: i32, _param: *mut ()) -> AxResult<isize> {
+#[repr(C)]
+struct SchedParam {
+    sched_priority: i32,
+}
+
+pub fn sys_sched_getparam(pid: i32, param: *mut ()) -> AxResult<isize> {
+    if pid < 0 || param.is_null() {
+        return Err(AxError::InvalidInput);
+    }
+    if pid != 0 {
+        let _ = get_process_data(pid as _)?;
+    }
+
+    (param as *mut SchedParam).vm_write(SchedParam { sched_priority: 0 })?;
     Ok(0)
 }
 

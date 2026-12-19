@@ -1,14 +1,32 @@
 use axerrno::{AxError, AxResult};
 use axhal::time::TimeValue;
 use axtask::current;
-use linux_raw_sys::general::{__kernel_old_timeval, RLIM_NLIMITS, rlimit64, rusage};
+use linux_raw_sys::general::{__kernel_old_timeval, RLIM_NLIMITS, rlimit, rlimit64, rusage};
 use starry_process::Pid;
 use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::{
-    task::{AsThread, Thread, get_process_data, get_task},
+    task::{AsThread, ProcessData, Thread, get_process_data, get_task},
     time::TimeValueLike,
 };
+
+fn apply_rlimit(proc_data: &ProcessData, resource: u32, new_limit: rlimit64) -> AxResult<()> {
+    if new_limit.rlim_cur > new_limit.rlim_max {
+        return Err(AxError::InvalidInput);
+    }
+
+    let limit = &mut proc_data.rlim.write()[resource];
+    if new_limit.rlim_max <= limit.max {
+        limit.max = new_limit.rlim_max;
+    } else {
+        // TODO: patch resources
+        // return Err(AxError::OperationNotPermitted);
+        return Ok(());
+    }
+
+    limit.current = new_limit.rlim_cur;
+    Ok(())
+}
 
 pub fn sys_prlimit64(
     pid: Pid,
@@ -32,22 +50,42 @@ pub fn sys_prlimit64(
     if let Some(new_limit) = new_limit.nullable() {
         // FIXME: AnyBitPattern
         let new_limit = unsafe { new_limit.vm_read_uninit()?.assume_init() };
-        if new_limit.rlim_cur > new_limit.rlim_max {
-            return Err(AxError::InvalidInput);
-        }
-
-        let limit = &mut proc_data.rlim.write()[resource];
-        if new_limit.rlim_max <= limit.max {
-            limit.max = new_limit.rlim_max;
-        } else {
-            // TODO: patch resources
-            // return Err(AxError::OperationNotPermitted);
-            return Ok(0);
-        }
-
-        limit.current = new_limit.rlim_cur;
+        apply_rlimit(&proc_data, resource, new_limit)?;
     }
 
+    Ok(0)
+}
+
+pub fn sys_getrlimit(resource: u32, old_limit: *mut rlimit) -> AxResult<isize> {
+    if resource >= RLIM_NLIMITS {
+        return Err(AxError::InvalidInput);
+    }
+
+    let proc_data = get_process_data(0)?;
+    let limit = &proc_data.rlim.read()[resource];
+    old_limit.vm_write(rlimit {
+        rlim_cur: limit.current as _,
+        rlim_max: limit.max as _,
+    })?;
+    Ok(0)
+}
+
+pub fn sys_setrlimit(resource: u32, new_limit: *const rlimit) -> AxResult<isize> {
+    if resource >= RLIM_NLIMITS {
+        return Err(AxError::InvalidInput);
+    }
+
+    // FIXME: AnyBitPattern
+    let new_limit = unsafe { new_limit.vm_read_uninit()?.assume_init() };
+    let proc_data = get_process_data(0)?;
+    apply_rlimit(
+        &proc_data,
+        resource,
+        rlimit64 {
+            rlim_cur: new_limit.rlim_cur as _,
+            rlim_max: new_limit.rlim_max as _,
+        },
+    )?;
     Ok(0)
 }
 
