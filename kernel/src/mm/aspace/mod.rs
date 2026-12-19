@@ -381,6 +381,56 @@ impl AddrSpace {
         Ok(new_aspace)
     }
 
+    /// Drops resident page-table mappings in a fully mapped range for
+    /// `MADV_DONTNEED`, allowing eligible backends to repopulate on next access.
+    pub fn madvise_dontneed(&mut self, start: VirtAddr, size: usize) -> AxResult<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        let end = start.checked_add(size).ok_or(AxError::NoMemory)?;
+        if !self.va_range.contains(start) || end > self.va_range.end {
+            return Err(AxError::NoMemory);
+        }
+
+        // Validate full coverage before dropping any mappings.
+        let mut cursor = start;
+        for area in self.areas.iter() {
+            let area_start = area.start();
+            let area_end = area.end();
+            if area_end <= start {
+                continue;
+            }
+            if area_start >= end {
+                break;
+            }
+            if area_start > cursor {
+                return Err(AxError::NoMemory);
+            }
+            cursor = cursor.max(area_end.min(end));
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            return Err(AxError::NoMemory);
+        }
+
+        let areas = &self.areas;
+        let mut pt = self.pt.cursor();
+        for area in areas.iter() {
+            let drop_start = area.start().max(start);
+            let drop_end = area.end().min(end);
+            if drop_start >= drop_end {
+                continue;
+            }
+            if matches!(area.backend(), Backend::Cow(_) | Backend::File(_)) {
+                area.backend()
+                    .unmap(VirtAddrRange::new(drop_start, drop_end), &mut pt)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Returns an iterator over the memory areas.
     ///
     /// This is required for `procfs` to generate `/proc/pid/maps`.
