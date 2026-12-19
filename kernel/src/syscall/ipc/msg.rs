@@ -1,7 +1,6 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 use axerrno::{AxError, AxResult, LinuxError};
-use axhal::time::monotonic_time_nanos;
 use axsync::Mutex;
 use axtask::current;
 use bytemuck::AnyBitPattern;
@@ -16,6 +15,7 @@ use super::{
 use crate::{
     syscall::{sys_getgid, sys_getuid},
     task::AsThread,
+    time::realtime,
 };
 
 /// Data structure describing a message queue.
@@ -60,7 +60,7 @@ impl msqid_ds {
             },
             msg_stime: 0,
             msg_rtime: 0,
-            msg_ctime: monotonic_time_nanos() as __kernel_time_t,
+            msg_ctime: realtime().as_secs() as __kernel_time_t,
             msg_cbytes: 0,
             msg_qnum: 0,
             msg_qbytes: MSGMNB as __kernel_size_t,
@@ -497,7 +497,7 @@ pub fn sys_msgsnd(
 
     msg_queue.msqid_ds.msg_lspid = current_pid as _;
 
-    msg_queue.msqid_ds.msg_stime = monotonic_time_nanos() as _;
+    msg_queue.msqid_ds.msg_stime = realtime().as_secs() as _;
 
     // note:msg_qnum and msg_cbytes updated in enqueue_message
 
@@ -649,7 +649,7 @@ pub fn sys_msgrcv(
     // Update queue statistics (normal mode only)
     if should_remove {
         msg_queue.msqid_ds.msg_lrpid = current_pid as _;
-        msg_queue.msqid_ds.msg_rtime = monotonic_time_nanos() as _;
+        msg_queue.msqid_ds.msg_rtime = realtime().as_secs() as _;
 
         // TODO:
         warn!("sys_msgrcv: wakeup of waiting senders not implemented");
@@ -660,7 +660,7 @@ pub fn sys_msgrcv(
     } else {
         // MSG_COPY mode: only update last receiver info, do not update queue statistics
         msg_queue.msqid_ds.msg_lrpid = current_pid as _;
-        msg_queue.msqid_ds.msg_rtime = monotonic_time_nanos() as _;
+        msg_queue.msqid_ds.msg_rtime = realtime().as_secs() as _;
     }
 
     Ok(copy_len as isize)
@@ -843,7 +843,7 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: usize) -> AxResult<isize> {
         }
 
         // Update modification time
-        msg_queue.msqid_ds.msg_ctime = monotonic_time_nanos() as _;
+        msg_queue.msqid_ds.msg_ctime = realtime().as_secs() as _;
 
         return Ok(0);
     }
@@ -871,7 +871,7 @@ pub fn sys_msgctl(msqid: i32, cmd: i32, buf: usize) -> AxResult<isize> {
 
         // If the queue is not empty, only mark it as removed and wait for all messages
         // to be taken before automatic deletion Update modification time
-        msg_queue.msqid_ds.msg_ctime = monotonic_time_nanos() as _;
+        msg_queue.msqid_ds.msg_ctime = realtime().as_secs() as _;
 
         return Ok(0);
     }
