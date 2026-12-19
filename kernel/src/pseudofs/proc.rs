@@ -25,7 +25,7 @@ use crate::{
         DirMaker, DirMapping, NodeOpsMux, RwFile, SimpleDir, SimpleDirOps, SimpleFile,
         SimpleFileOperation, SimpleFs,
     },
-    task::{AsThread, TaskStat, get_task, tasks},
+    task::{AsThread, PID_MAX, TaskStat, get_task, tasks},
 };
 
 fn proc_mounts() -> VfsResult<String> {
@@ -562,7 +562,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
 
             kernel.add(
                 "pid_max",
-                SimpleFile::new_regular(fs.clone(), || Ok("32768\n")),
+                SimpleFile::new_regular(fs.clone(), || Ok(format!("{PID_MAX}\n"))),
             );
             kernel.add(
                 "core_pattern",

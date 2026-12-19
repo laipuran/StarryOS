@@ -15,7 +15,9 @@ use starry_vm::VmMutPtr;
 use crate::{
     file::{FileLike, PidFd, close_file_like},
     mm::copy_from_kernel,
-    task::{AsThread, ProcessData, Thread, add_task_to_table, alloc_tid, new_user_task},
+    task::{
+        AsThread, ProcessData, Thread, add_task_to_table, alloc_tid, new_user_task, release_pid,
+    },
 };
 
 bitflags! {
@@ -91,6 +93,29 @@ pub struct CloneArgs {
     pub parent_tid: usize,
     pub child_tid: usize,
     pub pidfd: usize,
+}
+
+struct PidGuard {
+    pid: Pid,
+    armed: bool,
+}
+
+impl PidGuard {
+    fn new(pid: Pid) -> Self {
+        Self { pid, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            release_pid(self.pid);
+        }
+    }
 }
 
 impl CloneArgs {
@@ -188,6 +213,7 @@ impl CloneArgs {
         let old_proc_data = &parent_thread.proc_data;
 
         let tid = alloc_tid()?;
+        let mut tid_guard = PidGuard::new(tid);
         let mut new_task = new_user_task(&curr.name(), new_uctx, set_child_tid);
         if flags.contains(CloneFlags::PARENT_SETTID) && parent_tid != 0 {
             (parent_tid as *mut Pid).vm_write(tid).ok();
@@ -262,6 +288,10 @@ impl CloneArgs {
             Arc::new(RwLock::new(files.read().clone()))
         };
         let thr = Thread::new(tid, new_proc_data.clone(), files);
+        if flags.contains(CloneFlags::THREAD) {
+            // Thread destruction releases non-leader TIDs, including on errors below.
+            tid_guard.disarm();
+        }
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
         }
@@ -286,6 +316,7 @@ impl CloneArgs {
 
         let task = spawn_task(new_task);
         add_task_to_table(&task);
+        tid_guard.disarm();
 
         Ok(tid as _)
     }
