@@ -1,13 +1,13 @@
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use core::{
+    fmt::Write as _,
     future::poll_fn,
     sync::atomic::{AtomicI32, Ordering},
-    task::Poll,
+    task::{Poll, Waker},
 };
 
 use axerrno::{AxError, AxResult, LinuxError};
 use axhal::time::{monotonic_time_nanos, wall_time};
-use axpoll::PollSet;
 use axsync::Mutex;
 use axtask::{
     current,
@@ -21,9 +21,7 @@ use linux_raw_sys::{
 use starry_process::Pid;
 use starry_vm::{vm_load, vm_write_slice};
 
-use super::{
-    IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_RMID, IPC_STAT, IpcPerm, has_ipc_permission,
-};
+use super::{IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT, IpcPerm};
 use crate::{
     mm::{UserConstPtr, UserPtr},
     syscall::{sys_getegid, sys_geteuid},
@@ -33,15 +31,29 @@ use crate::{
 
 const SEM_IPC_NOWAIT: i32 = 0o4000;
 const SEM_UNDO: i32 = 0x1000;
+const GETPID: i32 = 11;
 const GETVAL: i32 = 12;
 const GETALL: i32 = 13;
+const GETNCNT: i32 = 14;
+const GETZCNT: i32 = 15;
 const SETVAL: i32 = 16;
 const SETALL: i32 = 17;
+const SEM_STAT: i32 = 18;
+const SEM_INFO: i32 = 19;
+const SEM_STAT_ANY: i32 = 20;
 const SEMOPM: usize = 500;
 const SEMMSL: i32 = 32000;
 const SEMMNS: i32 = 1024000000;
 const SEMMNI: i32 = 32000;
 const SEMVMX: i32 = 32767;
+const SEMAEM: i32 = SEMVMX;
+const SEMUME: i32 = SEMOPM as i32;
+const SEMMNU: i32 = SEMMNS;
+const SEMMAP: i32 = SEMMNS;
+const SEMUSZ: i32 = 20;
+const IPC_READ: u32 = 0o444;
+const IPC_WRITE: u32 = 0o222;
+const IPC_MODE_MASK: u32 = 0o777;
 
 #[repr(C)]
 #[derive(Clone, Copy, AnyBitPattern)]
@@ -100,11 +112,158 @@ impl SemidDs {
     }
 }
 
+fn has_ipc_access(perm: &IpcPerm, uid: u32, gid: u32, requested: u32) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    let requested_mode = ((requested >> 6) | (requested >> 3) | requested) & 0o7;
+    let mut granted_mode = perm.mode;
+    if perm.uid == uid || perm.cuid == uid {
+        granted_mode >>= 6;
+    } else if perm.gid == gid || perm.cgid == gid {
+        granted_mode >>= 3;
+    }
+    requested_mode & !granted_mode & 0o7 == 0
+}
+
+fn is_ipc_owner(perm: &IpcPerm, uid: u32) -> bool {
+    uid == 0 || perm.uid == uid || perm.cuid == uid
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitKind {
+    Increase,
+    Zero,
+}
+
+struct SemWaiter {
+    id: u64,
+    waker: Waker,
+    sem_num: usize,
+    kind: WaitKind,
+}
+
+struct SemWaitState {
+    next_id: u64,
+    waiters: Vec<SemWaiter>,
+}
+
+struct SemWaitQueue {
+    state: Mutex<SemWaitState>,
+}
+
+impl SemWaitQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SemWaitState {
+                next_id: 1,
+                waiters: Vec::new(),
+            }),
+        }
+    }
+
+    fn register(
+        &self,
+        existing: Option<u64>,
+        waker: &Waker,
+        sem_num: usize,
+        kind: WaitKind,
+    ) -> u64 {
+        let mut state = self.state.lock();
+        let id = existing.unwrap_or_else(|| {
+            let id = state.next_id;
+            state.next_id += 1;
+            id
+        });
+        if let Some(waiter) = state.waiters.iter_mut().find(|waiter| waiter.id == id) {
+            waiter.waker = waker.clone();
+            waiter.sem_num = sem_num;
+            waiter.kind = kind;
+        } else {
+            state.waiters.push(SemWaiter {
+                id,
+                waker: waker.clone(),
+                sem_num,
+                kind,
+            });
+        }
+        id
+    }
+
+    fn remove(&self, id: u64) {
+        self.state.lock().waiters.retain(|waiter| waiter.id != id);
+    }
+
+    fn count(&self, sem_num: usize, kind: WaitKind) -> usize {
+        self.state
+            .lock()
+            .waiters
+            .iter()
+            .filter(|waiter| waiter.sem_num == sem_num && waiter.kind == kind)
+            .count()
+    }
+
+    fn wake(&self) {
+        let wakers: Vec<Waker> = {
+            let mut state = self.state.lock();
+            state.waiters.drain(..).map(|waiter| waiter.waker).collect()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+}
+
+struct WaitGuard {
+    queue: Option<Arc<SemWaitQueue>>,
+    id: Option<u64>,
+}
+
+impl WaitGuard {
+    fn new() -> Self {
+        Self {
+            queue: None,
+            id: None,
+        }
+    }
+
+    fn register(
+        &mut self,
+        queue: &Arc<SemWaitQueue>,
+        waker: &Waker,
+        sem_num: usize,
+        kind: WaitKind,
+    ) {
+        let same_queue = self
+            .queue
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, queue));
+        let existing = if same_queue { self.id } else { None };
+        let id = queue.register(existing, waker, sem_num, kind);
+        if !same_queue {
+            if let (Some(old_queue), Some(old_id)) = (&self.queue, self.id) {
+                old_queue.remove(old_id);
+            }
+            self.queue = Some(queue.clone());
+        }
+        self.id = Some(id);
+    }
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        if let (Some(queue), Some(id)) = (&self.queue, self.id) {
+            queue.remove(id);
+        }
+    }
+}
+
 struct SemaphoreSet {
     key: i32,
     ds: SemidDs,
     values: Vec<u16>,
-    waiters: Arc<PollSet>,
+    sem_pids: Vec<u32>,
+    waiters: Arc<SemWaitQueue>,
 }
 
 impl SemaphoreSet {
@@ -113,7 +272,8 @@ impl SemaphoreSet {
             key,
             ds: SemidDs::new(key, nsems, mode, uid, gid),
             values: alloc::vec![0; nsems],
-            waiters: Arc::new(PollSet::new()),
+            sem_pids: alloc::vec![0; nsems],
+            waiters: Arc::new(SemWaitQueue::new()),
         }
     }
 }
@@ -133,8 +293,14 @@ impl SemManager {
 }
 
 enum Attempt {
-    Done { waiters: Arc<PollSet> },
-    Wait { waiters: Arc<PollSet> },
+    Done {
+        waiters: Arc<SemWaitQueue>,
+    },
+    Wait {
+        waiters: Arc<SemWaitQueue>,
+        sem_num: usize,
+        kind: WaitKind,
+    },
 }
 
 static NEXT_SEMID: AtomicI32 = AtomicI32::new(0);
@@ -163,7 +329,12 @@ fn attempt_semop(
             });
         };
         let modify = sops.iter().any(|op| op.sem_op != 0);
-        if !has_ipc_permission(&set.ds.sem_perm, uid, gid, modify) {
+        if !has_ipc_access(
+            &set.ds.sem_perm,
+            uid,
+            gid,
+            if modify { IPC_WRITE } else { IPC_READ },
+        ) {
             return Err(AxError::from(LinuxError::EACCES));
         }
         for op in sops {
@@ -191,6 +362,8 @@ fn attempt_semop(
                     }
                     return Ok(Attempt::Wait {
                         waiters: set.waiters.clone(),
+                        sem_num: index,
+                        kind: WaitKind::Increase,
                     });
                 }
                 values[index] = next as u16;
@@ -200,6 +373,8 @@ fn attempt_semop(
                 }
                 return Ok(Attempt::Wait {
                     waiters: set.waiters.clone(),
+                    sem_num: index,
+                    kind: WaitKind::Zero,
                 });
             }
         }
@@ -209,6 +384,9 @@ fn attempt_semop(
     let set = sets.get_mut(&semid).expect("semaphore set disappeared");
     set.values = new_values;
     set.ds.sem_otime = monotonic_time_nanos() as __kernel_time_t;
+    for op in sops {
+        set.sem_pids[op.sem_num as usize] = pid;
+    }
     for op in sops {
         if (op.sem_flg as i32) & SEM_UNDO != 0 && op.sem_op != 0 {
             let sem_undo = undo
@@ -267,6 +445,7 @@ fn semop_common(
         };
     }
 
+    let mut waiter_guard = WaitGuard::new();
     let result = block_on(interruptible(timeout_at(
         deadline,
         poll_fn(|cx| {
@@ -277,8 +456,12 @@ fn semop_common(
                     waiters.wake();
                     Poll::Ready(Ok(()))
                 }
-                Ok(Attempt::Wait { waiters }) => {
-                    waiters.register(cx.waker());
+                Ok(Attempt::Wait {
+                    waiters,
+                    sem_num,
+                    kind,
+                }) => {
+                    waiter_guard.register(&waiters, cx.waker(), sem_num, kind);
                     drop(manager);
                     Poll::Pending
                 }
@@ -286,6 +469,7 @@ fn semop_common(
             }
         }),
     )));
+    drop(waiter_guard);
 
     let interrupted = result.is_err();
     match result {
@@ -326,59 +510,124 @@ pub fn sys_semtimedop(semid: i32, sops: usize, nsops: usize, timeout: usize) -> 
 }
 
 pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> AxResult<isize> {
+    if !(0..=SEMMSL).contains(&nsems) {
+        return Err(AxError::InvalidInput);
+    }
     let uid = sys_geteuid()? as u32;
     let gid = sys_getegid()? as u32;
     let mut manager = SEM_MANAGER.lock();
     let sets = &mut manager.sets;
-    if key != IPC_PRIVATE
-        && let Some((&semid, set)) = sets.iter().find(|(_, set)| set.key == key)
-    {
-        if semflg & IPC_CREAT != 0 && semflg & IPC_EXCL != 0 {
-            return Err(AxError::AlreadyExists);
+    if key != IPC_PRIVATE {
+        if let Some((&semid, set)) = sets.iter().find(|(_, set)| set.key == key) {
+            if semflg & IPC_CREAT != 0 && semflg & IPC_EXCL != 0 {
+                return Err(AxError::AlreadyExists);
+            }
+            if nsems as u64 > set.ds.sem_nsems {
+                return Err(AxError::InvalidInput);
+            }
+            if !has_ipc_access(&set.ds.sem_perm, uid, gid, semflg as u32) {
+                return Err(AxError::from(LinuxError::EACCES));
+            }
+            return Ok(semid as isize);
         }
-        if nsems < 0 || nsems as u64 > set.ds.sem_nsems {
-            return Err(AxError::InvalidInput);
+        if semflg & IPC_CREAT == 0 {
+            return Err(AxError::from(LinuxError::ENOENT));
         }
-        return Ok(semid as isize);
     }
-    if nsems <= 0 || (key != IPC_PRIVATE && semflg & IPC_CREAT == 0) {
+    if nsems <= 0 {
         return Err(AxError::InvalidInput);
     }
 
     let semid = NEXT_SEMID.fetch_add(1, Ordering::Relaxed);
     sets.insert(
         semid,
-        SemaphoreSet::new(key, nsems as usize, (semflg as u32) & 0o777, uid, gid),
+        SemaphoreSet::new(
+            key,
+            nsems as usize,
+            (semflg as u32) & IPC_MODE_MASK,
+            uid,
+            gid,
+        ),
     );
     Ok(semid as isize)
 }
 
+fn reset_undo(
+    undo: &mut BTreeMap<Pid, BTreeMap<i32, BTreeMap<u16, i32>>>,
+    semid: i32,
+    semnum: Option<usize>,
+) {
+    undo.retain(|_, per_proc| {
+        if let Some(adjustments) = per_proc.get_mut(&semid) {
+            if let Some(semnum) = semnum {
+                adjustments.remove(&(semnum as u16));
+            } else {
+                adjustments.clear();
+            }
+            if adjustments.is_empty() {
+                per_proc.remove(&semid);
+            }
+        }
+        !per_proc.is_empty()
+    });
+}
+
 pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> AxResult<isize> {
+    if semid < 0 {
+        return Err(AxError::InvalidInput);
+    }
     let uid = sys_geteuid()? as u32;
     let gid = sys_getegid()? as u32;
+    let pid = current_pid();
     match cmd {
-        IPC_STAT => {
-            let manager = SEM_MANAGER.lock();
-            let set = manager.sets.get(&semid).ok_or(AxError::InvalidInput)?;
-            *UserPtr::<SemidDs>::from(arg).get_as_mut()? = set.ds;
+        IPC_SET => {
+            let input = *UserConstPtr::<SemidDs>::from(arg).get_as_ref()?;
+            let mut manager = SEM_MANAGER.lock();
+            let set = manager.sets.get_mut(&semid).ok_or(AxError::InvalidInput)?;
+            if !is_ipc_owner(&set.ds.sem_perm, uid) {
+                return Err(AxError::from(LinuxError::EPERM));
+            }
+            set.ds.sem_perm.uid = input.sem_perm.uid;
+            set.ds.sem_perm.gid = input.sem_perm.gid;
+            set.ds.sem_perm.mode =
+                (set.ds.sem_perm.mode & !IPC_MODE_MASK) | (input.sem_perm.mode & IPC_MODE_MASK);
+            set.ds.sem_ctime = monotonic_time_nanos() as __kernel_time_t;
             Ok(0)
         }
         IPC_RMID => {
             let removed = {
                 let mut manager = SEM_MANAGER.lock();
-                let removed = manager.sets.remove(&semid);
-                if removed.is_some() {
-                    for undo in manager.undo.values_mut() {
-                        undo.remove(&semid);
-                    }
+                let owner = manager.sets.get(&semid).ok_or(AxError::InvalidInput)?;
+                if !is_ipc_owner(&owner.ds.sem_perm, uid) {
+                    return Err(AxError::from(LinuxError::EPERM));
                 }
+                let removed = manager
+                    .sets
+                    .remove(&semid)
+                    .expect("semaphore set disappeared");
+                reset_undo(&mut manager.undo, semid, None);
                 removed
             };
-            let set = removed.ok_or(AxError::InvalidInput)?;
-            set.waiters.wake();
+            removed.waiters.wake();
             Ok(0)
         }
-        IPC_INFO => {
+        IPC_STAT | SEM_STAT | SEM_STAT_ANY => {
+            let ds = {
+                let manager = SEM_MANAGER.lock();
+                let set = manager.sets.get(&semid).ok_or(AxError::InvalidInput)?;
+                if cmd != SEM_STAT_ANY && !has_ipc_access(&set.ds.sem_perm, uid, gid, IPC_READ) {
+                    return Err(AxError::from(LinuxError::EACCES));
+                }
+                set.ds
+            };
+            *UserPtr::<SemidDs>::from(arg).get_as_mut()? = ds;
+            if cmd == IPC_STAT {
+                Ok(0)
+            } else {
+                Ok(semid as isize)
+            }
+        }
+        IPC_INFO | SEM_INFO => {
             let (highest, count, total) = {
                 let manager = SEM_MANAGER.lock();
                 let highest = manager.sets.keys().next_back().copied().unwrap_or(0);
@@ -390,17 +639,32 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> AxResult<isi
                     .sum();
                 (highest, count, total)
             };
-            let info = Seminfo {
-                semmap: 0,
-                semmni: SEMMNI,
-                semmns: SEMMNS,
-                semmnu: 0,
-                semmsl: SEMMSL,
-                semopm: SEMOPM as i32,
-                semume: 0,
-                semusz: count,
-                semvmx: SEMVMX,
-                semaem: total,
+            let info = if cmd == SEM_INFO {
+                Seminfo {
+                    semmap: SEMMAP,
+                    semmni: SEMMNI,
+                    semmns: SEMMNS,
+                    semmnu: SEMMNU,
+                    semmsl: SEMMSL,
+                    semopm: SEMOPM as i32,
+                    semume: SEMUME,
+                    semusz: count,
+                    semvmx: SEMVMX,
+                    semaem: total,
+                }
+            } else {
+                Seminfo {
+                    semmap: SEMMAP,
+                    semmni: SEMMNI,
+                    semmns: SEMMNS,
+                    semmnu: SEMMNU,
+                    semmsl: SEMMSL,
+                    semopm: SEMOPM as i32,
+                    semume: SEMUME,
+                    semusz: SEMUSZ,
+                    semvmx: SEMVMX,
+                    semaem: SEMAEM,
+                }
             };
             *UserPtr::<Seminfo>::from(arg).get_as_mut()? = info;
             Ok(highest as isize)
@@ -408,18 +672,47 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> AxResult<isi
         GETVAL => {
             let manager = SEM_MANAGER.lock();
             let set = manager.sets.get(&semid).ok_or(AxError::InvalidInput)?;
-            if !has_ipc_permission(&set.ds.sem_perm, uid, gid, false) {
+            if !has_ipc_access(&set.ds.sem_perm, uid, gid, IPC_READ) {
                 return Err(AxError::from(LinuxError::EACCES));
             }
             let index = semnum as usize;
             let value = *set.values.get(index).ok_or(AxError::InvalidInput)?;
             Ok(value as isize)
         }
+        GETPID => {
+            let manager = SEM_MANAGER.lock();
+            let set = manager.sets.get(&semid).ok_or(AxError::InvalidInput)?;
+            if !has_ipc_access(&set.ds.sem_perm, uid, gid, IPC_READ) {
+                return Err(AxError::from(LinuxError::EACCES));
+            }
+            let value = *set
+                .sem_pids
+                .get(semnum as usize)
+                .ok_or(AxError::InvalidInput)?;
+            Ok(value as isize)
+        }
+        GETNCNT | GETZCNT => {
+            let manager = SEM_MANAGER.lock();
+            let set = manager.sets.get(&semid).ok_or(AxError::InvalidInput)?;
+            if !has_ipc_access(&set.ds.sem_perm, uid, gid, IPC_READ) {
+                return Err(AxError::from(LinuxError::EACCES));
+            }
+            let index = semnum as usize;
+            if index >= set.values.len() {
+                return Err(AxError::InvalidInput);
+            }
+            let kind = if cmd == GETNCNT {
+                WaitKind::Increase
+            } else {
+                WaitKind::Zero
+            };
+            Ok(set.waiters.count(index, kind) as isize)
+        }
         GETALL => {
             let values = {
                 let manager = SEM_MANAGER.lock();
                 let set = manager.sets.get(&semid).ok_or(AxError::InvalidInput)?;
-                if !has_ipc_permission(&set.ds.sem_perm, uid, gid, false) {
+                if !has_ipc_access(&set.ds.sem_perm, uid, gid, IPC_READ) {
                     return Err(AxError::from(LinuxError::EACCES));
                 }
                 set.values.clone()
@@ -434,41 +727,74 @@ pub fn sys_semctl(semid: i32, semnum: i32, cmd: i32, arg: usize) -> AxResult<isi
             }
             let waiters = {
                 let mut manager = SEM_MANAGER.lock();
-                let set = manager.sets.get_mut(&semid).ok_or(AxError::InvalidInput)?;
-                if !has_ipc_permission(&set.ds.sem_perm, uid, gid, true) {
+                let SemManager { sets, undo } = &mut *manager;
+                let set = sets.get_mut(&semid).ok_or(AxError::InvalidInput)?;
+                let index = usize::try_from(semnum)
+                    .ok()
+                    .filter(|&index| index < set.values.len())
+                    .ok_or(AxError::InvalidInput)?;
+                if !has_ipc_access(&set.ds.sem_perm, uid, gid, IPC_WRITE) {
                     return Err(AxError::from(LinuxError::EACCES));
                 }
-                let index = semnum as usize;
-                let slot = set.values.get_mut(index).ok_or(AxError::InvalidInput)?;
-                *slot = value as u16;
+                set.values[index] = value as u16;
+                set.sem_pids[index] = pid;
                 set.ds.sem_ctime = monotonic_time_nanos() as __kernel_time_t;
-                set.waiters.clone()
+                let waiters = set.waiters.clone();
+                reset_undo(undo, semid, Some(index));
+                waiters
             };
             waiters.wake();
             Ok(0)
         }
         SETALL => {
-            let manager = SEM_MANAGER.lock();
-            let set = manager.sets.get(&semid).ok_or(AxError::InvalidInput)?;
-            if !has_ipc_permission(&set.ds.sem_perm, uid, gid, true) {
-                return Err(AxError::from(LinuxError::EACCES));
-            }
-            let values: Vec<u16> = vm_load(arg as *const u16, set.values.len())?;
-            if values.iter().any(|&value| value as i32 > SEMVMX) {
-                return Err(AxError::from(LinuxError::ERANGE));
-            }
-            let waiters = set.waiters.clone();
-            drop(manager);
-            let mut manager = SEM_MANAGER.lock();
-            if let Some(set) = manager.sets.get_mut(&semid) {
+            let waiters = {
+                let mut manager = SEM_MANAGER.lock();
+                let SemManager { sets, undo } = &mut *manager;
+                let set = sets.get_mut(&semid).ok_or(AxError::InvalidInput)?;
+                if !has_ipc_access(&set.ds.sem_perm, uid, gid, IPC_WRITE) {
+                    return Err(AxError::from(LinuxError::EACCES));
+                }
+                let values: Vec<u16> = vm_load(arg as *const u16, set.values.len())?;
+                if values.iter().any(|&value| value as i32 > SEMVMX) {
+                    return Err(AxError::from(LinuxError::ERANGE));
+                }
                 set.values = values;
+                set.sem_pids.fill(pid);
                 set.ds.sem_ctime = monotonic_time_nanos() as __kernel_time_t;
-            }
+                let waiters = set.waiters.clone();
+                reset_undo(undo, semid, None);
+                waiters
+            };
             waiters.wake();
             Ok(0)
         }
-        _ => Err(AxError::Unsupported),
+        _ => Err(AxError::InvalidInput),
     }
+}
+
+pub fn format_sysvipc_sem() -> String {
+    let manager = SEM_MANAGER.lock();
+    let mut out = String::from(
+        "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
+    );
+    for (&semid, set) in &manager.sets {
+        let perm = &set.ds.sem_perm;
+        let _ = writeln!(
+            out,
+            "{:10} {:10}  {:4o} {:10} {:5} {:5} {:5} {:5} {:10} {:10}",
+            perm.key,
+            semid,
+            perm.mode,
+            set.values.len(),
+            perm.uid,
+            perm.gid,
+            perm.cuid,
+            perm.cgid,
+            (set.ds.sem_otime / 1_000_000_000) as u64,
+            (set.ds.sem_ctime / 1_000_000_000) as u64,
+        );
+    }
+    out
 }
 
 pub fn clear_proc_sem(pid: Pid) {
@@ -489,6 +815,7 @@ pub fn clear_proc_sem(pid: Pid) {
                     let next = (*value as i32 + adjustment).clamp(0, SEMVMX) as u16;
                     if next != *value {
                         *value = next;
+                        set.sem_pids[semnum as usize] = pid;
                         changed = true;
                     }
                 }
