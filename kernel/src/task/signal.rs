@@ -1,8 +1,10 @@
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use axerrno::{AxError, AxResult};
 use axhal::uspace::UserContext;
 use axtask::{TaskInner, current};
+use linux_raw_sys::general::CAP_KILL;
 use starry_process::Pid;
 use starry_signal::{
     DefaultSignalAction, SignalDisposition, SignalInfo, SignalOSAction, SignalSet, Signo,
@@ -128,6 +130,41 @@ pub(super) fn send_signal_thread_inner(task: &TaskInner, thr: &Thread, sig: Sign
     }
 }
 
+fn check_user_signal_permission(
+    target: &Arc<ProcessData>,
+    sig: Option<&SignalInfo>,
+) -> AxResult<()> {
+    let curr = current();
+    let caller = &curr.as_thread().proc_data;
+    if Arc::ptr_eq(caller, target) {
+        return Ok(());
+    }
+
+    let caller_creds = caller.credentials();
+    let target_creds = target.credentials();
+    if caller_creds.real_uid == target_creds.real_uid
+        || caller_creds.real_uid == target_creds.saved_uid
+        || caller_creds.effective_uid == target_creds.real_uid
+        || caller_creds.effective_uid == target_creds.saved_uid
+    {
+        return Ok(());
+    }
+
+    if let Some(sig) = sig
+        && sig.signo() == Signo::SIGCONT
+        && caller.proc.group().session().sid() == target.proc.group().session().sid()
+    {
+        return Ok(());
+    }
+
+    let caps = caller.capabilities();
+    if caller_creds.effective_uid == 0 && caps.effective[0] & (1 << CAP_KILL) != 0 {
+        return Ok(());
+    }
+
+    Err(AxError::OperationNotPermitted)
+}
+
 /// Sends a signal to a thread.
 pub fn send_signal_to_thread(tgid: Option<Pid>, tid: Pid, sig: Option<SignalInfo>) -> AxResult<()> {
     send_signal_to_thread_with_policy(tgid, tid, sig, false)
@@ -155,6 +192,9 @@ fn send_signal_to_thread_with_policy(
         return Err(AxError::NoSuchProcess);
     }
 
+    if protect_init {
+        check_user_signal_permission(&thread.proc_data, sig.as_ref())?;
+    }
     if let Some(sig) = sig {
         if protect_init && should_ignore_init_signal(&thread.proc_data, &sig) {
             return Ok(());
@@ -184,6 +224,9 @@ fn send_signal_to_process_with_policy(
 ) -> AxResult<()> {
     let proc_data = get_process_data(pid)?;
 
+    if protect_init {
+        check_user_signal_permission(&proc_data, sig.as_ref())?;
+    }
     if let Some(sig) = sig {
         if protect_init && should_ignore_init_signal(&proc_data, &sig) {
             return Ok(());
