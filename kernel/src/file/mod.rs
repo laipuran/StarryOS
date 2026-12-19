@@ -25,7 +25,9 @@ use linux_raw_sys::general::{RLIMIT_NOFILE, stat, statx, statx_timestamp};
 use spin::RwLock;
 
 pub use self::{
-    fs::{Directory, File, resolve_at, resolve_at_with_check, with_fs, with_fs_at},
+    fs::{
+        Directory, File, ResolveAtResult, resolve_at, resolve_at_with_check, with_fs, with_fs_at,
+    },
     net::Socket,
     pidfd::PidFd,
     pipe::Pipe,

@@ -57,6 +57,11 @@ bitflags! {
     }
 }
 
+/// Create an extended attribute only if it does not already exist.
+pub const XATTR_CREATE: u32 = 1;
+/// Replace an extended attribute only if it already exists.
+pub const XATTR_REPLACE: u32 = 2;
+
 /// Filesystem node operationss
 #[allow(clippy::len_without_is_empty)]
 pub trait NodeOps: Send + Sync + 'static {
@@ -86,6 +91,26 @@ pub trait NodeOps: Send + Sync + 'static {
     /// Returns the flags of the node.
     fn flags(&self) -> NodeFlags {
         NodeFlags::empty()
+    }
+
+    /// Gets an extended attribute value.
+    fn get_xattr(&self, _name: &str) -> VfsResult<Vec<u8>> {
+        Err(VfsError::from(axerrno::LinuxError::EOPNOTSUPP))
+    }
+
+    /// Lists extended attribute names.
+    fn list_xattrs(&self) -> VfsResult<Vec<String>> {
+        Err(VfsError::from(axerrno::LinuxError::EOPNOTSUPP))
+    }
+
+    /// Sets an extended attribute value.
+    fn set_xattr(&self, _name: &str, _value: &[u8], _flags: u32) -> VfsResult<()> {
+        Err(VfsError::from(axerrno::LinuxError::EOPNOTSUPP))
+    }
+
+    /// Removes an extended attribute.
+    fn remove_xattr(&self, _name: &str) -> VfsResult<()> {
+        Err(VfsError::from(axerrno::LinuxError::EOPNOTSUPP))
     }
 }
 
@@ -262,6 +287,22 @@ impl DirEntry {
             metadata.node_type = self.0.node_type;
             metadata
         })
+    }
+
+    pub fn get_xattr(&self, name: &str) -> VfsResult<Vec<u8>> {
+        self.0.node.get_xattr(name)
+    }
+
+    pub fn list_xattrs(&self) -> VfsResult<Vec<String>> {
+        self.0.node.list_xattrs()
+    }
+
+    pub fn set_xattr(&self, name: &str, value: &[u8], flags: u32) -> VfsResult<()> {
+        self.0.node.set_xattr(name, value, flags)
+    }
+
+    pub fn remove_xattr(&self, name: &str) -> VfsResult<()> {
+        self.0.node.remove_xattr(name)
     }
 
     pub fn downcast<T: NodeOps>(&self) -> VfsResult<Arc<T>> {

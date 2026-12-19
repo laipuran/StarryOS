@@ -1,6 +1,6 @@
 mod tree;
 
-use alloc::{string::String, sync::Arc, vec};
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use core::{iter, task::Context};
 
 use axpoll::{IoEvents, Pollable};
@@ -90,6 +90,28 @@ impl Location {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         self.entry.update_metadata(update)
+    }
+
+    pub fn get_xattr(&self, name: &str) -> VfsResult<Vec<u8>> {
+        self.entry.get_xattr(name)
+    }
+
+    pub fn list_xattrs(&self) -> VfsResult<Vec<String>> {
+        self.entry.list_xattrs()
+    }
+
+    pub fn set_xattr(&self, name: &str, value: &[u8], flags: u32) -> VfsResult<()> {
+        if self.is_read_only() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        self.entry.set_xattr(name, value, flags)
+    }
+
+    pub fn remove_xattr(&self, name: &str) -> VfsResult<()> {
+        if self.is_read_only() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        self.entry.remove_xattr(name)
     }
 
     pub fn is_root(&self) -> bool {
