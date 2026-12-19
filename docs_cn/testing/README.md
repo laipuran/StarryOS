@@ -240,8 +240,11 @@ RV 和 LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP
 
 ### LTP 验证入口
 
+竞赛清单核验与无过滤完整回归分别记录。前者检查实际嵌入的 `runner/contest.txt`、清单内断言和后续测试组；后者覆盖公开盘默认调度。两项都要求时，分别保留运行证据。
+
 | 入口 | 验证范围 |
 |---|---|
+| 宿主机 `just xtest contest compare`（[计划与参数](#索引与历史查询)） | 使用 `LTP_PROFILE=contest` 串行对照 RV、LA 的基线与目标清单，核对 `contest-report.json` |
 | 宿主机 `just test-full rv` 或 `just test-full la` | 直接调用 `xtest full`，在固定容器执行无过滤流程并检查 [Runner](ltp-runner-design.md) 执行完整性 |
 | 容器内无过滤 `just test rv` 或 `just test la` | 运行完整默认调度，手工核对串口与产物 |
 | `just test` 的 `ltp:` 过滤和 `just test-shards` 的 LTP 分片（含 `ltp-batch:`） | 直接运行选中程序，绕过默认 Runner 的限时和清组流程 |
@@ -312,7 +315,13 @@ TEST_RESUME_FROM=/tmp/opencode/starryos-shards/<run-id>/results.csv just test-sh
 
 恢复时已结束的普通脚本分片不重跑；资源保护、中断及未运行的分片会重新排队，普通脚本超时仍保留为超时结果。LTP 只恢复尚未启动的 case，未开始的批次仍按原批大小运行。恢复结果写入新的运行目录，原日志和清单保留。选择器 `ltp:musl:open10` 仍可单独运行一个 LTP 文件。分片进程退出状态不代表内部断言全部通过，需结合日志中的测试输出判读。
 
-复测对宿主调度敏感的时间阈值时，可用 `TEST_CPU_AFFINITY` 将分片运行器和 QEMU 绑到容器允许的单个逻辑 CPU。该选项要求并发数为 1，默认不绑核，也不改变虚拟机的 `SMP`、内核的 tick 或测试阈值。
+### 计时隔离与性能回归
+
+不同 worktree 共享宿主资源。功能验证在端口隔离、内存充足时可并行。复现 Runner 超时、停组或时间阈值失败时，优先独占逻辑核，避开同一物理核的 SMT 争用；无法隔离时，将重负载 QEMU 任务串行安排，记录宿主负载和并发情况。`contest compare` 的独占租约只协调使用同一资源目录的任务。
+
+性能回归使用相同测试盘、虚拟机配置、宿主负载和用例顺序，多轮对比基线与候选。报告指标单位、中位数、范围及异常轮次，注明可能影响结论的调度干扰。
+
+分片复测可用 `TEST_CPU_AFFINITY` 将分片运行器和 QEMU 绑到容器允许的单个逻辑 CPU。该选项仅适用于 `scan`/`resume`，要求并发数为 1，默认不绑核，也不改变虚拟机的 `SMP`、内核的 tick 或测试阈值。
 
 ```sh
 TEST_CPU_AFFINITY=0 just test-shards la 1 ltp:clock_nanosleep02 ltp:nanosleep01
