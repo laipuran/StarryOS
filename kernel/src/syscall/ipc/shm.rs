@@ -11,8 +11,9 @@ use linux_raw_sys::{ctypes::c_ulong, general::*};
 use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use starry_process::Pid;
 
-use super::{IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT, IpcPerm, next_ipc_id};
+use super::{IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT, IpcPerm, has_ipc_permission, next_ipc_id};
 use crate::{
+    config::SHMLBA,
     mm::{Backend, SharedPages, UserPtr, nullable},
     task::AsThread,
 };
@@ -56,14 +57,21 @@ pub struct ShmidDs {
 }
 
 impl ShmidDs {
-    fn new(key: i32, size: usize, mode: __kernel_mode_t, pid: __kernel_pid_t) -> Self {
+    fn new(
+        key: i32,
+        size: usize,
+        mode: __kernel_mode_t,
+        pid: __kernel_pid_t,
+        uid: __kernel_uid_t,
+        gid: __kernel_gid_t,
+    ) -> Self {
         Self {
             shm_perm: IpcPerm {
                 key,
-                uid: 0,
-                gid: 0,
-                cuid: 0,
-                cgid: 0,
+                uid,
+                gid,
+                cuid: uid,
+                cgid: gid,
                 mode,
                 seq: 0,
                 pad: 0,
@@ -103,7 +111,17 @@ pub struct ShmInner {
 
 impl ShmInner {
     /// Creates a new [`ShmInner`].
-    pub fn new(key: i32, shmid: i32, size: usize, mapping_flags: MappingFlags, pid: Pid) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        key: i32,
+        shmid: i32,
+        size: usize,
+        mode: __kernel_mode_t,
+        mapping_flags: MappingFlags,
+        pid: Pid,
+        uid: __kernel_uid_t,
+        gid: __kernel_gid_t,
+    ) -> Self {
         ShmInner {
             shmid,
             page_num: memory_addr::align_up_4k(size) / PAGE_SIZE_4K,
@@ -111,12 +129,7 @@ impl ShmInner {
             phys_pages: None,
             rmid: false,
             mapping_flags,
-            shmid_ds: ShmidDs::new(
-                key,
-                size,
-                mapping_flags.bits() as __kernel_mode_t,
-                pid as __kernel_pid_t,
-            ),
+            shmid_ds: ShmidDs::new(key, size, mode, pid as __kernel_pid_t, uid, gid),
         }
     }
 
@@ -128,8 +141,7 @@ impl ShmInner {
         mapping_flags: MappingFlags,
         pid: Pid,
     ) -> AxResult<isize> {
-        if size as __kernel_size_t != self.shmid_ds.shm_segsz
-            || mapping_flags.bits() as __kernel_mode_t != self.shmid_ds.shm_perm.mode
+        if size as __kernel_size_t != self.shmid_ds.shm_segsz || mapping_flags != self.mapping_flags
         {
             return Err(AxError::InvalidInput);
         }
@@ -378,7 +390,10 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> AxResult<isize> {
         mapping_flags.insert(MappingFlags::EXECUTE);
     }
 
-    let cur_pid = current().as_thread().proc_data.proc.pid();
+    let curr = current();
+    let cur_pid = curr.as_thread().proc_data.proc.pid();
+    let credentials = curr.as_thread().proc_data.credentials();
+    let mode = (shmflg & 0o777) as __kernel_mode_t;
     let mut shm_manager = SHM_MANAGER.lock();
 
     if key != IPC_PRIVATE {
@@ -398,8 +413,11 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> AxResult<isize> {
         key,
         shmid,
         size,
+        mode,
         mapping_flags,
         cur_pid,
+        credentials.effective_uid as __kernel_uid_t,
+        credentials.effective_gid as __kernel_gid_t,
     )));
     shm_manager.insert_key_shmid(key, shmid);
     shm_manager.insert_shmid_inner(shmid, shm_inner);
@@ -408,14 +426,50 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> AxResult<isize> {
 }
 
 pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> AxResult<isize> {
+    let shm_flg = ShmAtFlags::from_bits_truncate(shmflg);
+    let mut requested_addr = addr;
+    if requested_addr != 0 {
+        if requested_addr & (SHMLBA - 1) != 0 {
+            if shm_flg.contains(ShmAtFlags::SHM_RND) {
+                requested_addr &= !(SHMLBA - 1);
+                if requested_addr == 0 && shm_flg.contains(ShmAtFlags::SHM_REMAP) {
+                    return Err(AxError::InvalidInput);
+                }
+            } else {
+                return Err(AxError::InvalidInput);
+            }
+        }
+    } else if shm_flg.contains(ShmAtFlags::SHM_REMAP) {
+        return Err(AxError::InvalidInput);
+    }
+
     let shm_inner = {
         let shm_manager = SHM_MANAGER.lock();
         shm_manager
             .get_inner_by_shmid(shmid)
             .ok_or(AxError::InvalidInput)?
     };
+    let curr = current();
+    let proc_data = &curr.as_thread().proc_data;
+    let credentials = proc_data.credentials();
     let (mut mapping_flags, length, phys_pages) = {
         let mut shm_inner = shm_inner.lock();
+        let can_read = has_ipc_permission(
+            &shm_inner.shmid_ds.shm_perm,
+            credentials.effective_uid,
+            credentials.effective_gid,
+            false,
+        );
+        let can_write = shm_flg.contains(ShmAtFlags::SHM_RDONLY)
+            || has_ipc_permission(
+                &shm_inner.shmid_ds.shm_perm,
+                credentials.effective_uid,
+                credentials.effective_gid,
+                true,
+            );
+        if !can_read || !can_write {
+            return Err(AxError::PermissionDenied);
+        }
         let mapping_flags = shm_inner.mapping_flags;
         let length = shm_inner.page_num * PAGE_SIZE_4K;
         let phys_pages = match shm_inner.phys_pages.clone() {
@@ -428,37 +482,51 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> AxResult<isize> {
         };
         (mapping_flags, length, phys_pages)
     };
-    let shm_flg = ShmAtFlags::from_bits_truncate(shmflg);
 
     if shm_flg.contains(ShmAtFlags::SHM_RDONLY) {
         mapping_flags.remove(MappingFlags::WRITE);
     }
 
-    // TODO: solve shmflg: SHM_RND and SHM_REMAP
-
-    let curr = current();
-    let proc_data = &curr.as_thread().proc_data;
     let pid = proc_data.proc.pid();
     let mut aspace = proc_data.aspace.lock();
 
-    let start_aligned = memory_addr::align_down_4k(addr);
-    // Allocate a distinct virtual address range for each attachment.
-    let start_addr = aspace
-        .find_free_area(
-            VirtAddr::from(start_aligned),
-            length,
-            VirtAddrRange::new(aspace.base(), aspace.end()),
-            PAGE_SIZE_4K,
-        )
-        .or_else(|| {
-            aspace.find_free_area(
-                aspace.base(),
-                length,
-                VirtAddrRange::new(aspace.base(), aspace.end()),
-                PAGE_SIZE_4K,
-            )
-        })
-        .ok_or(AxError::NoMemory)?;
+    let start_addr = if requested_addr != 0 {
+        let start = VirtAddr::from(requested_addr);
+        let end = requested_addr
+            .checked_add(length)
+            .map(VirtAddr::from)
+            .ok_or(AxError::InvalidInput)?;
+        if !aspace.contains_range(start, length) {
+            return Err(AxError::NoMemory);
+        }
+        if shm_flg.contains(ShmAtFlags::SHM_REMAP) {
+            // SHM_REMAP takes over the existing mapping at the fixed address.
+            aspace.unmap(start, length)?;
+        } else {
+            let limit = VirtAddrRange::new(start, end);
+            if aspace.find_free_area(start, length, limit, PAGE_SIZE_4K) != Some(start) {
+                return Err(AxError::InvalidInput);
+            }
+        }
+        start
+    } else {
+        // Allocate a distinct virtual address range for each attachment.
+        let limit = VirtAddrRange::new(aspace.base(), aspace.end());
+        let mut hint = (aspace.base().as_usize() + SHMLBA - 1) & !(SHMLBA - 1);
+        loop {
+            let start = aspace
+                .find_free_area(VirtAddr::from(hint), length, limit, PAGE_SIZE_4K)
+                .ok_or(AxError::NoMemory)?;
+            let start_addr = start.as_usize();
+            if start_addr & (SHMLBA - 1) == 0 {
+                break start;
+            }
+            hint = start_addr
+                .checked_add(SHMLBA - 1)
+                .map(|addr| addr & !(SHMLBA - 1))
+                .ok_or(AxError::NoMemory)?;
+        }
+    };
     let end_addr = VirtAddr::from(start_addr.as_usize() + length);
     let va_range = VirtAddrRange::new(start_addr, end_addr);
 
