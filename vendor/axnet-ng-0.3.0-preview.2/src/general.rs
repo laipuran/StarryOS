@@ -19,6 +19,8 @@ pub(crate) struct GeneralOptions {
     nonblock: AtomicBool,
     /// Whether the socket should reuse the address.
     reuse_address: AtomicBool,
+    /// Whether out-of-band data is received inline.
+    oob_inline: AtomicBool,
 
     send_timeout_nanos: AtomicU64,
     recv_timeout_nanos: AtomicU64,
@@ -35,6 +37,7 @@ impl GeneralOptions {
         Self {
             nonblock: AtomicBool::new(false),
             reuse_address: AtomicBool::new(false),
+            oob_inline: AtomicBool::new(false),
 
             send_timeout_nanos: AtomicU64::new(0),
             recv_timeout_nanos: AtomicU64::new(0),
@@ -109,6 +112,9 @@ impl Configurable for GeneralOptions {
             O::ReuseAddress(reuse) => {
                 **reuse = self.reuse_address();
             }
+            O::OobInline(oob_inline) => {
+                **oob_inline = self.oob_inline.load(Ordering::Relaxed);
+            }
             O::SendTimeout(timeout) => {
                 **timeout = Duration::from_nanos(self.send_timeout_nanos.load(Ordering::Relaxed));
             }
@@ -130,6 +136,9 @@ impl Configurable for GeneralOptions {
             O::ReuseAddress(reuse) => {
                 self.reuse_address.store(*reuse, Ordering::Relaxed);
             }
+            O::OobInline(oob_inline) => {
+                self.oob_inline.store(*oob_inline, Ordering::Relaxed);
+            }
             O::SendTimeout(timeout) => {
                 self.send_timeout_nanos
                     .store(timeout.as_nanos() as u64, Ordering::Relaxed);
@@ -138,7 +147,7 @@ impl Configurable for GeneralOptions {
                 self.recv_timeout_nanos
                     .store(timeout.as_nanos() as u64, Ordering::Relaxed);
             }
-            O::SendBuffer(_) | O::ReceiveBuffer(_) => {
+            O::SendBuffer(_) | O::SendBufferForce(_) | O::ReceiveBuffer(_) => {
                 // TODO(mivik): implement buffer size options
             }
             _ => return Ok(false),
