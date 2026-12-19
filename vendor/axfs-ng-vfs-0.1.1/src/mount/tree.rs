@@ -315,10 +315,23 @@ impl Location {
         if let Some(target_group) = target_group {
             let mut groups = HashMap::new();
             groups.insert(target_group, prop.group.unwrap());
+            let mut peers = Vec::new();
             for (peer, group) in self.mountpoint.peers_and_slaves() {
                 if !peer.root.is_ancestor_of(&self.entry)? {
                     continue;
                 }
+                peers.push((peer, group));
+            }
+            // Allocate new peer-group IDs before constructing any propagated
+            // mount so shared slaves can resolve their master regardless of
+            // mount traversal order.
+            for (peer, _) in &peers {
+                let peer_prop = *peer.propagation.lock();
+                if let Some(group) = peer_prop.group {
+                    groups.entry(group).or_insert_with(next_id);
+                }
+            }
+            for (peer, group) in peers {
                 let peer_prop = *peer.propagation.lock();
                 let prop = if group == target_group && peer_prop.group.is_some() {
                     prop
