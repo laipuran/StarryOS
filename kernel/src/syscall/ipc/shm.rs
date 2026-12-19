@@ -1,10 +1,7 @@
 use alloc::{collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
 
 use axerrno::{AxError, AxResult};
-use axhal::{
-    paging::{MappingFlags, PageSize},
-    time::monotonic_time_nanos,
-};
+use axhal::paging::{MappingFlags, PageSize};
 use axsync::Mutex;
 use axtask::current;
 use linux_raw_sys::{ctypes::c_ulong, general::*};
@@ -19,6 +16,7 @@ use crate::{
     config::SHMLBA,
     mm::{Backend, SharedPages, UserPtr, nullable},
     task::AsThread,
+    time::realtime,
 };
 
 bitflags::bitflags! {
@@ -84,7 +82,7 @@ impl ShmidDs {
             shm_segsz: size as __kernel_size_t,
             shm_atime: 0,
             shm_dtime: 0,
-            shm_ctime: 0,
+            shm_ctime: realtime().as_secs() as __kernel_time_t,
             shm_cpid: pid,
             shm_lpid: pid,
             shm_nattch: 0,
@@ -187,7 +185,7 @@ impl ShmInner {
             .insert(va_range.start, va_range);
         self.shmid_ds.shm_nattch += 1;
         self.shmid_ds.shm_lpid = pid as __kernel_pid_t;
-        self.shmid_ds.shm_atime = monotonic_time_nanos() as __kernel_time_t;
+        self.shmid_ds.shm_atime = realtime().as_secs() as __kernel_time_t;
     }
 
     /// Called by sys_shmdt
@@ -199,7 +197,7 @@ impl ShmInner {
         }
         self.shmid_ds.shm_nattch -= 1;
         self.shmid_ds.shm_lpid = pid as __kernel_pid_t;
-        self.shmid_ds.shm_dtime = monotonic_time_nanos() as __kernel_time_t;
+        self.shmid_ds.shm_dtime = realtime().as_secs() as __kernel_time_t;
     }
 }
 
@@ -600,17 +598,21 @@ pub fn sys_shmctl(shmid: i32, cmd: u32, buf: UserPtr<ShmidDs>) -> AxResult<isize
     let cmd = cmd as i32;
     if cmd == IPC_SET {
         shm_inner.shmid_ds = *buf.get_as_mut()?;
+        shm_inner.shmid_ds.shm_ctime = realtime().as_secs() as __kernel_time_t;
     } else if cmd == IPC_STAT {
         if let Some(shmid_ds) = nullable!(buf.get_as_mut())? {
             *shmid_ds = shm_inner.shmid_ds;
         }
     } else if cmd == IPC_RMID {
         shm_inner.rmid = true;
+        if shm_inner.attach_count() == 0 {
+            drop(shm_inner);
+            SHM_MANAGER.lock().remove_shmid(shmid);
+        }
     } else {
         return Err(AxError::InvalidInput);
     }
 
-    shm_inner.shmid_ds.shm_ctime = monotonic_time_nanos() as __kernel_time_t;
     Ok(0)
 }
 
