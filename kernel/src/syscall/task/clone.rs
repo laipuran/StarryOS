@@ -120,13 +120,8 @@ impl Drop for PidGuard {
 
 impl CloneArgs {
     fn validate(&self) -> AxResult<()> {
-        let Self {
-            flags, exit_signal, ..
-        } = self;
+        let Self { flags, .. } = self;
 
-        if *exit_signal > 0 && flags.intersects(CloneFlags::THREAD | CloneFlags::PARENT) {
-            return Err(AxError::InvalidInput);
-        }
         if flags.contains(CloneFlags::THREAD)
             && !flags.contains(CloneFlags::VM | CloneFlags::SIGHAND)
         {
