@@ -348,6 +348,60 @@ impl SimpleDirOps for ThreadDir {
     }
 }
 
+fn find_zombie_process(pid: u32) -> Option<Arc<Process>> {
+    let mut pending = vec![starry_process::init_proc()];
+    while let Some(process) = pending.pop() {
+        if process.pid() == pid && process.is_zombie() && !process.is_reaped() {
+            return Some(process);
+        }
+        pending.extend(process.children());
+    }
+    None
+}
+
+struct ZombieProcDir {
+    fs: Arc<SimpleFs>,
+    process: Arc<Process>,
+}
+
+impl SimpleDirOps for ZombieProcDir {
+    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+        Box::new(["stat", "status"].into_iter().map(Cow::Borrowed))
+    }
+
+    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
+        let process = self.process.clone();
+        match name {
+            "stat" => Ok(SimpleFile::new_regular(self.fs.clone(), move || {
+                let pid = process.pid();
+                let ppid = process.parent().map_or(0, |parent| parent.pid());
+                let group = process.group();
+                Ok(format!(
+                    "{pid} (zombie) Z {ppid} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 \
+                     0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {}\n",
+                    group.pgid(),
+                    group.session().sid(),
+                    process.exit_code(),
+                ))
+            })
+            .into()),
+            "status" => Ok(SimpleFile::new_regular(self.fs.clone(), move || {
+                Ok(format!(
+                    "Name:\tzombie\nState:\tZ (zombie)\nPid:\t{}\nTgid:\t{}\n",
+                    process.pid(),
+                    process.pid(),
+                ))
+            })
+            .into()),
+            _ => Err(VfsError::NotFound),
+        }
+    }
+
+    fn is_cacheable(&self) -> bool {
+        false
+    }
+}
+
 /// Handles /proc/[pid] & /proc/self
 struct ProcFsHandler(Arc<SimpleFs>);
 
@@ -369,11 +423,24 @@ impl SimpleDirOps for ProcFsHandler {
             current().clone()
         } else {
             let tid = name.parse::<u32>().map_err(|_| VfsError::NotFound)?;
-            let task = get_task(tid).map_err(|_| VfsError::NotFound)?;
-            if task.as_thread().proc_data.proc.is_reaped() {
-                return Err(VfsError::NotFound);
+            match get_task(tid) {
+                Ok(task) => {
+                    if task.as_thread().proc_data.proc.is_reaped() {
+                        return Err(VfsError::NotFound);
+                    }
+                    task
+                }
+                Err(_) => {
+                    let process = find_zombie_process(tid).ok_or(VfsError::NotFound)?;
+                    return Ok(NodeOpsMux::Dir(SimpleDir::new_maker(
+                        self.0.clone(),
+                        Arc::new(ZombieProcDir {
+                            fs: self.0.clone(),
+                            process,
+                        }),
+                    )));
+                }
             }
-            task
         };
         let node = NodeOpsMux::Dir(SimpleDir::new_maker(
             self.0.clone(),
@@ -446,6 +513,15 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             }),
         );
     }
+
+    root.add("sysvipc", {
+        let mut sysvipc = DirMapping::new();
+        sysvipc.add(
+            "sem",
+            SimpleFile::new_regular(fs.clone(), || Ok(crate::syscall::format_sysvipc_sem())),
+        );
+        SimpleDir::new_maker(fs.clone(), Arc::new(sysvipc))
+    });
 
     root.add("sys", {
         let mut sys = DirMapping::new();
