@@ -19,7 +19,7 @@ use starry_vm::{VmMutPtr, VmPtr};
 use syscalls::Sysno;
 
 use crate::{
-    file::{File, FileLike, Pipe, get_file_like},
+    file::{Directory, File, FileLike, Pipe, get_file_like},
     mm::{IoVec, IoVectorBuf, PwritevIoVectorBuf, UserConstPtr, VmBytes, VmBytesMut},
 };
 
@@ -51,6 +51,16 @@ impl Pollable for DummyFd {
     }
 
     fn register(&self, _context: &mut Context<'_>, _events: IoEvents) {}
+}
+
+fn get_positional_file(fd: c_int) -> AxResult<Arc<File>> {
+    get_file_like(fd)?.downcast_arc().map_err(|any| {
+        if any.is::<Directory>() {
+            AxError::IsADirectory
+        } else {
+            AxError::from(LinuxError::ESPIPE)
+        }
+    })
 }
 
 pub(crate) fn should_fallback_to_qemu() -> bool {
@@ -314,7 +324,7 @@ pub fn sys_fadvise64(
 }
 
 pub fn sys_pread64(fd: c_int, buf: *mut u8, len: usize, offset: __kernel_off_t) -> AxResult<isize> {
-    let f = File::from_fd(fd)?;
+    let f = get_positional_file(fd)?;
     if offset < 0 {
         return Err(AxError::InvalidInput);
     }
@@ -331,7 +341,10 @@ pub fn sys_pwrite64(
     if len == 0 {
         return Ok(0);
     }
-    let f = File::from_fd(fd)?;
+    let f = get_positional_file(fd)?;
+    if offset < 0 {
+        return Err(AxError::InvalidInput);
+    }
     let write = f.inner().write_at(VmBytes::new(buf, len), offset as _)?;
     Ok(write as _)
 }
@@ -362,7 +375,7 @@ pub fn sys_preadv2(
     _flags: u32,
 ) -> AxResult<isize> {
     debug!("sys_preadv2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {_flags}");
-    let f = File::from_fd(fd)?;
+    let f = get_positional_file(fd)?;
     f.inner()
         .read_at(IoVectorBuf::new(iov, iovcnt)?.into_io(), offset as _)
         .map(|n| n as _)
@@ -376,7 +389,7 @@ pub fn sys_pwritev2(
     _flags: u32,
 ) -> AxResult<isize> {
     debug!("sys_pwritev2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {_flags}");
-    let f = File::from_fd(fd)?;
+    let f = get_positional_file(fd)?;
     if offset < 0 {
         return Err(AxError::InvalidInput);
     }
