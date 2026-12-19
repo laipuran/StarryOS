@@ -190,7 +190,8 @@ pub fn load(dir: &Path) -> Result<Run> {
 }
 
 fn parse_log(run: &mut Run, arch: &str, log: &str, expected: &Expected, raw: &[u8]) {
-    let (mut attempts, errors) = ltp::parse(raw, arch, log, expected, &run.mode);
+    let (mut attempts, errors, test_diagnostics) =
+        ltp::parse_classified(raw, arch, log, expected, &run.mode);
     if !ltp::session_cleanup_supported(&run.manifest) {
         for attempt in &mut attempts {
             attempt.cleaned = attempt.cleaned.filter(|ok| !ok);
@@ -198,6 +199,7 @@ fn parse_log(run: &mut Run, arch: &str, log: &str, expected: &Expected, raw: &[u
     }
     run.attempts.extend(attempts);
     run.errors.extend(errors);
+    run.test_diagnostics.extend(test_diagnostics);
 }
 
 fn single(run: &mut Run, inputs: &Value) -> Result<()> {

@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     env,
     fs::{self, File},
-    io::Write,
+    io::{self, Write},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
@@ -16,10 +16,54 @@ use serde_json::{Value, json};
 
 use crate::{
     campaign::publish,
-    lifecycle::{self, signals},
+    lifecycle::{
+        self, ChildReaders, Heartbeat, PROCESS_LOG, run_logged, signals, spawn_logged_child,
+    },
+    output::{self, ExitClass, ExitStatus},
+    presentation,
     resources::{self, MemorySource, PortRequest, ResourceError, SystemMemory, VmLease, VmRequest},
     shard_plan::{self, ImageListing, Shard},
 };
+
+fn append_process_marker(out: &Path, label: &str) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out.join(PROCESS_LOG))
+        .with_context(|| format!("opening process log in {}", out.display()))?;
+    writeln!(file, "== {label} ==")?;
+    Ok(())
+}
+
+fn log_captured_process(
+    out: &Path,
+    label: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+    verbose: bool,
+) -> Result<()> {
+    append_process_marker(out, label)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out.join(PROCESS_LOG))?;
+    for bytes in [stdout, stderr] {
+        if bytes.is_empty() {
+            continue;
+        }
+        file.write_all(bytes)?;
+        if !bytes.ends_with(b"\n") {
+            file.write_all(b"\n")?;
+        }
+    }
+    if verbose {
+        let mut terminal = io::stderr().lock();
+        terminal.write_all(stdout)?;
+        terminal.write_all(stderr)?;
+        terminal.flush()?;
+    }
+    Ok(())
+}
 
 static NEXT_READY_MARKER: AtomicU64 = AtomicU64::new(0);
 
@@ -32,6 +76,345 @@ fn add_ready_wrapper(cmd: &mut Command, container_ready: &Path, args: &[&str]) {
     cmd.args(["bash", "-c", READY_WRAPPER, "sh"])
         .arg(container_ready)
         .args(args);
+}
+
+#[derive(Clone)]
+struct ScanOutcome {
+    mode: &'static str,
+    evidence: PathBuf,
+    run_id: Option<String>,
+    plan_id: Option<String>,
+    resumed_from: Option<String>,
+    source_results_csv: Option<PathBuf>,
+    requests: Vec<Shard>,
+    exit: ExitStatus,
+    errors: Vec<String>,
+    no_unfinished_shards: bool,
+}
+
+fn interrupted_status(signal: i32) -> ExitStatus {
+    ExitStatus::cancelled(128 + signal as u8)
+}
+
+fn dispatch_exit_status(
+    signal: i32,
+    abort: Option<&'static str>,
+    launch_failed: bool,
+    shard_failed: bool,
+) -> ExitStatus {
+    if signal != 0 {
+        return interrupted_status(signal);
+    }
+    if abort == Some("interrupted") {
+        return ExitStatus::cancelled(1);
+    }
+    if abort.is_some() {
+        return ExitStatus::infrastructure(2);
+    }
+    if launch_failed {
+        return ExitStatus::infrastructure(1);
+    }
+    if shard_failed {
+        return ExitStatus::new(ExitClass::ShardFailure, 1);
+    }
+    ExitStatus::SUCCESS
+}
+
+fn apply_finish_failure(exit: ExitStatus, failed: bool) -> ExitStatus {
+    if !failed {
+        return exit;
+    }
+    let code = if exit.code == 0 { 2 } else { exit.code };
+    ExitStatus::new(exit.class.combine(ExitClass::InfrastructureFailure), code)
+}
+
+fn shard_request_json(shard: &Shard) -> Value {
+    json!({
+        "arch": shard.arch,
+        "selector": shard.selector,
+        "log": shard.log.display().to_string(),
+        "recovery_of": shard.recovery_of,
+    })
+}
+
+fn parse_shard_results(out: &Path, errors: &mut Vec<String>) -> Vec<Value> {
+    let path = out.join("results.csv");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            errors.push(format!(
+                "cannot read results.csv at {}: {error}",
+                path.display()
+            ));
+            return Vec::new();
+        }
+    };
+    let rows = match crate::import::csv_rows(&text) {
+        Ok(rows) => rows,
+        Err(error) => {
+            errors.push(format!(
+                "invalid results.csv at {}: {error}",
+                path.display()
+            ));
+            return Vec::new();
+        }
+    };
+    let mut iter = rows.into_iter();
+    let Some(header) = iter.next() else {
+        errors.push(format!("empty results.csv: {}", path.display()));
+        return Vec::new();
+    };
+    let mut columns = BTreeMap::<&str, usize>::new();
+    for (index, name) in header.iter().enumerate() {
+        if columns.insert(name.as_str(), index).is_some() {
+            errors.push(format!("duplicate results CSV column: {name}"));
+        }
+    }
+    for name in [
+        "arch",
+        "selector",
+        "status",
+        "return_code",
+        "log",
+        "recovery_of",
+        "ltp_outcomes",
+        "ltp_errors",
+    ] {
+        if !columns.contains_key(name) {
+            errors.push(format!("results.csv missing column: {name}"));
+            return Vec::new();
+        }
+    }
+    let mut shards = Vec::new();
+    for (row_index, row) in iter.enumerate() {
+        let line = row_index + 2;
+        if row.len() != header.len() {
+            errors.push(format!("invalid results.csv record {line}"));
+            continue;
+        }
+        let get = |name: &str| -> &str { row[columns[name]].as_str() };
+        let arch = get("arch");
+        let selector = get("selector");
+        let status = get("status");
+        let log_field = get("log");
+        let ltp_errors = get("ltp_errors").to_owned();
+        let mut row_errors = Vec::new();
+        let return_text = get("return_code").trim();
+        let return_code = if return_text.is_empty() {
+            Value::Null
+        } else {
+            match return_text.parse::<i64>() {
+                Ok(code) => json!(code),
+                Err(_) => {
+                    row_errors.push(format!(
+                        "invalid return_code in results.csv record {line}: {return_text}"
+                    ));
+                    Value::Null
+                }
+            }
+        };
+        let outcomes_text = get("ltp_outcomes").trim();
+        let ltp_outcomes = if outcomes_text.is_empty() {
+            Value::Null
+        } else {
+            match serde_json::from_str::<Value>(outcomes_text) {
+                Ok(value) => {
+                    if !value.is_array() {
+                        row_errors.push(format!(
+                            "ltp_outcomes in results.csv record {line} is not an array"
+                        ));
+                    }
+                    value
+                }
+                Err(error) => {
+                    row_errors.push(format!(
+                        "invalid ltp_outcomes in results.csv record {line}: {error}"
+                    ));
+                    Value::Null
+                }
+            }
+        };
+        if !ltp_errors.is_empty() {
+            row_errors.push(ltp_errors.clone());
+        }
+        let log_path = if log_field.is_empty() {
+            None
+        } else {
+            let relative = Path::new(log_field);
+            let single = relative.is_relative()
+                && relative.components().count() == 1
+                && relative
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)));
+            if !single {
+                row_errors.push(format!(
+                    "unsafe shard log path in results.csv record {line}: {log_field}"
+                ));
+                None
+            } else {
+                Some(out.join(relative))
+            }
+        };
+        if let Some(log_path) = &log_path
+            && !status.starts_with("not_run")
+            && status != "launch_error"
+            && !log_path.is_file()
+        {
+            row_errors.push(format!("missing shard log: {}", log_path.display()));
+        }
+        if status == "launch_error" {
+            row_errors.push("shard launch failed".to_owned());
+        } else if status.starts_with("not_run_") {
+            row_errors.push(format!("shard not run: {status}"));
+        } else if status == "timeout" {
+            row_errors.push("shard timed out".to_owned());
+        } else if status == "ltp_mismatch" {
+            if ltp_errors.is_empty() {
+                row_errors.push("LTP coverage mismatch".to_owned());
+            }
+        } else if status == "finished" {
+            if let Some(code) = return_code.as_i64()
+                && code != 0
+            {
+                row_errors.push(format!("shard exited with code {code}"));
+            }
+        } else {
+            row_errors.push(format!("shard status: {status}"));
+        }
+        let duration_s = columns
+            .get("duration_s")
+            .map(|&index| row[index].trim().parse::<f64>().ok())
+            .unwrap_or(None);
+        shards.push(json!({
+            "arch": arch,
+            "selector": selector,
+            "status": status,
+            "return_code": return_code,
+            "duration_s": duration_s,
+            "log": log_field,
+            "log_path": log_path.as_ref().map(|path| path.display().to_string()),
+            "recovery_of": get("recovery_of"),
+            "ltp_outcomes": ltp_outcomes,
+            "ltp_errors": ltp_errors,
+            "errors": row_errors,
+        }));
+    }
+    shards
+}
+
+impl ScanOutcome {
+    fn json_data(&self) -> Value {
+        let mut errors = self.errors.clone();
+        let shards = parse_shard_results(&self.evidence, &mut errors);
+        for shard in &shards {
+            let arch = shard["arch"].as_str().unwrap_or("?");
+            let selector = shard["selector"].as_str().unwrap_or("?");
+            for error in shard["errors"].as_array().into_iter().flatten() {
+                if let Some(text) = error.as_str() {
+                    errors.push(format!("{arch} {selector}: {text}"));
+                }
+            }
+        }
+        let summary_path = self.evidence.join("summary.txt");
+        let summary = if summary_path.is_file() {
+            match fs::read_to_string(&summary_path) {
+                Ok(text) => Some(text),
+                Err(error) => {
+                    errors.push(format!(
+                        "cannot read summary.txt at {}: {error}",
+                        summary_path.display()
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let results_path = self.evidence.join("results.csv");
+        let manifest_path = self.evidence.join("manifest.json");
+        json!({
+            "mode": self.mode,
+            "evidence": self.evidence.display().to_string(),
+            "run_id": self.run_id,
+            "plan_id": self.plan_id,
+            "resumed_from": self.resumed_from,
+            "source_results_csv": self.source_results_csv.as_ref().map(|path| path.display().to_string()),
+            "exit_code": self.exit.code,
+            "exit_class": self.exit.class,
+            "no_unfinished_shards": self.no_unfinished_shards,
+            "errors": errors,
+            "requests": self.requests.iter().map(shard_request_json).collect::<Vec<_>>(),
+            "shards": shards,
+            "summary": summary,
+            "summary_path": summary_path.is_file().then(|| summary_path.display().to_string()),
+            "results_csv": results_path.is_file().then(|| results_path.display().to_string()),
+            "manifest_path": manifest_path.is_file().then(|| manifest_path.display().to_string()),
+            "process_log": self.evidence.join(PROCESS_LOG).display().to_string(),
+        })
+    }
+}
+
+fn scan_failure_data(
+    mode: &str,
+    evidence: Option<&Path>,
+    errors: Vec<String>,
+    source_results_csv: Option<&Path>,
+    resumed_from: Option<&str>,
+    requests: Option<&[Shard]>,
+) -> Value {
+    let Some(out) = evidence else {
+        return output::scan_failure(mode, None, &errors);
+    };
+    let manifest = fs::read(out.join("manifest.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let run_id = manifest
+        .as_ref()
+        .and_then(|value| value.get("run_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let plan_id = manifest
+        .as_ref()
+        .and_then(|value| value.get("plan_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let resumed_from = resumed_from.map(str::to_owned).or_else(|| {
+        manifest
+            .as_ref()
+            .and_then(|value| value.get("resume_from"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let source_results_csv = source_results_csv.map(Path::to_path_buf).or_else(|| {
+        manifest
+            .as_ref()
+            .and_then(|value| value.get("resumed_from"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+    });
+    let requests = requests
+        .map(<[Shard]>::to_vec)
+        .or_else(|| {
+            manifest
+                .as_ref()
+                .and_then(|value| value.get("requests"))
+                .and_then(|value| serde_json::from_value::<Vec<Shard>>(value.clone()).ok())
+        })
+        .unwrap_or_default();
+    ScanOutcome {
+        mode: if mode == "resume" { "resume" } else { "scan" },
+        evidence: out.to_path_buf(),
+        run_id,
+        plan_id,
+        resumed_from,
+        source_results_csv,
+        requests,
+        exit: ExitStatus::infrastructure(1),
+        errors,
+        no_unfinished_shards: false,
+    }
+    .json_data()
 }
 
 pub(crate) struct Scan {
@@ -48,6 +431,8 @@ pub(crate) struct Scan {
     pub snapshot: String,
     pub script_timeout: Duration,
     pub ltp_timeout: Duration,
+    pub quiet: bool,
+    pub verbose: bool,
 }
 
 impl Scan {
@@ -84,6 +469,13 @@ impl Scan {
 
     fn discover(&self, out: &Path) -> Result<BTreeMap<String, Vec<Shard>>> {
         let output = self.operation(out, "--listing").output()?;
+        log_captured_process(
+            out,
+            &format!("--listing {}", self.arches.join(" ")),
+            &output.stdout,
+            &output.stderr,
+            self.verbose,
+        )?;
         ensure!(
             output.status.success(),
             "image listing failed: {}",
@@ -127,7 +519,7 @@ impl Scan {
         shard: &Shard,
         lease: &VmLease,
         ready: &Path,
-    ) -> Result<Child> {
+    ) -> Result<(Child, Option<ChildReaders>)> {
         self.require_public_disk_snapshot()?;
         ensure!(
             shard
@@ -159,142 +551,389 @@ impl Scan {
                 self.snapshot.as_str(),
             ],
         );
-        cmd.stdin(Stdio::null())
-            .stderr(log.try_clone()?)
-            .stdout(log);
-        Ok(lease.spawn(&mut cmd)?)
+        cmd.stdin(Stdio::null());
+        let context = format!("分片 [{} {}]", shard.arch, shard.selector);
+        let (child, readers) = spawn_logged_child(&mut cmd, log, self.verbose, &context, |cmd| {
+            lease.spawn(cmd)
+        })?;
+        Ok((child, readers))
     }
 
+    #[cfg(test)]
     pub(crate) fn execute(self, root: &Path) -> Result<ExitCode> {
-        self.require_public_disk_snapshot()?;
-        signals::reset();
-        signals::install();
-        let initial = lifecycle::identity(root, &[])?;
-        let resume = self.resume_file()?;
-        fs::create_dir_all(&self.base)?;
-        let id = lifecycle::uuid_hex()?;
-        let out = self.base.canonicalize()?.join(format!("shards-{id}"));
-        fs::create_dir(&out)?;
-        println!("Evidence: {}", out.display());
-        let mut manifest = lifecycle::prepare_scan(root, &out, &self.inputs)?;
-        let mut resume_plan = None;
-        if let Some(csv) = &resume {
-            let previous = csv.with_file_name("manifest.json");
-            ensure!(
-                previous.try_exists()?,
-                "resume requires the original manifest with its request plan at {}; legacy results.csv remains history-only",
-                previous.display()
-            );
-            let old: Value = serde_json::from_slice(&fs::read(previous)?)?;
-            for key in ["source_tree", "container_id"] {
+        self.execute_with_json(root, false)
+    }
+
+    pub(crate) fn execute_with_json(self, root: &Path, json: bool) -> Result<ExitCode> {
+        let mode = if self.resume.is_some() {
+            "resume"
+        } else {
+            "scan"
+        };
+        let quiet = self.quiet;
+        let verbose = self.verbose;
+        let mut evidence: Option<PathBuf> = None;
+        let mut failure_source_csv: Option<PathBuf> = None;
+        let mut failure_resumed_from: Option<String> = None;
+        let mut failure_requests: Option<Vec<Shard>> = None;
+        let outcome = (|| -> Result<ScanOutcome> {
+            self.require_public_disk_snapshot()?;
+            signals::reset();
+            signals::install();
+            let initial = lifecycle::identity(root, &[])?;
+            let resume = self.resume_file()?;
+            failure_source_csv = resume.clone();
+            fs::create_dir_all(&self.base)?;
+            let id = lifecycle::uuid_hex()?;
+            let out = self.base.canonicalize()?.join(format!("shards-{id}"));
+            fs::create_dir(&out)?;
+            evidence = Some(out.clone());
+            if !quiet {
+                eprintln!("[{mode}] 证据目录：{}", out.display());
+            }
+            let source_results_csv = resume.clone();
+            let mut manifest = lifecycle::prepare_scan(root, &out, &self.inputs)?;
+            let mut resume_plan = None;
+            let mut resumed_from = None;
+            if let Some(csv) = &resume {
+                let previous = csv.with_file_name("manifest.json");
                 ensure!(
-                    old[key].is_null() || old[key] == manifest[key],
-                    "resume input changed: {key}"
+                    previous.try_exists()?,
+                    "resume requires the original manifest with its request plan at {}; legacy results.csv remains history-only",
+                    previous.display()
+                );
+                let old: Value = serde_json::from_slice(&fs::read(previous)?)?;
+                for key in ["source_tree", "container_id"] {
+                    ensure!(
+                        old[key].is_null() || old[key] == manifest[key],
+                        "resume input changed: {key}"
+                    );
+                }
+                ensure!(
+                    old["source_conflict"] != true
+                        && !old["artifact_conflicts"]
+                            .as_array()
+                            .is_some_and(|items| !items.is_empty()),
+                    "conflicting source or artifact in resume evidence"
+                );
+                let requests = old
+                    .get("requests")
+                    .context("resume manifest missing original request plan")?;
+                let requests: Vec<Shard> = serde_json::from_value(requests.clone())
+                    .context("invalid original request plan in resume manifest")?;
+                manifest["resume_from"] = old["run_id"].clone();
+                resumed_from = old["run_id"].as_str().map(str::to_owned);
+                failure_resumed_from = resumed_from.clone();
+                manifest["resume_csv_sha256"] = json!(format!(
+                    "{:x}",
+                    sha2::digest::Output::<sha2::Sha256>::from(lifecycle::file_hash(csv)?)
+                ));
+                failure_requests = Some(requests.clone());
+                resume_plan = Some(requests);
+            }
+            if !quiet {
+                eprintln!(
+                    "[{mode}] 正在读取公开盘分片清单（{}）",
+                    self.arches.join(", ")
                 );
             }
+            let discovered = self.discover(&out)?;
+            let tasks = if let Some(csv) = &resume {
+                crate::shard_resume::select_resume_tasks(
+                    &discovered.into_values().flatten().collect::<Vec<_>>(),
+                    &self
+                        .arches
+                        .iter()
+                        .map(|&arch| arch.to_owned())
+                        .collect::<Vec<_>>(),
+                    csv,
+                    resume_plan
+                        .as_deref()
+                        .context("missing original request plan for resume")?,
+                    self.batch_size,
+                )?
+            } else if self.selectors.is_empty() {
+                shard_plan::interleave_shards(&discovered)
+            } else {
+                shard_plan::select_shards(
+                    &discovered,
+                    self.arches,
+                    &self.selectors,
+                    self.batch_size,
+                )?
+            };
+            if tasks.is_empty() {
+                ensure!(resume.is_some(), "no shards selected");
+                return Ok(ScanOutcome {
+                    mode,
+                    evidence: out,
+                    run_id: None,
+                    plan_id: None,
+                    resumed_from,
+                    source_results_csv,
+                    requests: Vec::new(),
+                    exit: ExitStatus::SUCCESS,
+                    errors: Vec::new(),
+                    no_unfinished_shards: true,
+                });
+            }
+            if !quiet {
+                eprintln!("[{mode}] 共 {} 个分片任务，并发 {}", tasks.len(), self.jobs);
+            }
+            let plan = json!({
+                "run_id": id, "mode": "shards", "resumed_from": resume,
+                "command": env::args().collect::<Vec<_>>(),
+                "jobs": self.jobs, "requests": &tasks, "builds": {},
+                "batch_size": self.batch_size, "cpu_affinity": self.cpu,
+                "script_timeout_seconds": self.script_timeout.as_secs_f64(),
+                "ltp_timeout_seconds": self.ltp_timeout.as_secs_f64(),
+                "environment": {"MEM": self.memory,"SMP": self.smp,"SNAPSHOT": self.snapshot},
+            });
+            manifest
+                .as_object_mut()
+                .unwrap()
+                .extend(plan.as_object().unwrap().clone());
+            let path = out.join("manifest.json");
+            publish(&path, &manifest)?;
             ensure!(
-                old["source_conflict"] != true
-                    && !old["artifact_conflicts"]
-                        .as_array()
-                        .is_some_and(|items| !items.is_empty()),
-                "conflicting source or artifact in resume evidence"
+                lifecycle::identity(root, &[])? == initial,
+                "source changed before build"
             );
-            let requests = old
-                .get("requests")
-                .context("resume manifest missing original request plan")?;
-            let requests: Vec<Shard> = serde_json::from_value(requests.clone())
-                .context("invalid original request plan in resume manifest")?;
-            manifest["resume_from"] = old["run_id"].clone();
-            manifest["resume_csv_sha256"] = json!(format!(
-                "{:x}",
-                sha2::digest::Output::<sha2::Sha256>::from(lifecycle::file_hash(csv)?)
-            ));
-            resume_plan = Some(requests);
-        }
-        let discovered = self.discover(&out)?;
-        let tasks = if let Some(csv) = &resume {
-            crate::shard_resume::select_resume_tasks(
-                &discovered.into_values().flatten().collect::<Vec<_>>(),
-                &self
-                    .arches
-                    .iter()
-                    .map(|&arch| arch.to_owned())
-                    .collect::<Vec<_>>(),
-                csv,
-                resume_plan
-                    .as_deref()
-                    .context("missing original request plan for resume")?,
-                self.batch_size,
-            )?
-        } else if self.selectors.is_empty() {
-            shard_plan::interleave_shards(&discovered)
-        } else {
-            shard_plan::select_shards(&discovered, self.arches, &self.selectors, self.batch_size)?
-        };
-        if tasks.is_empty() {
-            ensure!(resume.is_some(), "no shards selected");
-            println!("No unfinished shards");
-            return Ok(ExitCode::SUCCESS);
-        }
-        let plan = json!({
-            "run_id": id, "mode": "shards", "resumed_from": resume,
-            "command": env::args().collect::<Vec<_>>(),
-            "jobs": self.jobs, "requests": tasks, "builds": {},
-            "batch_size": self.batch_size, "cpu_affinity": self.cpu,
-            "script_timeout_seconds": self.script_timeout.as_secs_f64(),
-            "ltp_timeout_seconds": self.ltp_timeout.as_secs_f64(),
-            "environment": {"MEM": self.memory,"SMP": self.smp,"SNAPSHOT": self.snapshot},
-        });
-        manifest
-            .as_object_mut()
-            .unwrap()
-            .extend(plan.as_object().unwrap().clone());
-        let path = out.join("manifest.json");
-        publish(&path, &manifest)?;
-        ensure!(
-            lifecycle::identity(root, &[])? == initial,
-            "source changed before build"
-        );
-        let image = lifecycle::container_image(root)?;
-        ensure!(
-            lifecycle::container_id(&image).as_deref() == manifest["container_id"].as_str(),
-            "container changed"
-        );
-        ensure!(signals::received() == 0, "interrupted before build");
-        let build = lifecycle::run_supervised(self.operation(&out, "--build"))?;
-        if !build.success() {
-            return Ok(ExitCode::from(lifecycle::status_code(build) as u8));
-        }
-        let built: Value = serde_json::from_slice(&fs::read(&path)?)?;
-        ensure!(
-            built["requests"] == manifest["requests"]
-                && built["source_tree"] == manifest["source_tree"]
-                && built["source_conflict"] != true
-                && lifecycle::identity(root, &[])? == initial,
-            "inputs changed during shard build"
-        );
-        for &arch in self.arches {
+            let image = lifecycle::container_image(root)?;
             ensure!(
-                built["builds"][arch]["elf_sha256"].is_string()
-                    && built["builds"][arch]["image_sha256"].is_string(),
-                "missing {arch} build fingerprints"
+                lifecycle::container_id(&image).as_deref() == manifest["container_id"].as_str(),
+                "container changed"
             );
+            let signal = signals::received();
+            if signal != 0 {
+                return Ok(ScanOutcome {
+                    mode,
+                    evidence: out,
+                    run_id: Some(id),
+                    plan_id: None,
+                    resumed_from,
+                    source_results_csv,
+                    requests: tasks,
+                    exit: interrupted_status(signal),
+                    errors: vec![format!("shard execution interrupted (signal {signal})")],
+                    no_unfinished_shards: false,
+                });
+            }
+            if !quiet {
+                eprintln!("[{mode}] 正在构建可复用内核（{}）", self.arches.join(", "));
+            }
+            append_process_marker(&out, &format!("--build {}", self.arches.join(" ")))?;
+            let build_started = Instant::now();
+            let build_command = self.operation(&out, "--build");
+            let build_heartbeat = Heartbeat::new(
+                !quiet,
+                build_started,
+                format!("{mode} 构建可复用内核（{}）", self.arches.join(", ")),
+            );
+            let build = run_logged(
+                build_command,
+                &out.join(PROCESS_LOG),
+                true,
+                verbose,
+                None,
+                build_heartbeat,
+                |command| command.spawn(),
+            )?;
+            if !quiet {
+                let state = if build.success() {
+                    "构建完成".to_owned()
+                } else {
+                    format!("构建失败（退出码 {}）", lifecycle::status_code(build))
+                };
+                eprintln!(
+                    "[{mode}] {state}，耗时 {:.2}s",
+                    build_started.elapsed().as_secs_f64()
+                );
+            }
+            let signal = signals::received();
+            if signal != 0 {
+                return Ok(ScanOutcome {
+                    mode,
+                    evidence: out,
+                    run_id: Some(id),
+                    plan_id: None,
+                    resumed_from,
+                    source_results_csv,
+                    requests: tasks,
+                    exit: interrupted_status(signal),
+                    errors: vec![format!("shard build interrupted (signal {signal})")],
+                    no_unfinished_shards: false,
+                });
+            }
+            if !build.success() {
+                let code = lifecycle::status_code(build) as u8;
+                return Ok(ScanOutcome {
+                    mode,
+                    evidence: out,
+                    run_id: Some(id),
+                    plan_id: None,
+                    resumed_from,
+                    source_results_csv,
+                    requests: tasks,
+                    exit: ExitStatus::infrastructure(code),
+                    errors: vec![format!("shard build failed (exit code {code})")],
+                    no_unfinished_shards: false,
+                });
+            }
+            let built: Value = serde_json::from_slice(&fs::read(&path)?)?;
+            ensure!(
+                built["requests"] == manifest["requests"]
+                    && built["source_tree"] == manifest["source_tree"]
+                    && built["source_conflict"] != true
+                    && lifecycle::identity(root, &[])? == initial,
+                "inputs changed during shard build"
+            );
+            for &arch in self.arches {
+                ensure!(
+                    built["builds"][arch]["elf_sha256"].is_string()
+                        && built["builds"][arch]["image_sha256"].is_string(),
+                    "missing {arch} build fingerprints"
+                );
+            }
+            let request_shards = tasks.clone();
+            let dispatch_result = self.dispatch(&out, &built, tasks, mode);
+            if !quiet {
+                eprintln!("[{mode}] 正在执行收尾检查（finish）");
+            }
+            append_process_marker(&out, "--finish")?;
+            let finish_started = Instant::now();
+            let finish_command = self.operation(&out, "--finish");
+            let finish_heartbeat =
+                Heartbeat::new(!quiet, finish_started, format!("{mode} 收尾检查（finish）"));
+            let finish_result = run_logged(
+                finish_command,
+                &out.join(PROCESS_LOG),
+                true,
+                verbose,
+                None,
+                finish_heartbeat,
+                |command| command.spawn(),
+            );
+            ensure!(
+                lifecycle::identity(root, &[])? == initial,
+                "source changed during shard execution"
+            );
+            let finish = finish_result?;
+            if !quiet {
+                let state = if finish.success() {
+                    "收尾检查完成".to_owned()
+                } else {
+                    format!("收尾检查失败（退出码 {}）", lifecycle::status_code(finish))
+                };
+                eprintln!(
+                    "[{mode}] {state}，耗时 {:.2}s",
+                    finish_started.elapsed().as_secs_f64()
+                );
+            }
+            let mut outcome_errors = Vec::new();
+            let mut exit = dispatch_result?;
+            if let Ok(bytes) = fs::read(out.join("manifest.json"))
+                && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(reason) = value.get("abort_reason").and_then(Value::as_str)
+            {
+                outcome_errors.push(format!("abort_reason: {reason}"));
+            }
+            if !finish.success() {
+                let finish_code = lifecycle::status_code(finish);
+                outcome_errors.push(format!("shard finish failed (exit code {finish_code})"));
+                exit = apply_finish_failure(exit, true);
+            }
+            Ok(ScanOutcome {
+                mode,
+                evidence: out,
+                run_id: Some(id),
+                plan_id: None,
+                resumed_from,
+                source_results_csv,
+                requests: request_shards,
+                exit,
+                errors: outcome_errors,
+                no_unfinished_shards: false,
+            })
+        })();
+        match outcome {
+            Ok(outcome) => {
+                let data = outcome.json_data();
+                let summary = presentation::render_scan(&data);
+                if json {
+                    if !quiet {
+                        eprint!("{summary}");
+                    } else if outcome.exit.code != 0
+                        && let Some(errors) = data["errors"].as_array()
+                    {
+                        for error in errors {
+                            if let Some(text) = error.as_str() {
+                                eprintln!("错误：{text}");
+                            }
+                        }
+                    }
+                    output::emit(&data)?;
+                } else {
+                    print!("{summary}");
+                    io::stdout().flush()?;
+                    if outcome.exit.code != 0 {
+                        let errors = data["errors"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>();
+                        if errors.is_empty() {
+                            eprintln!("{mode} 未完成（退出码 {}）", outcome.exit.code);
+                        } else {
+                            eprintln!(
+                                "{mode} 未完成（退出码 {}）：{}",
+                                outcome.exit.code,
+                                errors.join("；")
+                            );
+                        }
+                    }
+                }
+                Ok(ExitCode::from(outcome.exit.code))
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                let data = scan_failure_data(
+                    mode,
+                    evidence.as_deref(),
+                    vec![message.clone()],
+                    failure_source_csv.as_deref(),
+                    failure_resumed_from.as_deref(),
+                    failure_requests.as_deref(),
+                );
+                if json {
+                    eprintln!("{message}");
+                    if !quiet {
+                        eprint!("{}", presentation::render_scan(&data));
+                    } else {
+                        eprintln!("错误：{message}");
+                    }
+                    output::emit(&data)?;
+                } else {
+                    print!("{}", presentation::render_scan(&data));
+                    io::stdout().flush()?;
+                    eprintln!("{message}");
+                }
+                Ok(ExitCode::from(1))
+            }
         }
-        let result = self.dispatch(&out, &built, tasks);
-        let finish = self.operation(&out, "--finish").status()?;
-        ensure!(
-            lifecycle::identity(root, &[])? == initial,
-            "source changed during shard execution"
-        );
-        if !finish.success() && result.as_ref().is_ok_and(|code| *code == ExitCode::SUCCESS) {
-            return Ok(ExitCode::from(2));
-        }
-        result
     }
 
-    fn dispatch(&self, out: &Path, manifest: &Value, tasks: Vec<Shard>) -> Result<ExitCode> {
+    fn dispatch(
+        &self,
+        out: &Path,
+        manifest: &Value,
+        tasks: Vec<Shard>,
+        mode: &str,
+    ) -> Result<ExitStatus> {
         let pool = resources::host_pool()?;
         let reserve = resources::memory_bytes(&self.memory)?;
+        let initial_tasks = tasks.len();
         let mut queue: VecDeque<_> = tasks.into();
         let mut active: Vec<Active> = Vec::new();
         let mut results = File::create_new(out.join("results.csv"))?;
@@ -308,13 +947,25 @@ impl Scan {
             "elapsed_s,mem_available_gib,cpu_busy_pct,load1,active"
         )?;
         let start = Instant::now();
+        let mut heartbeat = Heartbeat::new(
+            !self.quiet,
+            start,
+            format!("{mode} 分片调度：运行中 0 个，待运行 {initial_tasks} 个"),
+        );
         let mut sampled = start;
         let mut cpu = cpu_totals()?;
         let mut minimum = u64::MAX;
         let mut completed = 0;
-        let mut failed = false;
+        let mut shard_failed = false;
+        let mut launch_failed = false;
         let mut abort = None;
         while !queue.is_empty() || !active.is_empty() {
+            heartbeat.set_context(format!(
+                "{mode} 分片调度：运行中 {} 个，待运行 {} 个，已完成 {completed} 个",
+                active.len(),
+                queue.len()
+            ));
+            heartbeat.tick(Instant::now());
             let available = SystemMemory.available_bytes()?;
             minimum = minimum.min(available);
             if signals::received() != 0 {
@@ -361,11 +1012,22 @@ impl Scan {
                 let stopped = done.stop()?;
                 let exit = done.child.wait()?;
                 done.remove_ready();
+                if let Some(readers) = done.io.take() {
+                    readers.finish()?;
+                }
                 let code = stopped.map_or_else(
                     || exit.code().unwrap_or(-exit.signal().unwrap_or(0)),
                     |signal| -signal,
                 );
-                failed |= !record(&mut results, out, &done, status, code, &mut queue)?;
+                shard_failed |= !record(
+                    &mut results,
+                    out,
+                    &done,
+                    status,
+                    code,
+                    &mut queue,
+                    (!self.quiet).then_some(mode),
+                )?;
                 completed += 1;
             }
             while abort.is_none()
@@ -394,6 +1056,16 @@ impl Scan {
                     Err(error) => return Err(error.into()),
                 };
                 let shard = queue.pop_front().unwrap();
+                if !self.quiet {
+                    eprintln!(
+                        "[{mode}] 开始分片 [{} {}]（并发 {}/{}，待运行 {}）",
+                        shard.arch,
+                        shard.selector,
+                        active.len() + 1,
+                        self.jobs,
+                        queue.len()
+                    );
+                }
                 let timeout = if shard.selector.starts_with("ltp-batch:") {
                     self.ltp_timeout
                 } else {
@@ -406,16 +1078,17 @@ impl Scan {
                 ));
                 let timer = ShardTimer::new(timeout);
                 match self.launch(out, manifest, &shard, &lease, &ready) {
-                    Ok(child) => active.push(Active {
+                    Ok((child, readers)) => active.push(Active {
                         shard,
                         child,
                         _lease: lease,
                         timer,
                         ready,
+                        io: readers,
                     }),
                     Err(error) => {
                         remove_ready_marker(&ready);
-                        eprintln!("{}: {error}", shard.selector);
+                        eprintln!("[{} {}] 分片启动失败：{error}", shard.arch, shard.selector);
                         csv_line(
                             &mut results,
                             &[
@@ -431,7 +1104,7 @@ impl Scan {
                             ],
                         )?;
                         completed += 1;
-                        failed = true;
+                        launch_failed = true;
                     }
                 }
             }
@@ -505,14 +1178,13 @@ impl Scan {
         )?;
         writeln!(summary, "results_csv={}/results.csv", out.display())?;
         writeln!(summary, "resources_csv={}/resources.csv", out.display())?;
-        println!("{}", fs::read_to_string(out.join("summary.txt"))?);
-        Ok(ExitCode::from(if signals::received() != 0 {
-            128 + signals::received() as u8
-        } else if abort.is_some() {
-            2
-        } else {
-            u8::from(failed)
-        }))
+        drop(summary);
+        Ok(dispatch_exit_status(
+            signals::received(),
+            abort.as_ref().map(|(why, _)| *why),
+            launch_failed,
+            shard_failed,
+        ))
     }
 }
 
@@ -592,6 +1264,7 @@ struct Active {
     _lease: VmLease,
     timer: ShardTimer,
     ready: PathBuf,
+    io: Option<ChildReaders>,
 }
 
 impl Active {
@@ -635,9 +1308,11 @@ fn record(
     mut status: &str,
     code: i32,
     queue: &mut VecDeque<Shard>,
+    progress_mode: Option<&str>,
 ) -> Result<bool> {
     let task = &done.shard;
     let log = out.join(&task.log);
+    let elapsed = done.timer.elapsed(Instant::now());
     let mut outcomes = String::new();
     let mut errors = String::new();
     if let Some((_, cases)) = shard_plan::ltp_selector_parts(&task.selector) {
@@ -662,14 +1337,26 @@ fn record(
             &task.selector,
             status,
             &code.to_string(),
-            &format!("{:.1}", done.timer.elapsed(Instant::now()).as_secs_f64()),
+            &format!("{:.1}", elapsed.as_secs_f64()),
             task.log.to_str().context("invalid log name")?,
             &task.recovery_of,
             &outcomes,
             &errors,
         ],
     )?;
-    println!("{}: {status} rc={code}", task.log.display());
+    if let Some(mode) = progress_mode {
+        let state = if status == "finished" && code == 0 {
+            "完成".to_owned()
+        } else {
+            format!("失败（状态 {status}，返回码 {code}）")
+        };
+        eprintln!(
+            "[{mode}] 分片 [{} {}] {state}，耗时 {:.2}s",
+            task.arch,
+            task.selector,
+            elapsed.as_secs_f64()
+        );
+    }
     Ok(status == "finished" && code == 0)
 }
 
@@ -710,6 +1397,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dispatch_and_finish_failure_classification_prioritizes_cancellation_and_infrastructure() {
+        assert_eq!(
+            dispatch_exit_status(0, None, false, false),
+            ExitStatus::SUCCESS
+        );
+        assert_eq!(
+            dispatch_exit_status(0, None, false, true),
+            ExitStatus::new(ExitClass::ShardFailure, 1)
+        );
+        assert_eq!(
+            dispatch_exit_status(0, None, true, false),
+            ExitStatus::infrastructure(1)
+        );
+        assert_eq!(
+            dispatch_exit_status(0, None, true, true),
+            ExitStatus::infrastructure(1)
+        );
+        // Resource guard/admission aborts are infrastructure failures and take
+        // precedence over shard failures, preserving the existing exit code 2.
+        assert_eq!(
+            dispatch_exit_status(0, Some("resource_guard"), false, true),
+            ExitStatus::infrastructure(2)
+        );
+        assert_eq!(
+            dispatch_exit_status(0, Some("resource_admission"), true, true),
+            ExitStatus::infrastructure(2)
+        );
+        // Signals cancel the whole dispatch even if a shard already failed.
+        assert_eq!(
+            dispatch_exit_status(15, Some("interrupted"), false, true),
+            ExitStatus::cancelled(143)
+        );
+        assert_eq!(
+            dispatch_exit_status(15, None, false, true),
+            ExitStatus::cancelled(143)
+        );
+        assert_eq!(
+            dispatch_exit_status(0, Some("interrupted"), false, true),
+            ExitStatus::cancelled(1)
+        );
+
+        let success = ExitStatus::SUCCESS;
+        assert_eq!(apply_finish_failure(success, false), success);
+        assert_eq!(
+            apply_finish_failure(success, true),
+            ExitStatus::infrastructure(2)
+        );
+        let shard = ExitStatus::new(ExitClass::ShardFailure, 1);
+        assert_eq!(
+            apply_finish_failure(shard, true),
+            ExitStatus::infrastructure(1)
+        );
+        let cancelled = ExitStatus::cancelled(143);
+        assert_eq!(
+            apply_finish_failure(cancelled, true),
+            ExitStatus::cancelled(143)
+        );
+    }
+
+    #[test]
     fn resume_stays_inside_the_evidence_root() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let base = tmp.path().join("results");
@@ -730,6 +1477,8 @@ mod tests {
             snapshot: "y".into(),
             script_timeout: Duration::from_secs(10),
             ltp_timeout: Duration::from_secs(10),
+            quiet: false,
+            verbose: false,
         };
         assert_eq!(scan.resume_file()?, Some(csv.canonicalize()?));
         let outside = tmp.path().join("outside.csv");
@@ -760,9 +1509,13 @@ mod tests {
             snapshot: "n".into(),
             script_timeout: Duration::from_secs(10),
             ltp_timeout: Duration::from_secs(10),
+            quiet: false,
+            verbose: false,
         };
-        let error = scan.execute(temp.path()).unwrap_err();
+        let error = scan.require_public_disk_snapshot().unwrap_err();
         assert!(error.to_string().contains("SNAPSHOT=y"), "{error}");
+        let code = scan.execute(temp.path())?;
+        assert_eq!(code, ExitCode::from(1));
         assert!(!base.exists());
         Ok(())
     }

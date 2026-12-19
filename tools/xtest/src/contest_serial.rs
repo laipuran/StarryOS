@@ -2195,6 +2195,7 @@ mod tests {
             }),
             complete: Some(true),
             errors: Vec::new(),
+            test_diagnostics: Vec::new(),
             attempts: Vec::new(),
             files: BTreeMap::new(),
         };

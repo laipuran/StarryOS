@@ -74,7 +74,24 @@ pub(crate) fn memory_bytes(memory: &str) -> anyhow::Result<u64> {
     Ok(bytes as u64)
 }
 
+const DEFAULT_HOST_RESOURCE_DIR: &str = "/tmp/opencode/starryos-xtest-resources";
+
+/// Test and isolated-debug override for the shared admission directory.
+///
+/// Production commands use the cross-worktree default unless this variable is
+/// explicitly set; integration fixtures always point it at a private temporary
+/// directory so simulated VMs never contend with real experiments.
+const RESOURCE_DIR_ENV: &str = "XTEST_RESOURCE_DIR";
+
 pub(crate) fn host_pool() -> anyhow::Result<ResourcePool> {
+    let dir = std::env::var_os(RESOURCE_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_HOST_RESOURCE_DIR));
+    host_pool_at(dir)
+}
+
+pub(crate) fn host_pool_at(dir: impl Into<PathBuf>) -> anyhow::Result<ResourcePool> {
     let min = std::env::var("TEST_MIN_MEM_GIB").unwrap_or_else(|_| "2".into());
     let floor = min.parse::<f64>()? * (1u64 << 30) as f64;
     anyhow::ensure!(
@@ -82,7 +99,7 @@ pub(crate) fn host_pool() -> anyhow::Result<ResourcePool> {
         "invalid TEST_MIN_MEM_GIB"
     );
     Ok(ResourcePool::open(
-        "/tmp/opencode/starryos-xtest-resources",
+        dir,
         ResourceConfig::new(floor as u64, 64)?,
     )?)
 }
