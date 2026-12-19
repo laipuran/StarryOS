@@ -7,7 +7,10 @@ use core::{
 
 use axerrno::{AxError, AxResult};
 use axfs::{FS_CONTEXT, FsContext};
-use axfs_ng_vfs::{Location, MetadataUpdate, NodePermission, NodeType, path::Path};
+use axfs_ng_vfs::{
+    Location, MetadataUpdate, NodePermission, NodeType,
+    path::{Component, Path},
+};
 use axtask::current;
 use linux_raw_sys::{
     general::*,
@@ -116,7 +119,18 @@ pub fn sys_mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> AxResult<isize
     let gid = crate::syscall::sys::sys_getegid()? as u32;
 
     with_fs_at(dirfd, &path, |fs| {
-        let (parent, _) = fs.resolve_parent(Path::new(path.as_str()))?;
+        let vfs_path = Path::new(path.as_str());
+        if path.is_empty() {
+            return Err(AxError::NotFound);
+        }
+        if matches!(
+            vfs_path.components().next_back(),
+            None | Some(Component::RootDir | Component::CurDir | Component::ParentDir)
+        ) && fs.resolve_no_follow(vfs_path).is_ok()
+        {
+            return Err(AxError::AlreadyExists);
+        }
+        let (parent, _) = fs.resolve_parent(vfs_path)?;
         let metadata = parent.metadata()?;
         check_create_directory_access(&parent, uid, gid)?;
         let gid = if metadata.mode.contains(NodePermission::SET_GID) {
