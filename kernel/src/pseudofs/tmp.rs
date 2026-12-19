@@ -149,7 +149,25 @@ struct FileContent {
 
 #[derive(Default)]
 struct DirContent {
-    entries: Mutex<HashMap<FileName, InodeRef>>,
+    entries: Mutex<HashMap<FileName, DirEntryRef>>,
+    next_id: AtomicU64,
+}
+
+struct DirEntryRef {
+    inode: InodeRef,
+    id: u64,
+}
+
+impl DirContent {
+    fn insert(
+        &self,
+        entries: &mut HashMap<FileName, DirEntryRef>,
+        name: impl Into<FileName>,
+        inode: InodeRef,
+    ) -> Option<DirEntryRef> {
+        let id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed);
+        entries.insert(name.into(), DirEntryRef { inode, id })
+    }
 }
 
 enum NodeContent {
@@ -204,9 +222,10 @@ impl Inode {
         drop(inodes);
         if let NodeContent::Dir(dir) = &result.content {
             let mut entries = dir.entries.lock();
-            entries.insert(".".into(), InodeRef::new(fs.clone(), ino));
-            entries.insert(
-                "..".into(),
+            let _ = dir.insert(&mut entries, ".", InodeRef::new(fs.clone(), ino));
+            let _ = dir.insert(
+                &mut entries,
+                "..",
                 InodeRef::new(fs.clone(), parent.unwrap_or(ino)),
             );
         }
@@ -416,13 +435,18 @@ impl DirNodeOps for MemoryNode {
         if entries.is_empty() {
             return Err(VfsError::NotFound);
         }
+        let mut ordered: Vec<_> = entries.iter().collect();
+        ordered.sort_unstable_by_key(|(_, entry)| entry.id);
         let mut count = 0;
-        for (i, (name, entry)) in entries.iter().enumerate().skip(offset as usize) {
+        for (name, entry) in ordered {
+            if entry.id < offset {
+                continue;
+            }
             if !sink.accept(
                 &name.0,
-                entry.ino,
-                entry.get().metadata.lock().node_type,
-                i as u64 + 1,
+                entry.inode.ino,
+                entry.inode.get().metadata.lock().node_type,
+                entry.id.saturating_add(1),
             ) {
                 return Ok(count);
             }
@@ -436,7 +460,7 @@ impl DirNodeOps for MemoryNode {
         let entries = dir.entries.lock();
 
         let entry = entries.get(name).ok_or(VfsError::NotFound)?;
-        let inode = entry.get();
+        let inode = entry.inode.get();
         let node_type = inode.metadata.lock().node_type;
         self.new_entry(name, node_type, inode)
     }
@@ -457,7 +481,11 @@ impl DirNodeOps for MemoryNode {
             return Err(VfsError::AlreadyExists);
         }
         let inode = Inode::new(&self.fs, Some(self.inode.ino), node_type, permission);
-        entries.insert(name.into(), InodeRef::new(self.fs.clone(), inode.ino));
+        let _ = dir.insert(
+            &mut entries,
+            name,
+            InodeRef::new(self.fs.clone(), inode.ino),
+        );
         self.new_entry(name, node_type, inode)
     }
 
@@ -475,7 +503,11 @@ impl DirNodeOps for MemoryNode {
         }
         let inode = target.inode.clone();
         let node_type = target.metadata()?.node_type;
-        entries.insert(name.into(), InodeRef::new(self.fs.clone(), inode.ino));
+        let _ = dir.insert(
+            &mut entries,
+            name,
+            InodeRef::new(self.fs.clone(), inode.ino),
+        );
         self.new_entry(name, node_type, inode)
     }
 
@@ -486,7 +518,7 @@ impl DirNodeOps for MemoryNode {
         let Some(entry) = entries.get(name) else {
             return Err(VfsError::NotFound);
         };
-        if let NodeContent::Dir(dir) = &entry.get().content {
+        if let NodeContent::Dir(dir) = &entry.inode.get().content {
             let mut children = dir.entries.lock();
             if children.len() > 2 {
                 return Err(VfsError::DirectoryNotEmpty);
@@ -518,19 +550,16 @@ impl DirNodeOps for MemoryNode {
             .remove(src_name)
             .ok_or(VfsError::NotFound)?;
         if self.inode.ino != dst_node.inode.ino
-            && let NodeContent::Dir(dir) = &src_entry.get().content
+            && let NodeContent::Dir(dir) = &src_entry.inode.get().content
         {
-            *dir.entries.lock().get_mut("..").unwrap() =
+            dir.entries.lock().get_mut("..").unwrap().inode =
                 InodeRef::new(self.fs.clone(), dst_node.inode.ino);
         }
-        let replaced = dst_node
-            .inode
-            .as_dir()?
-            .entries
-            .lock()
-            .insert(dst_name.into(), src_entry);
+        let dst = dst_node.inode.as_dir()?;
+        let mut entries = dst.entries.lock();
+        let replaced = dst.insert(&mut entries, dst_name, src_entry.inode);
         if let Some(replaced) = replaced
-            && let NodeContent::Dir(dir) = &replaced.get().content
+            && let NodeContent::Dir(dir) = &replaced.inode.get().content
         {
             dir.entries.lock().clear();
         }
