@@ -11,7 +11,10 @@ use linux_raw_sys::{
 };
 use starry_vm::{VmMutPtr, vm_read_slice, vm_write_slice};
 
-use crate::task::{AsThread, processes};
+use crate::{
+    config::UTS_RELEASE,
+    task::{AsThread, processes},
+};
 
 pub fn sys_getuid() -> AxResult<isize> {
     Ok(current().as_thread().proc_data.credentials().real_uid as isize)
@@ -175,8 +178,8 @@ const fn pad_str(info: &str) -> [c_char; 65] {
 const UTSNAME: new_utsname = new_utsname {
     sysname: pad_str("Linux"),
     nodename: pad_str("starry"),
-    release: pad_str("10.0.0"),
-    version: pad_str("10.0.0"),
+    release: pad_str(UTS_RELEASE),
+    version: pad_str(UTS_RELEASE),
     machine: pad_str(ARCH),
     domainname: pad_str("https://github.com/Starry-OS/StarryOS"),
 };

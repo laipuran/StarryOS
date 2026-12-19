@@ -1,5 +1,8 @@
 //! Architecture-specific configurations.
 
+/// Kernel release reported by `uname(2)` and used by compatibility file paths.
+pub const UTS_RELEASE: &str = "10.0.0";
+
 cfg_if::cfg_if! {
     if #[cfg(target_arch = "riscv64")] {
     #[rustfmt::skip]
