@@ -111,6 +111,17 @@ impl Termios {
 
 #[repr(C)]
 #[derive(Clone, Copy, AnyBitPattern)]
+pub struct Termio {
+    pub c_iflag: u16,
+    pub c_oflag: u16,
+    pub c_cflag: u16,
+    pub c_lflag: u16,
+    pub c_line: u8,
+    pub c_cc: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern)]
 pub struct Termios2 {
     termios: Termios,
     c_ispeed: speed_t,
@@ -129,6 +140,26 @@ impl Termios2 {
             c_ispeed: B38400,
             c_ospeed: B38400,
         }
+    }
+
+    pub fn to_termio(self) -> Termio {
+        Termio {
+            c_iflag: self.termios.c_iflag as u16,
+            c_oflag: self.termios.c_oflag as u16,
+            c_cflag: self.termios.c_cflag as u16,
+            c_lflag: self.termios.c_lflag as u16,
+            c_line: self.termios.c_line,
+            c_cc: self.termios.c_cc[..8].try_into().unwrap(),
+        }
+    }
+
+    pub fn apply_termio(&mut self, termio: Termio) {
+        self.termios.c_iflag = (self.termios.c_iflag & 0xffff_0000) | termio.c_iflag as u32;
+        self.termios.c_oflag = (self.termios.c_oflag & 0xffff_0000) | termio.c_oflag as u32;
+        self.termios.c_cflag = (self.termios.c_cflag & 0xffff_0000) | termio.c_cflag as u32;
+        self.termios.c_lflag = (self.termios.c_lflag & 0xffff_0000) | termio.c_lflag as u32;
+        self.termios.c_line = termio.c_line;
+        self.termios.c_cc[..8].copy_from_slice(&termio.c_cc);
     }
 }
 
