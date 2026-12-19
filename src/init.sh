@@ -55,6 +55,11 @@ activate_libc() {
 			'nobody:x:65534:' \
 			> /etc/group
 	fi
+	# Tests may invoke BusyBox applets through absolute /bin paths even though
+	# --install populated only the active libc directory. Reinstall applet
+	# links in /bin so they point at the busybox of the activated libc.
+	"$libc_busybox" find /bin -type l -delete
+	"$libc_busybox" --install -s /bin
 	"$libc_busybox" ln -sf "$libc_busybox" /bin/busybox
 	"$libc_busybox" ln -sf "$libc_busybox" /bin/true
 	if [ "$test_arch" = loongarch64 ]; then
