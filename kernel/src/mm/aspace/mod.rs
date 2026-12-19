@@ -252,6 +252,17 @@ impl AddrSpace {
     pub fn protect(&mut self, start: VirtAddr, size: usize, flags: MappingFlags) -> AxResult {
         self.validate_region(start, size)?;
 
+        let end = start + size;
+        for area in self.areas.iter() {
+            if area.start() >= end {
+                break;
+            }
+            if area.end() <= start {
+                continue;
+            }
+            area.backend().check_protect(flags)?;
+        }
+
         self.areas
             .protect(start, size, |_| Some(flags), &mut self.pt)?;
 

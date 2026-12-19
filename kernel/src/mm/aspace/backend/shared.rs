@@ -1,7 +1,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Deref;
 
-use axerrno::AxResult;
+use axerrno::{AxError, AxResult};
 use axhal::paging::{MappingFlags, PageSize, PageTableCursor};
 use axsync::Mutex;
 use memory_addr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange};
@@ -55,10 +55,18 @@ impl Drop for SharedPages {
 pub struct SharedBackend {
     start: VirtAddr,
     pages: Arc<SharedPages>,
+    may_write: bool,
 }
 impl SharedBackend {
     pub fn pages(&self) -> &Arc<SharedPages> {
         &self.pages
+    }
+
+    pub(crate) fn check_protect(&self, flags: MappingFlags) -> AxResult<()> {
+        if flags.contains(MappingFlags::WRITE) && !self.may_write {
+            return Err(AxError::PermissionDenied);
+        }
+        Ok(())
     }
 
     fn pages_starting_from(&self, start: VirtAddr) -> &[PhysAddr] {
@@ -105,6 +113,18 @@ impl BackendOps for SharedBackend {
 
 impl Backend {
     pub fn new_shared(start: VirtAddr, pages: Arc<SharedPages>) -> Self {
-        Self::Shared(SharedBackend { start, pages })
+        Self::new_shared_with_write(start, pages, true)
+    }
+
+    pub fn new_shared_with_write(
+        start: VirtAddr,
+        pages: Arc<SharedPages>,
+        may_write: bool,
+    ) -> Self {
+        Self::Shared(SharedBackend {
+            start,
+            pages,
+            may_write,
+        })
     }
 }

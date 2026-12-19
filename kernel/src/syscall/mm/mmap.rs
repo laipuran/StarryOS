@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 
 use axerrno::{AxError, AxResult};
-use axfs::FileBackend;
+use axfs::{FileBackend, FileFlags};
 use axhal::paging::{MappingFlags, PageSize};
 use axtask::current;
 use linux_raw_sys::general::*;
@@ -94,12 +94,6 @@ pub fn sys_mmap(
     fd: i32,
     offset: isize,
 ) -> AxResult<isize> {
-    if length == 0 {
-        return Err(AxError::InvalidInput);
-    }
-
-    let curr = current();
-    let mut aspace = curr.as_thread().proc_data.aspace.lock();
     let permission_flags = MmapProt::from_bits_truncate(prot);
     // TODO: check illegal flags for mmap
     let map_flags = match MmapFlags::from_bits(flags) {
@@ -112,6 +106,13 @@ pub fn sys_mmap(
             MmapFlags::from_bits_truncate(flags)
         }
     };
+    // Resolve the file descriptor before validating length and permissions so
+    // an invalid descriptor reports EBADF, matching Linux error precedence.
+    let file = if !map_flags.contains(MmapFlags::ANONYMOUS) {
+        Some(File::from_fd(fd)?)
+    } else {
+        None
+    };
     let map_type = map_flags & MmapFlags::TYPE;
     if !matches!(
         map_type,
@@ -119,7 +120,7 @@ pub fn sys_mmap(
     ) {
         return Err(AxError::InvalidInput);
     }
-    if map_flags.contains(MmapFlags::ANONYMOUS) != (fd <= 0) {
+    if map_flags.contains(MmapFlags::ANONYMOUS) && fd > 0 {
         return Err(AxError::InvalidInput);
     }
     if fd <= 0 && offset != 0 {
@@ -129,6 +130,24 @@ pub fn sys_mmap(
     if !PageSize::Size4K.is_aligned(offset) {
         return Err(AxError::InvalidInput);
     }
+    if length == 0 {
+        return Err(AxError::InvalidInput);
+    }
+    if let Some(file) = &file {
+        let file_flags = file.inner().flags();
+        if !file_flags.contains(FileFlags::READ) {
+            return Err(AxError::PermissionDenied);
+        }
+        if matches!(map_type, MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE)
+            && permission_flags.contains(MmapProt::WRITE)
+            && !file_flags.contains(FileFlags::WRITE)
+        {
+            return Err(AxError::PermissionDenied);
+        }
+    }
+
+    let curr = current();
+    let mut aspace = curr.as_thread().proc_data.aspace.lock();
 
     debug!(
         "sys_mmap <= addr: {addr:#x?}, length: {length:#x?}, prot: {permission_flags:?}, flags: \
@@ -171,12 +190,6 @@ pub fn sys_mmap(
             .ok_or(AxError::NoMemory)?
     };
 
-    let file = if fd > 0 {
-        Some(File::from_fd(fd)?)
-    } else {
-        None
-    };
-
     let backend = match map_type {
         MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE => {
             if let Some(file) = file {
@@ -202,6 +215,14 @@ pub fn sys_mmap(
                         match device.mmap() {
                             DeviceMmap::None => {
                                 return Err(AxError::NoSuchDevice);
+                            }
+                            DeviceMmap::Zero => {
+                                let may_write = file.flags().contains(FileFlags::WRITE);
+                                Backend::new_shared_with_write(
+                                    start,
+                                    Arc::new(SharedPages::new(length, PageSize::Size4K)?),
+                                    may_write,
+                                )
                             }
                             DeviceMmap::ReadOnly => {
                                 Backend::new_cow(start, page_size, backend, offset as u64, None)
