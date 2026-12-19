@@ -22,6 +22,7 @@ static GLOBAL_ALLOCATOR: GlobalAllocator = GlobalAllocator::new();
 
 const PAGE_SIZE: usize = 0x1000;
 const MIN_HEAP_SIZE: usize = 0x8000; // 32 K
+const MAX_EXPAND_SIZE: usize = 0x200_0000; // 32 MiB
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "slab")] {
@@ -147,10 +148,17 @@ impl GlobalAllocator {
                 return Ok(ptr);
             } else {
                 let old_size = balloc.total_bytes();
-                let expand_size = old_size
+                // Bound each expansion so a nearly full heap does not reserve
+                // hundreds of MiB from the page allocator in one request.
+                let mut expand_size = old_size
                     .max(layout.size())
                     .next_power_of_two()
                     .max(PAGE_SIZE);
+                if layout.size() <= MAX_EXPAND_SIZE {
+                    expand_size = expand_size.min(MAX_EXPAND_SIZE);
+                } else {
+                    expand_size = layout.size().next_power_of_two().max(PAGE_SIZE);
+                }
 
                 let mut try_size = expand_size;
                 let min_size = PAGE_SIZE.max(layout.size());
