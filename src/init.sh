@@ -93,6 +93,11 @@ activate_libc() {
 	fi
 	printf '#!/bin/sh\nexec /bin/sh "$@"\n' > /bin/bash
 	"$libc_busybox" chmod +x /bin/bash
+	# LTP tests locate helper resources and data files under
+	# $LTPROOT/testcases/{bin,data}, while the disk tree is rooted at
+	# /<libc>/ltp and tests start from /<libc> instead of /<libc>/ltp.
+	LTPROOT="$activated_libc/ltp"
+	export LTPROOT
 	PATH="$activated_libc/ltp/testcases/bin:$activated_libc:/bin:/usr/bin"
 	export PATH
 }
