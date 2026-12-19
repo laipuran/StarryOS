@@ -109,11 +109,17 @@ pub fn with_blocked_signals<R>(
     let sig = &curr.as_thread().signal;
 
     let old_blocked = blocked.map(|set| sig.set_blocked(set));
-    f().inspect(|_| {
-        if let Some(old) = old_blocked {
-            sig.set_blocked(old);
-        }
-    })
+    // Temporarily unblocking a signal that was already pending must interrupt
+    // the call before it sleeps; returning to user mode clears task interrupt.
+    let result = if blocked.is_some() && has_deliverable_signal() {
+        Err(AxError::Interrupted)
+    } else {
+        f()
+    };
+    if let Some(old) = old_blocked {
+        sig.set_blocked(old);
+    }
+    result
 }
 
 pub(super) fn send_signal_thread_inner(task: &TaskInner, thr: &Thread, sig: SignalInfo) {
