@@ -265,6 +265,10 @@ fs_bind_rbind37.sh
 fs_bind_rbind38.sh
 fs_bind_rbind39.sh
 fs_bind_regression.sh
+fsconfig02
+fsconfig03
+fsopen02
+fspick02
 fstat02
 fstat02_64
 fstat03
@@ -321,7 +325,9 @@ getpagesize01
 getpgid01
 getpgid02
 getpgrp01
+getpid01
 getpid02
+getppid01
 getppid02
 getpriority01
 getpriority02
@@ -356,6 +362,7 @@ inotify_init1_02
 ioctl05
 ioctl_ns07
 kill03
+kill05
 kill06
 kill07
 kill08
@@ -438,12 +445,15 @@ open07
 open09
 open10
 open12
+open_tree02
 openat02
 openat201
 openat203
 page01
 page02
 pathconf01
+pause01
+pause03
 pidfd_open01
 pidfd_open02
 pidfd_open03
@@ -487,6 +497,8 @@ read04
 readdir01
 readlink01
 readv01
+reboot01
+reboot02
 rename01
 rename03
 rename04
@@ -531,6 +543,12 @@ set_robust_list01
 set_tid_address01
 setegid01
 setegid02
+setfsgid01
+setfsgid02
+setfsgid03
+setfsuid01
+setfsuid02
+setfsuid03
 setgid01
 setgid02
 setgid03
@@ -634,6 +652,7 @@ symlink02
 symlink04
 sysinfo01
 sysinfo02
+syslog12
 tgkill01
 time01
 timer_delete01
