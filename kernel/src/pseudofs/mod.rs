@@ -8,7 +8,7 @@ mod fs;
 mod proc;
 mod tmp;
 
-use alloc::sync::Arc;
+use alloc::{format, sync::Arc};
 
 use axerrno::LinuxResult;
 use axfs::{FS_CONTEXT, FsContext};
@@ -48,6 +48,16 @@ impl<T: FileNodeOps> From<Arc<T>> for NodeOpsMux {
 
 const DIR_PERMISSION: NodePermission = NodePermission::from_bits_truncate(0o755);
 
+// Linux ABI capabilities that are actually implemented by this kernel. LTP's
+// kernel config probe only evaluates the symbols it asks for; unsupported
+// features stay undefined so their tests report TCONF instead of TBROK.
+const LINUX_KCONFIG: &str = concat!(
+    "# StarryOS Linux ABI capability declarations\n",
+    "CONFIG_BSD_PROCESS_ACCT=y\n",
+    "CONFIG_BSD_PROCESS_ACCT_V3=y\n",
+    "CONFIG_EVENTFD=y\n",
+);
+
 fn mount_at(fs: &FsContext, path: &str, mount_fs: Filesystem) -> LinuxResult<()> {
     if fs.resolve(path).is_err() {
         fs.create_dir(path, DIR_PERMISSION)?;
@@ -69,6 +79,14 @@ pub fn mount_all() -> LinuxResult<()> {
             fs.create_dir(path, DIR_PERMISSION)?;
         }
     }
+
+    if fs.resolve("/boot").is_err() {
+        fs.create_dir("/boot", DIR_PERMISSION)?;
+    }
+    fs.write(
+        format!("/boot/config-{}", crate::config::UTS_RELEASE),
+        LINUX_KCONFIG,
+    )?;
 
     mount_at(&fs, "/dev", dev::new_devfs())?;
     mount_at(&fs, "/dev/shm", tmp::MemoryFs::new())?;
