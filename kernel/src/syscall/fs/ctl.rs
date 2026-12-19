@@ -5,7 +5,7 @@ use core::{
     time::Duration,
 };
 
-use axerrno::{AxError, AxResult};
+use axerrno::{AxError, AxResult, LinuxError};
 use axfs::{FS_CONTEXT, FsContext};
 use axfs_ng_vfs::{
     Location, MetadataUpdate, NodePermission, NodeType,
@@ -19,8 +19,11 @@ use linux_raw_sys::{
 use memory_addr::PAGE_SIZE_4K;
 use starry_vm::{VmPtr, vm_write_slice};
 
+use super::stat::check_directory_search;
 use crate::{
-    file::{Directory, FileLike, get_file_like, resolve_at, with_fs, with_fs_at},
+    file::{
+        Directory, FileLike, get_file_like, resolve_at, resolve_at_with_check, with_fs, with_fs_at,
+    },
     mm::vm_load_string,
     syscall::sys::sys_geteuid,
     task::AsThread,
@@ -58,8 +61,18 @@ pub fn sys_chdir(path: *const c_char) -> AxResult<isize> {
     let path = vm_load_string(path)?;
     debug!("sys_chdir <= path: {path}");
 
+    let proc_data = current().as_thread().proc_data.clone();
+    let credentials = proc_data.credentials();
+    let uid = credentials.fsuid;
+    let gid = credentials.fsgid;
+    let groups = proc_data.supplementary_groups();
+    let mut check_search =
+        |directory: &Location| check_directory_search(directory, uid, gid, &groups);
+
     let mut fs = FS_CONTEXT.lock();
-    let entry = fs.resolve(path)?;
+    let entry = fs.resolve_with_check(path.as_str(), &mut check_search)?;
+    entry.check_is_dir()?;
+    check_directory_search(&entry, uid, gid, &groups)?;
     fs.set_current_dir(entry)?;
     Ok(0)
 }
@@ -425,13 +438,29 @@ pub fn sys_fchmod(fd: i32, mode: u32) -> AxResult<isize> {
 
 pub fn sys_fchmodat(dirfd: i32, path: *const c_char, mode: u32, flags: u32) -> AxResult<isize> {
     let path = path.nullable().map(vm_load_string).transpose()?;
-    resolve_at(dirfd, path.as_deref(), flags)?
+    let proc_data = current().as_thread().proc_data.clone();
+    let credentials = proc_data.credentials();
+    let uid = credentials.fsuid;
+    let gid = credentials.fsgid;
+    let groups = proc_data.supplementary_groups();
+    let mut check_search =
+        |directory: &Location| check_directory_search(directory, uid, gid, &groups);
+
+    let loc = resolve_at_with_check(dirfd, path.as_deref(), flags, &mut check_search)?
         .into_file()
-        .ok_or(AxError::BadFileDescriptor)?
-        .update_metadata(MetadataUpdate {
-            mode: Some(NodePermission::from_bits_truncate(mode as u16)),
-            ..Default::default()
-        })?;
+        .ok_or(AxError::BadFileDescriptor)?;
+    let metadata = loc.metadata()?;
+    if uid != 0 && uid != metadata.uid {
+        return Err(AxError::from(LinuxError::EPERM));
+    }
+    let mut mode = NodePermission::from_bits_truncate(mode as u16);
+    if uid != 0 && gid != metadata.gid && !groups.contains(&metadata.gid) {
+        mode.remove(NodePermission::SET_GID);
+    }
+    loc.update_metadata(MetadataUpdate {
+        mode: Some(mode),
+        ..Default::default()
+    })?;
     Ok(0)
 }
 
