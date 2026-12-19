@@ -8,7 +8,8 @@ use hashbrown::HashMap;
 
 use super::DirEntry;
 use crate::{
-    MetadataUpdate, Mutex, MutexGuard, NodeOps, NodePermission, NodeType, VfsError, VfsResult,
+    DeviceId, MetadataUpdate, Mutex, MutexGuard, NodeOps, NodePermission, NodeType, VfsError,
+    VfsResult,
     path::{DOT, DOTDOT, MAX_NAME_LEN, verify_entry_name},
 };
 
@@ -65,6 +66,25 @@ pub trait DirNodeOps: NodeOps {
         node_type: NodeType,
         permission: NodePermission,
     ) -> VfsResult<DirEntry>;
+
+    /// Creates a directory entry with a device number.
+    ///
+    /// The default implementation rejects device nodes with a non-zero device
+    /// number instead of silently creating them with a zero device ID.
+    fn create_with_rdev(
+        &self,
+        name: &str,
+        node_type: NodeType,
+        permission: NodePermission,
+        rdev: DeviceId,
+    ) -> VfsResult<DirEntry> {
+        if matches!(node_type, NodeType::CharacterDevice | NodeType::BlockDevice)
+            && rdev != DeviceId::default()
+        {
+            return Err(VfsError::OperationNotSupported);
+        }
+        self.create(name, node_type, permission)
+    }
 
     /// Creates a link to a node.
     fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry>;
@@ -270,6 +290,33 @@ impl DirNode {
     ) -> VfsResult<DirEntry> {
         verify_entry_name(name)?;
         self.create_locked(name, node_type, permission, &mut self.cache.lock())
+    }
+
+    fn create_with_rdev_locked(
+        &self,
+        name: &str,
+        node_type: NodeType,
+        permission: NodePermission,
+        rdev: DeviceId,
+        children: &mut DirChildren,
+    ) -> VfsResult<DirEntry> {
+        let entry = self
+            .ops
+            .create_with_rdev(name, node_type, permission, rdev)?;
+        children.insert(name.to_owned(), entry.clone());
+        Ok(entry)
+    }
+
+    /// Creates a directory entry with a device number.
+    pub fn create_with_rdev(
+        &self,
+        name: &str,
+        node_type: NodeType,
+        permission: NodePermission,
+        rdev: DeviceId,
+    ) -> VfsResult<DirEntry> {
+        verify_entry_name(name)?;
+        self.create_with_rdev_locked(name, node_type, permission, rdev, &mut self.cache.lock())
     }
 
     fn lock_both_cache<'a>(

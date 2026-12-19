@@ -8,7 +8,7 @@ use core::{
 use axerrno::{AxError, AxResult, LinuxError};
 use axfs::{FS_CONTEXT, FsContext};
 use axfs_ng_vfs::{
-    Location, MetadataUpdate, NodePermission, NodeType,
+    DeviceId, Location, MetadataUpdate, NodePermission, NodeType,
     path::{Component, Path},
 };
 use axtask::current;
@@ -19,7 +19,7 @@ use linux_raw_sys::{
 use memory_addr::PAGE_SIZE_4K;
 use starry_vm::{VmPtr, vm_write_slice};
 
-use super::stat::check_directory_search;
+use super::stat::{check_access_mode, check_directory_search};
 use crate::{
     file::{
         Directory, FileLike, get_file_like, resolve_at, resolve_at_with_check, with_fs, with_fs_at,
@@ -155,6 +155,78 @@ pub fn sys_mkdirat(dirfd: i32, path: *const c_char, mode: u32) -> AxResult<isize
         let created = fs.create_dir(&path, mode)?;
         created.update_metadata(MetadataUpdate {
             owner: Some((uid, gid)),
+            ..Default::default()
+        })?;
+        Ok(0)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn sys_mknod(path: *const c_char, mode: u32, dev: u32) -> AxResult<isize> {
+    sys_mknodat(AT_FDCWD, path, mode, dev)
+}
+
+pub fn sys_mknodat(dirfd: i32, path: *const c_char, mode: u32, dev: u32) -> AxResult<isize> {
+    let path = vm_load_string(path)?;
+    debug!("sys_mknodat <= dirfd: {dirfd}, path: {path:?}, mode: {mode:#o}, dev: {dev}");
+
+    let node_type = match mode & S_IFMT {
+        0 | S_IFREG => NodeType::RegularFile,
+        S_IFIFO => NodeType::Fifo,
+        S_IFCHR => NodeType::CharacterDevice,
+        S_IFBLK => NodeType::BlockDevice,
+        S_IFSOCK => NodeType::Socket,
+        _ => return Err(AxError::InvalidInput),
+    };
+    if path.is_empty() {
+        return Err(AxError::NotFound);
+    }
+
+    let proc_data = current().as_thread().proc_data.clone();
+    let credentials = proc_data.credentials();
+    let uid = credentials.fsuid;
+    let gid = credentials.fsgid;
+    let groups = proc_data.supplementary_groups();
+    let umask = proc_data.umask();
+    let mut permission = NodePermission::from_bits_truncate(((mode & 0o7777) & !umask) as u16);
+    let rdev = match node_type {
+        NodeType::CharacterDevice | NodeType::BlockDevice => DeviceId(dev as u64),
+        _ => DeviceId::default(),
+    };
+
+    with_fs_at(dirfd, &path, |fs| {
+        let vfs_path = Path::new(path.as_str());
+        if matches!(
+            vfs_path.components().next_back(),
+            None | Some(Component::RootDir | Component::CurDir | Component::ParentDir)
+        ) && fs.resolve_no_follow(vfs_path).is_ok()
+        {
+            return Err(AxError::AlreadyExists);
+        }
+        let (parent, name) = fs.resolve_nonexistent(vfs_path)?;
+        let metadata = parent.metadata()?;
+        check_access_mode(
+            metadata.mode.bits(),
+            metadata.uid,
+            metadata.gid,
+            uid,
+            gid,
+            &groups,
+            W_OK | X_OK,
+        )?;
+
+        let mut owner_gid = gid;
+        if metadata.mode.contains(NodePermission::SET_GID) {
+            owner_gid = metadata.gid;
+            let in_group = gid == metadata.gid || groups.contains(&metadata.gid);
+            if permission.contains(NodePermission::SET_GID) && !in_group && uid != 0 {
+                permission.remove(NodePermission::SET_GID);
+            }
+        }
+
+        let created = parent.create_with_rdev(name, node_type, permission, rdev)?;
+        created.update_metadata(MetadataUpdate {
+            owner: Some((uid, owner_gid)),
             ..Default::default()
         })?;
         Ok(0)
