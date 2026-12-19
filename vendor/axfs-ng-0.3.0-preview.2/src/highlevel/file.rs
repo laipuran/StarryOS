@@ -792,7 +792,7 @@ impl CachedFile {
     }
 
     /// Reserve space on capacity-limited tmpfs mounts before extending the file.
-    pub fn preallocate(&self, range: Range<u64>) -> VfsResult<()> {
+    pub fn preallocate(&self, range: Range<u64>, keep_size: bool) -> VfsResult<()> {
         if !self.in_memory || range.is_empty() {
             return Err(VfsError::InvalidInput);
         }
@@ -816,7 +816,11 @@ impl CachedFile {
                     added.push(pn);
                 }
             }
-            self.extend_len_locked(file, &mut cache, old_len, range.end)
+            if keep_size {
+                Ok(())
+            } else {
+                self.extend_len_locked(file, &mut cache, old_len, range.end)
+            }
         })();
         if result.is_err() {
             // Existing pages, including reservations by earlier calls, must survive.
