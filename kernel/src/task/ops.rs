@@ -4,14 +4,14 @@ use alloc::{
 };
 use core::{
     ffi::c_long,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use axerrno::{AxError, AxResult};
 use axtask::{AxTaskRef, TaskInner, WeakAxTaskRef, current};
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::general::{FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS, ROBUST_LIST_LIMIT};
-use spin::RwLock;
+use spin::{Mutex, RwLock};
 use starry_process::{Pid, ProcessGroup, Session, init_proc};
 use starry_signal::{SignalInfo, SignalSet, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
@@ -31,15 +31,71 @@ static PROCESS_GROUP_TABLE: RwLock<WeakMap<Pid, Weak<ProcessGroup>>> = RwLock::n
 
 static SESSION_TABLE: RwLock<WeakMap<Pid, Weak<Session>>> = RwLock::new(WeakMap::new());
 
-// PID 1 belongs to init. User-visible TIDs must fit in the futex owner word.
-static NEXT_TID: AtomicU32 = AtomicU32::new(2);
+/// Maximum user-visible PID/TID value, also reported as `/proc/sys/kernel/pid_max`.
+pub const PID_MAX: Pid = 32768;
+
+// User-visible TIDs also serve as futex owner IDs.
+const _: () = assert!(PID_MAX <= FUTEX_TID_MASK);
+
+const PID_WORDS: usize = PID_MAX as usize / 64 + 1;
+const FIRST_PID: Pid = 2;
+
+// PID 1 belongs to init and is never allocated from this range.
+static PID_USED: [AtomicU64; PID_WORDS] = [const { AtomicU64::new(0) }; PID_WORDS];
+
+struct PidAllocator {
+    next: Pid,
+}
+
+impl PidAllocator {
+    const fn new() -> Self {
+        Self { next: FIRST_PID }
+    }
+
+    fn allocate(&mut self) -> Option<Pid> {
+        // PID numbers are reused after exit/reap, but never while a live task,
+        // process, process group, or session still refers to the number.
+        for _ in FIRST_PID..=PID_MAX {
+            let pid = self.next;
+            self.next = if pid == PID_MAX { FIRST_PID } else { pid + 1 };
+            let word = &PID_USED[pid as usize / 64];
+            let mask = 1u64 << (pid % 64);
+            if word.load(Ordering::Acquire) & mask != 0 || pid_has_live_reference(pid) {
+                continue;
+            }
+            if word.fetch_or(mask, Ordering::AcqRel) & mask == 0 {
+                return Some(pid);
+            }
+        }
+        None
+    }
+}
+
+static PID_ALLOCATOR: Mutex<PidAllocator> = Mutex::new(PidAllocator::new());
+
+fn pid_has_live_reference(pid: Pid) -> bool {
+    if TASK_TABLE.read().get(&pid).is_some() {
+        return true;
+    }
+    if PROCESS_TABLE.read().get(&pid).is_some() {
+        return true;
+    }
+    if PROCESS_GROUP_TABLE.read().get(&pid).is_some() {
+        return true;
+    }
+    SESSION_TABLE.read().get(&pid).is_some()
+}
 
 pub(crate) fn alloc_tid() -> AxResult<Pid> {
-    NEXT_TID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |tid| {
-            (tid <= FUTEX_TID_MASK).then_some(tid + 1)
-        })
-        .map_err(|_| AxError::WouldBlock)
+    PID_ALLOCATOR.lock().allocate().ok_or(AxError::WouldBlock)
+}
+
+pub(crate) fn release_pid(pid: Pid) {
+    if (FIRST_PID..=PID_MAX).contains(&pid) {
+        let word = &PID_USED[pid as usize / 64];
+        let mask = 1u64 << (pid % 64);
+        word.fetch_and(!mask, Ordering::AcqRel);
+    }
 }
 
 /// Cleanup expired entries in the task tables.

@@ -174,6 +174,16 @@ impl Thread {
     }
 }
 
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // The process leader's PID remains reserved until wait reaps the zombie.
+        // Other thread TIDs become reusable once their task is gone.
+        if self.tid != self.proc_data.proc.pid() {
+            release_pid(self.tid);
+        }
+    }
+}
+
 #[extern_trait]
 impl TaskExt for Box<Thread> {
     fn on_enter(&self) {

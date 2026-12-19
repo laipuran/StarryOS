@@ -15,7 +15,7 @@ use linux_raw_sys::general::{
 use starry_process::{Pid, Process};
 use starry_vm::{VmMutPtr, VmPtr};
 
-use crate::task::AsThread;
+use crate::task::{AsThread, release_pid};
 
 bitflags! {
     #[derive(Debug)]
@@ -128,13 +128,15 @@ pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isiz
         // Reparenting can change the set of eligible children while we sleep.
         let children = pid.children(proc)?;
         if let Some(child) = children.iter().find(|child| child.is_zombie()) {
+            let child_pid = child.pid();
             if !options.contains(WaitOptions::WNOWAIT) {
                 child.free();
+                release_pid(child_pid);
             }
             if let Some(exit_code) = exit_code.nullable() {
                 exit_code.vm_write(child.exit_code())?;
             }
-            Ok(Some(child.pid() as _))
+            Ok(Some(child_pid as _))
         } else {
             let status_event = children.iter().find_map(|child| {
                 let data = crate::task::get_process_data(child.pid()).ok()?;
@@ -232,9 +234,11 @@ pub fn sys_waitid(
             } else {
                 (CLD_KILLED as i32, wait_status & 0x7f)
             };
-            write_info(child.pid(), code, status)?;
+            let child_pid = child.pid();
+            write_info(child_pid, code, status)?;
             if !options.contains(WaitOptions::WNOWAIT) {
                 child.free();
+                release_pid(child_pid);
             }
             Ok(Some(0))
         } else {
