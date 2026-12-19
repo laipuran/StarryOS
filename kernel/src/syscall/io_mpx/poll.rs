@@ -104,7 +104,15 @@ pub fn sys_ppoll(
     sigsetsize: usize,
 ) -> AxResult<isize> {
     check_sigset_size(sigsetsize)?;
-    let fds = fds.get_as_mut_slice(nfds.try_into().map_err(|_| AxError::InvalidInput)?)?;
+    let nfds = nfds.try_into().map_err(|_| AxError::InvalidInput)?;
+    let mut empty = [];
+    let fds = if nfds == 0 {
+        // libc pause() uses ppoll(NULL, 0, NULL, NULL) on architectures without
+        // a dedicated pause syscall, so a zero-length list may have a NULL ptr.
+        &mut empty[..]
+    } else {
+        fds.get_as_mut_slice(nfds)?
+    };
     let timeout = nullable!(timeout.get_as_ref())?
         .map(|ts| ts.try_into_time_value())
         .transpose()?;
