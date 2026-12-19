@@ -1,4 +1,4 @@
-use alloc::{borrow::ToOwned, string::String, sync::Arc};
+use alloc::{borrow::ToOwned, string::String, sync::Arc, vec::Vec};
 use core::{
     any::Any,
     borrow::Borrow,
@@ -11,7 +11,7 @@ use core::{
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileNodeOps, Filesystem,
     FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    PageCharge, Reference, StatFs, VfsError, VfsResult, WeakDirEntry,
+    PageCharge, Reference, StatFs, VfsError, VfsResult, WeakDirEntry, XATTR_CREATE, XATTR_REPLACE,
 };
 use axpoll::{IoEvents, Pollable};
 use axsync::Mutex;
@@ -161,6 +161,7 @@ struct Inode {
     ino: u64,
     metadata: Mutex<Metadata>,
     content: NodeContent,
+    xattrs: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl Inode {
@@ -197,6 +198,7 @@ impl Inode {
             ino,
             metadata: Mutex::new(metadata),
             content,
+            xattrs: Mutex::default(),
         });
         entry.insert(result.clone());
         drop(inodes);
@@ -330,6 +332,41 @@ impl NodeOps for MemoryNode {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::ALWAYS_CACHE
+    }
+
+    fn get_xattr(&self, name: &str) -> VfsResult<Vec<u8>> {
+        self.inode
+            .xattrs
+            .lock()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| VfsError::from(axerrno::LinuxError::ENODATA))
+    }
+
+    fn list_xattrs(&self) -> VfsResult<Vec<String>> {
+        Ok(self.inode.xattrs.lock().keys().cloned().collect())
+    }
+
+    fn set_xattr(&self, name: &str, value: &[u8], flags: u32) -> VfsResult<()> {
+        let mut xattrs = self.inode.xattrs.lock();
+        let exists = xattrs.contains_key(name);
+        if flags & XATTR_REPLACE != 0 && !exists {
+            return Err(VfsError::from(axerrno::LinuxError::ENODATA));
+        }
+        if flags & XATTR_CREATE != 0 && exists {
+            return Err(VfsError::AlreadyExists);
+        }
+        xattrs.insert(name.to_owned(), value.to_vec());
+        Ok(())
+    }
+
+    fn remove_xattr(&self, name: &str) -> VfsResult<()> {
+        self.inode
+            .xattrs
+            .lock()
+            .remove(name)
+            .map(|_| ())
+            .ok_or_else(|| VfsError::from(axerrno::LinuxError::ENODATA))
     }
 }
 
