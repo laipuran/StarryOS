@@ -38,6 +38,8 @@ impl TryFrom<Clone3Args> for CloneArgs {
 
         let flags = CloneFlags::from_bits_truncate(args.flags);
 
+        // clone3(2) rejects an exit signal with CLONE_PARENT or CLONE_THREAD;
+        // clone(2) accepts that combination, so this check stays clone3-specific.
         if args.exit_signal > 0 && flags.intersects(CloneFlags::THREAD | CloneFlags::PARENT) {
             return Err(AxError::InvalidInput);
         }
