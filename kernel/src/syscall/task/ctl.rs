@@ -267,6 +267,17 @@ pub fn sys_prctl(
     debug!("sys_prctl <= option: {option}, args: {arg2}, {arg3}, {arg4}, {arg5}");
 
     match option {
+        PR_SET_PDEATHSIG => {
+            // Linux accepts zero (clear) or signal numbers 1..=64.
+            if arg2 > 64 {
+                return Err(AxError::InvalidInput);
+            }
+            current().as_thread().set_pdeath_signal(arg2 as u32);
+        }
+        PR_GET_PDEATHSIG => {
+            let signal = current().as_thread().pdeath_signal();
+            (arg2 as *mut i32).vm_write(signal as i32)?;
+        }
         PR_SET_NAME => {
             let s = vm_load_string(arg2 as *const c_char)?;
             current().set_name(&s);

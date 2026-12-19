@@ -317,7 +317,26 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         crate::file::locks::release_process_locks(process.pid());
         crate::syscall::acct::account_exit(&thr.proc_data);
         crate::syscall::clear_proc_sem(process.pid());
+        let children = process.children();
         let (parent, adopted_zombie) = process.exit();
+        for child in children {
+            for tid in child.threads() {
+                let Ok(task) = get_task(tid) else {
+                    continue;
+                };
+                let Some(thr) = task.try_as_thread() else {
+                    continue;
+                };
+                let signal = thr.pdeath_signal();
+                if signal == 0 {
+                    continue;
+                }
+                if let Some(signo) = Signo::from_repr(signal as u8) {
+                    let _ =
+                        send_signal_to_process(child.pid(), Some(SignalInfo::new_kernel(signo)));
+                }
+            }
+        }
         let notify = |pid, signal: Option<Signo>| {
             if let Some(signo) = signal {
                 let _ = send_signal_to_process(pid, Some(SignalInfo::new_kernel(signo)));

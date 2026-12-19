@@ -11,9 +11,11 @@ use axhal::{
     paging::{MappingFlags, PageSize},
 };
 use axsync::Mutex;
+use axtask::current;
 use kernel_elf_parser::{
     AuxEntry, ELFHeaders, ELFHeadersBuilder, ELFParser, app_stack_region_with_execfn,
 };
+use linux_raw_sys::general::X_OK;
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use ouroboros::self_referencing;
 use uluru::LRUCache;
@@ -21,6 +23,8 @@ use uluru::LRUCache;
 use crate::{
     config::{USER_SPACE_BASE, USER_SPACE_SIZE},
     mm::aspace::{AddrSpace, Backend},
+    syscall::check_access_mode,
+    task::AsThread,
 };
 
 /// Creates a new empty user address space.
@@ -269,6 +273,8 @@ pub fn clear_elf_cache() {
 /// - `args`: The arguments of the user app. The first argument is the path of
 ///   the user app.
 /// - `envs`: The environment variables of the user app.
+/// - `check_exec_access`: Whether to enforce execute permission for the
+///   executable and any script interpreter.
 ///
 /// # Returns
 /// - The entry point of the user app.
@@ -278,11 +284,35 @@ pub fn load_user_app(
     path: Option<&str>,
     args: &[String],
     envs: &[String],
+    check_exec_access: bool,
 ) -> AxResult<(VirtAddr, VirtAddr)> {
     let execfn = path
         .or_else(|| args.first().map(String::as_str))
         .ok_or(AxError::InvalidInput)?;
-    load_user_app_with_execfn(uspace, path, args, envs, execfn)
+    load_user_app_with_execfn(uspace, path, args, envs, execfn, check_exec_access)
+}
+
+fn check_exec_access(path: &str) -> AxResult<()> {
+    let curr = current();
+    let proc_data = &curr.as_thread().proc_data;
+    let credentials = proc_data.credentials();
+    let groups = proc_data.supplementary_groups();
+    let loc = FS_CONTEXT.lock().resolve(path)?;
+    // vfat exposes a synthetic 0666 mode for every file; keep its files
+    // executable as before instead of rejecting them in the permission check.
+    if loc.filesystem().name() == "vfat" {
+        return Ok(());
+    }
+    let metadata = loc.metadata()?;
+    check_access_mode(
+        metadata.mode.bits(),
+        metadata.uid,
+        metadata.gid,
+        credentials.effective_uid,
+        credentials.effective_gid,
+        &groups,
+        X_OK,
+    )
 }
 
 fn load_user_app_with_execfn(
@@ -291,10 +321,15 @@ fn load_user_app_with_execfn(
     args: &[String],
     envs: &[String],
     execfn: &str,
+    check_exec: bool,
 ) -> AxResult<(VirtAddr, VirtAddr)> {
     let path = path
         .or_else(|| args.first().map(String::as_str))
         .ok_or(AxError::InvalidInput)?;
+
+    if check_exec {
+        check_exec_access(path)?;
+    }
 
     // FIXME: impl `/proc/self/exe` to let busybox retry running
     if path.ends_with(".sh") {
@@ -302,7 +337,7 @@ fn load_user_app_with_execfn(
             .chain(iter::once(path.to_owned()))
             .chain(args.iter().skip(1).cloned())
             .collect();
-        return load_user_app_with_execfn(uspace, None, &new_args, envs, execfn);
+        return load_user_app_with_execfn(uspace, None, &new_args, envs, execfn, check_exec);
     }
 
     let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, path)? } {
@@ -320,7 +355,9 @@ fn load_user_app_with_execfn(
                     .chain(iter::once(path.to_owned()))
                     .chain(args.iter().skip(1).cloned())
                     .collect();
-                return load_user_app_with_execfn(uspace, None, &new_args, envs, execfn);
+                return load_user_app_with_execfn(
+                    uspace, None, &new_args, envs, execfn, check_exec,
+                );
             }
             return Err(AxError::InvalidExecutable);
         }

@@ -47,6 +47,9 @@ pub struct Thread {
     /// The head of the robust list
     robust_list_head: AtomicUsize,
 
+    /// Parent-death signal configured by prctl(PR_SET_PDEATHSIG)
+    pdeath_signal: AtomicU32,
+
     /// The thread-level signal manager
     pub signal: Arc<ThreadSignalManager>,
 
@@ -76,6 +79,7 @@ impl Thread {
             files: RwLock::new(Some(files)),
             clear_child_tid: AtomicUsize::new(0),
             robust_list_head: AtomicUsize::new(0),
+            pdeath_signal: AtomicU32::new(0),
             time: SpinNoIrq::new(TimeManager::new()),
             exit: Arc::new(AtomicBool::new(false)),
             oom_score_adj: AtomicI32::new(200),
@@ -140,6 +144,16 @@ impl Thread {
     pub fn set_robust_list_head(&self, robust_list_head: usize) {
         self.robust_list_head
             .store(robust_list_head, Ordering::SeqCst);
+    }
+
+    /// Get the parent-death signal, or zero when unset.
+    pub fn pdeath_signal(&self) -> u32 {
+        self.pdeath_signal.load(Ordering::SeqCst)
+    }
+
+    /// Set the parent-death signal. The caller validates the signal number.
+    pub fn set_pdeath_signal(&self, signal: u32) {
+        self.pdeath_signal.store(signal, Ordering::SeqCst);
     }
 
     /// Get the oom score adjustment value.

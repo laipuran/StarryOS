@@ -59,7 +59,7 @@ pub fn sys_execve(
 
     let mut aspace = proc_data.aspace.lock();
     let (entry_point, user_stack_base) =
-        load_user_app(&mut aspace, Some(path.as_str()), &args, &envs)?;
+        load_user_app(&mut aspace, Some(path.as_str()), &args, &envs, true)?;
     drop(aspace);
 
     let loc = FS_CONTEXT.lock().resolve(&path)?;
