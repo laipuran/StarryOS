@@ -13,7 +13,7 @@ use super::{
     MSG_STAT, has_ipc_permission, next_ipc_id,
 };
 use crate::{
-    syscall::{sys_getgid, sys_getuid},
+    syscall::{sys_getegid, sys_geteuid},
     task::AsThread,
     time::realtime,
 };
@@ -337,8 +337,8 @@ pub struct UserMsgbuf {
 }
 
 pub fn sys_msgget(key: i32, msgflg: i32) -> AxResult<isize> {
-    let current_uid = sys_getuid()? as u32;
-    let current_gid = sys_getgid()? as u32;
+    let current_uid = sys_geteuid()? as u32;
+    let current_gid = sys_getegid()? as u32;
 
     let mut msg_manager = MSG_MANAGER.lock();
 
@@ -424,8 +424,8 @@ pub fn sys_msgsnd(
     let current = current();
     let thread = current.as_thread();
     let proc_data = &thread.proc_data;
-    let current_uid = sys_getuid()? as u32;
-    let current_gid = sys_getgid()? as u32;
+    let current_uid = sys_geteuid()? as u32;
+    let current_gid = sys_getegid()? as u32;
     let current_pid = proc_data.proc.pid();
     let flags = MsgSndFlags::from_bits_truncate(msgflg);
 
@@ -517,8 +517,8 @@ pub fn sys_msgrcv(
     let current = current();
     let thread = current.as_thread();
     let proc_data = &thread.proc_data;
-    let current_uid = sys_getuid()? as u32;
-    let current_gid = sys_getgid()? as u32;
+    let current_uid = sys_geteuid()? as u32;
+    let current_gid = sys_getegid()? as u32;
     let current_pid = proc_data.proc.pid();
 
     // Check validity of flag combinations
@@ -662,8 +662,8 @@ pub fn sys_msgrcv(
 
 pub fn sys_msgctl(msqid: i32, cmd: i32, buf: usize) -> AxResult<isize> {
     //  Get current process information
-    let current_uid = sys_getuid()? as u32;
-    let current_gid = sys_getgid()? as u32;
+    let current_uid = sys_geteuid()? as u32;
+    let current_gid = sys_getegid()? as u32;
     let is_privileged = current_uid == 0; // root user check
 
     // Validate command code
