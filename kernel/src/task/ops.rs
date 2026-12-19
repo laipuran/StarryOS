@@ -260,6 +260,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         super::posix::clear(&thr.proc_data);
         crate::file::locks::release_process_locks(process.pid());
         crate::syscall::acct::account_exit(&thr.proc_data);
+        crate::syscall::clear_proc_sem(process.pid());
         let (parent, adopted_zombie) = process.exit();
         let notify = |pid, signal: Option<Signo>| {
             if let Some(signo) = signal {
