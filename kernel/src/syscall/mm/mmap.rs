@@ -5,7 +5,7 @@ use axfs::{FileBackend, FileFlags};
 use axhal::paging::{MappingFlags, PageSize};
 use axtask::current;
 use linux_raw_sys::general::*;
-use memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange, align_up_4k};
+use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange, align_up_4k};
 
 use crate::{
     file::{File, FileLike},
@@ -348,6 +348,22 @@ pub fn sys_mremap(addr: usize, old_size: usize, new_size: usize, flags: u32) -> 
 
 pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> AxResult<isize> {
     debug!("sys_madvise <= addr: {addr:#x}, length: {length:x}, advice: {advice:#x}");
+    if advice == MADV_DONTNEED as i32 {
+        let start = VirtAddr::from(addr);
+        if !start.is_aligned(PAGE_SIZE_4K) {
+            return Err(AxError::InvalidInput);
+        }
+        if length == 0 {
+            return Ok(0);
+        }
+        let size = length
+            .checked_add(PAGE_SIZE_4K - 1)
+            .ok_or(AxError::NoMemory)?
+            & !(PAGE_SIZE_4K - 1);
+        let curr = current();
+        let mut aspace = curr.as_thread().proc_data.aspace.lock();
+        aspace.madvise_dontneed(start, size)?;
+    }
     Ok(0)
 }
 
