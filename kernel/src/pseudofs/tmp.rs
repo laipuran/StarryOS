@@ -86,6 +86,7 @@ impl MemoryFs {
             None,
             NodeType::Directory,
             NodePermission::from_bits_truncate(0o755),
+            DeviceId::default(),
         );
         *fs.root.lock() = Some(DirEntry::new_dir(
             |this| DirNode::new(MemoryNode::new(fs.clone(), root_ino, Some(this))),
@@ -188,6 +189,7 @@ impl Inode {
         parent: Option<u64>,
         node_type: NodeType,
         permission: NodePermission,
+        rdev: DeviceId,
     ) -> Arc<Inode> {
         let mut inodes = fs.inodes.lock();
         let entry = inodes.vacant_entry();
@@ -203,7 +205,7 @@ impl Inode {
             size: 0,
             block_size: PAGE_SIZE_4K as u64,
             blocks: 0,
-            rdev: DeviceId::default(),
+            rdev,
             atime: Duration::default(),
             mtime: Duration::default(),
             ctime: Duration::default(),
@@ -298,6 +300,31 @@ impl MemoryNode {
                 reference,
             )
         })
+    }
+
+    fn create_inner(
+        &self,
+        name: &str,
+        node_type: NodeType,
+        permission: NodePermission,
+        rdev: DeviceId,
+    ) -> VfsResult<DirEntry> {
+        let dir = self.inode.as_dir()?;
+        let mut entries = dir.entries.lock();
+
+        if entries.is_empty() {
+            return Err(VfsError::NotFound);
+        }
+        if entries.contains_key(name) {
+            return Err(VfsError::AlreadyExists);
+        }
+        let inode = Inode::new(&self.fs, Some(self.inode.ino), node_type, permission, rdev);
+        let _ = dir.insert(
+            &mut entries,
+            name,
+            InodeRef::new(self.fs.clone(), inode.ino),
+        );
+        self.new_entry(name, node_type, inode)
     }
 }
 
@@ -471,22 +498,17 @@ impl DirNodeOps for MemoryNode {
         node_type: NodeType,
         permission: NodePermission,
     ) -> VfsResult<DirEntry> {
-        let dir = self.inode.as_dir()?;
-        let mut entries = dir.entries.lock();
+        self.create_inner(name, node_type, permission, DeviceId::default())
+    }
 
-        if entries.is_empty() {
-            return Err(VfsError::NotFound);
-        }
-        if entries.contains_key(name) {
-            return Err(VfsError::AlreadyExists);
-        }
-        let inode = Inode::new(&self.fs, Some(self.inode.ino), node_type, permission);
-        let _ = dir.insert(
-            &mut entries,
-            name,
-            InodeRef::new(self.fs.clone(), inode.ino),
-        );
-        self.new_entry(name, node_type, inode)
+    fn create_with_rdev(
+        &self,
+        name: &str,
+        node_type: NodeType,
+        permission: NodePermission,
+        rdev: DeviceId,
+    ) -> VfsResult<DirEntry> {
+        self.create_inner(name, node_type, permission, rdev)
     }
 
     fn link(&self, name: &str, target: &DirEntry) -> VfsResult<DirEntry> {

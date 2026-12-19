@@ -8,8 +8,8 @@ use inherit_methods_macro::inherit_methods;
 pub use tree::{MountPropagation, Mountpoint};
 
 use crate::{
-    DirEntry, DirEntrySink, FilesystemOps, Metadata, MetadataUpdate, MutexGuard, NodeFlags,
-    NodePermission, NodeType, OpenOptions, TypeMap, VfsError, VfsResult,
+    DeviceId, DirEntry, DirEntrySink, FilesystemOps, Metadata, MetadataUpdate, MutexGuard,
+    NodeFlags, NodePermission, NodeType, OpenOptions, TypeMap, VfsError, VfsResult,
     path::{DOT, DOTDOT, PathBuf},
 };
 
@@ -187,6 +187,22 @@ impl Location {
         self.entry
             .as_dir()?
             .create(name, node_type, permission)
+            .map(|entry| self.wrap(entry))
+    }
+
+    pub fn create_with_rdev(
+        &self,
+        name: &str,
+        node_type: NodeType,
+        permission: NodePermission,
+        rdev: DeviceId,
+    ) -> VfsResult<Self> {
+        if self.is_read_only() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        self.entry
+            .as_dir()?
+            .create_with_rdev(name, node_type, permission, rdev)
             .map(|entry| self.wrap(entry))
     }
 
