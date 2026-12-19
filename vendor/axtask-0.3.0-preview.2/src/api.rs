@@ -246,8 +246,15 @@ pub fn exit(exit_code: i32) -> ! {
 pub fn run_idle() -> ! {
     loop {
         yield_now();
-        #[cfg(all(feature = "irq", target_arch = "loongarch64"))]
-        if axconfig::PLATFORM == "loongarch64-qemu-virt" && crate::future::poll_idle_timers() {
+        #[cfg(all(
+            feature = "irq",
+            any(target_arch = "loongarch64", target_arch = "riscv64")
+        ))]
+        if matches!(
+            axconfig::PLATFORM,
+            "loongarch64-qemu-virt" | "riscv64-qemu-virt"
+        ) && crate::future::poll_idle_timers()
+        {
             core::hint::spin_loop();
             continue;
         }

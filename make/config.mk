@@ -6,7 +6,7 @@ config_args := \
   -w 'platform="$(PLAT_NAME)"' \
   -o "$(OUT_CONFIG)"
 
-ifeq ($(PLAT_NAME),loongarch64-qemu-virt)
+ifneq ($(filter $(PLAT_NAME),loongarch64-qemu-virt riscv64-qemu-virt),)
   config_args += -w 'ticks-per-sec=1000'
 endif
 
