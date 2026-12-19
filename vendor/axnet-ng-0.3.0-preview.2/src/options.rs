@@ -66,6 +66,7 @@ define_options! {
     SendBuffer(usize),
     ReceiveBuffer(usize),
     KeepAlive(bool),
+    OobInline(bool),
     SendTimeout(Duration),
     ReceiveTimeout(Duration),
     SendBufferForce(usize),

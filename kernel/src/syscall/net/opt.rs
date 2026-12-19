@@ -2,11 +2,16 @@ use core::mem::{offset_of, size_of};
 
 use axerrno::{AxError, AxResult, LinuxError};
 use axnet::options::{Configurable, GetSocketOption, Ipv4MulticastGroup, SetSocketOption};
-use linux_raw_sys::net::socklen_t;
+use axtask::current;
+use linux_raw_sys::{
+    general::CAP_NET_ADMIN,
+    net::{SOL_ICMPV6, SOL_IPV6, SOL_SOCKET, SOL_UDP, socklen_t},
+};
 
 use crate::{
     file::{FileLike, Socket},
     mm::{UserConstPtr, UserPtr},
+    task::AsThread,
 };
 
 const ICMP6_FILTER: u32 = 1;
@@ -37,6 +42,15 @@ fn ipv6_recv_option(level: u32, name: u32) -> Option<axnet::raw::RecvControl> {
 const PROTO_TCP: u32 = linux_raw_sys::net::IPPROTO_TCP as u32;
 
 const PROTO_IP: u32 = linux_raw_sys::net::IPPROTO_IP as u32;
+
+fn getsockopt_level_supported(socket: &axnet::Socket, level: u32) -> bool {
+    match socket {
+        axnet::Socket::Tcp(_) => matches!(level, SOL_SOCKET | PROTO_IP | PROTO_TCP),
+        axnet::Socket::Udp(_) => matches!(level, SOL_SOCKET | PROTO_IP | SOL_UDP),
+        axnet::Socket::RawV6(_) => matches!(level, SOL_SOCKET | SOL_IPV6 | SOL_ICMPV6),
+        _ => level == SOL_SOCKET,
+    }
+}
 fn parse_multicast_group(
     optval: UserConstPtr<u8>,
     optlen: socklen_t,
@@ -88,6 +102,18 @@ mod conv {
         }
 
         pub fn rust_to_sys(val: T) -> AxResult<i32> {
+            val.try_into().map_err(|_| AxError::InvalidInput)
+        }
+    }
+
+    pub struct Uint<T>(T);
+
+    impl<T: TryFrom<u32> + TryInto<u32>> Uint<T> {
+        pub fn sys_to_rust(val: u32) -> AxResult<T> {
+            T::try_from(val).map_err(|_| AxError::InvalidInput)
+        }
+
+        pub fn rust_to_sys(val: T) -> AxResult<u32> {
             val.try_into().map_err(|_| AxError::InvalidInput)
         }
     }
@@ -148,8 +174,10 @@ macro_rules! call_dispatch {
             (SOL_SOCKET, SO_ERROR) => Error,
             (SOL_SOCKET, SO_DONTROUTE) => DontRoute as IntBool,
             (SOL_SOCKET, SO_SNDBUF) => SendBuffer as Int<usize>,
+            (SOL_SOCKET, SO_SNDBUFFORCE) => SendBufferForce as Uint<usize>,
             (SOL_SOCKET, SO_RCVBUF) => ReceiveBuffer as Int<usize>,
             (SOL_SOCKET, SO_KEEPALIVE) => KeepAlive as IntBool,
+            (SOL_SOCKET, SO_OOBINLINE) => OobInline as IntBool,
             (SOL_SOCKET, SO_RCVTIMEO) => ReceiveTimeout as Duration,
             (SOL_SOCKET, SO_SNDTIMEO) => SendTimeout as Duration,
             (SOL_SOCKET, SO_PASSCRED) => PassCredentials as IntBool,
@@ -185,6 +213,9 @@ pub fn sys_getsockopt(
     optlen: UserPtr<socklen_t>,
 ) -> AxResult<isize> {
     let optlen = optlen.get_as_mut()?;
+    if *optlen > i32::MAX as socklen_t {
+        return Err(AxError::InvalidInput);
+    }
     debug!(
         "sys_getsockopt <= fd: {}, level: {}, optname: {}, optval: {:?}, optlen: {}",
         fd,
@@ -203,6 +234,9 @@ pub fn sys_getsockopt(
     }
 
     let socket = Socket::from_fd(fd)?;
+    if !getsockopt_level_supported(&socket.0, level) {
+        return Err(AxError::from(LinuxError::EOPNOTSUPP));
+    }
     if let (axnet::Socket::RawV6(raw), Some(option)) = (&socket.0, ipv6_recv_option(level, optname))
     {
         *get::<i32>(optval, optlen)? = raw.recv_control(option) as i32;
@@ -269,6 +303,17 @@ pub fn sys_setsockopt(
         (PROTO_IP, linux_raw_sys::net::MCAST_LEAVE_GROUP) => {
             let group = parse_multicast_group(optval, optlen)?;
             socket.set_option(SetSocketOption::LeaveMulticastGroup(&group))?;
+        }
+        (SOL_SOCKET, linux_raw_sys::net::SO_SNDBUFFORCE) => {
+            let task = current();
+            let proc = &task.as_thread().proc_data;
+            if proc.credentials().effective_uid != 0
+                || proc.capabilities().effective[0] & (1 << CAP_NET_ADMIN) == 0
+            {
+                return Err(AxError::from(LinuxError::EPERM));
+            }
+            let val = conv::Uint::<usize>::sys_to_rust(*get(optval, optlen)?)?;
+            socket.set_option(SetSocketOption::SendBufferForce(&val))?;
         }
         _ => call_dispatch!(dispatch, (level, optname)),
     }
