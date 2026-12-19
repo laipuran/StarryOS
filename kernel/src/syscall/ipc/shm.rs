@@ -11,7 +11,10 @@ use linux_raw_sys::{ctypes::c_ulong, general::*};
 use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use starry_process::Pid;
 
-use super::{IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT, IpcPerm, has_ipc_permission, next_ipc_id};
+use super::{
+    IPC_CREAT, IPC_EXCL, IPC_PRIVATE, IPC_RMID, IPC_SET, IPC_STAT, IpcPerm, has_ipc_permission,
+    next_ipc_id,
+};
 use crate::{
     config::SHMLBA,
     mm::{Backend, SharedPages, UserPtr, nullable},
@@ -133,17 +136,29 @@ impl ShmInner {
         }
     }
 
-    /// Updates the pid of last shmop and checks if the size and mapping flags
-    /// match.
+    /// Checks an existing segment for `shmget()` and updates the last-operator pid.
     pub fn try_update(
         &mut self,
         size: usize,
-        mapping_flags: MappingFlags,
+        shmflg: usize,
+        uid: u32,
+        gid: u32,
         pid: Pid,
     ) -> AxResult<isize> {
-        if size as __kernel_size_t != self.shmid_ds.shm_segsz || mapping_flags != self.mapping_flags
-        {
+        let excl = (IPC_CREAT | IPC_EXCL) as usize;
+        if shmflg & excl == excl {
+            return Err(AxError::AlreadyExists);
+        }
+        if size as __kernel_size_t > self.shmid_ds.shm_segsz {
             return Err(AxError::InvalidInput);
+        }
+        let requested_mode = (shmflg >> 6) | (shmflg >> 3) | shmflg;
+        if (requested_mode & 0o4 != 0
+            && !has_ipc_permission(&self.shmid_ds.shm_perm, uid, gid, false))
+            || (requested_mode & 0o2 != 0
+                && !has_ipc_permission(&self.shmid_ds.shm_perm, uid, gid, true))
+        {
+            return Err(AxError::PermissionDenied);
         }
         self.shmid_ds.shm_lpid = pid as i32;
         Ok(self.shmid as isize)
@@ -403,7 +418,13 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> AxResult<isize> {
                 .get_inner_by_shmid(shmid)
                 .ok_or(AxError::InvalidInput)?;
             let mut shm_inner = shm_inner.lock();
-            return shm_inner.try_update(size, mapping_flags, cur_pid);
+            return shm_inner.try_update(
+                size,
+                shmflg,
+                credentials.effective_uid,
+                credentials.effective_gid,
+                cur_pid,
+            );
         }
     }
 
