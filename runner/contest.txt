@@ -119,6 +119,7 @@ faccessat02
 faccessat201
 faccessat202
 fallocate05
+fanotify08
 fchdir01
 fchmod01
 fchmod03
@@ -350,6 +351,8 @@ getuid01
 getuid03
 inode01
 inode02
+inotify_init1_01
+inotify_init1_02
 ioctl05
 ioctl_ns07
 kill03
@@ -459,6 +462,7 @@ pipe14
 pipe2_01
 pipe2_04
 poll01
+poll02
 ppoll01
 prctl05
 pread01
@@ -566,8 +570,11 @@ settimeofday02
 setuid01
 setuid03
 setuid04
+shmat01
+shmat02
 shmat03
 shmat04
+shmctl08
 shmdt01
 shmdt02
 shmem_2nstest
@@ -575,7 +582,9 @@ shmget04
 shmnstest
 shmt02
 shmt03
+shmt04
 shmt05
+shmt06
 shmt07
 shmt08
 shmt10
