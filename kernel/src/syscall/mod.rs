@@ -763,10 +763,7 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         // dummy fds
         Sysno::inotify_init1 => sys_inotify_init1(uctx.arg0() as u32),
         Sysno::fanotify_init => sys_fanotify_init(uctx.arg0() as u32, uctx.arg1() as u32),
-        Sysno::userfaultfd
-        | Sysno::perf_event_open
-        | Sysno::io_uring_setup
-        | Sysno::memfd_secret => sys_dummy_fd(sysno),
+        Sysno::userfaultfd | Sysno::perf_event_open | Sysno::memfd_secret => sys_dummy_fd(sysno),
 
         _ => {
             warn!("Unimplemented syscall: {sysno}");
