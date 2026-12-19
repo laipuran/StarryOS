@@ -102,27 +102,37 @@ fn mount_view(
     let target = vm_load_string(target)?;
     let ctx = FS_CONTEXT.lock();
     let target = ctx.resolve(target)?;
-    if propagation != 0 {
+    let kind = match propagation {
+        MS_SHARED => Some(MountPropagation::Shared),
+        MS_PRIVATE => Some(MountPropagation::Private),
+        MS_SLAVE => Some(MountPropagation::Slave),
+        MS_UNBINDABLE => Some(MountPropagation::Unbindable),
+        0 => None,
+        _ => return Err(AxError::InvalidInput),
+    };
+    if flags & MS_BIND != 0 {
+        if flags & !(MS_BIND | MS_REC | MS_SILENT | propagation) != 0 {
+            return Err(AxError::Unsupported);
+        }
+        let source = ctx.resolve(vm_load_string(source)?)?;
+        let recursive = flags & MS_REC != 0;
+        let mount = target.bind(&source, recursive)?;
+        if let Some(kind) = kind {
+            mount
+                .root_location()
+                .set_mount_propagation(kind, recursive)?;
+        }
+        return Ok(0);
+    }
+    if let Some(kind) = kind {
         if flags & !(propagation | MS_REC | MS_SILENT) != 0 {
             return Err(AxError::InvalidInput);
         }
-        let kind = match propagation {
-            MS_SHARED => MountPropagation::Shared,
-            MS_PRIVATE => MountPropagation::Private,
-            MS_SLAVE => MountPropagation::Slave,
-            MS_UNBINDABLE => MountPropagation::Unbindable,
-            _ => return Err(AxError::InvalidInput),
-        };
         target.set_mount_propagation(kind, flags & MS_REC != 0)?;
         return Ok(0);
     }
-    if flags & !(MS_BIND | MS_REC | MS_SILENT) != 0 {
-        return Err(AxError::Unsupported);
-    }
-    let source = ctx.resolve(vm_load_string(source)?)?;
-    target.bind(&source, flags & MS_REC != 0)?;
 
-    Ok(0)
+    Err(AxError::InvalidInput)
 }
 
 pub fn sys_umount2(target: *const c_char, _flags: i32) -> AxResult<isize> {
