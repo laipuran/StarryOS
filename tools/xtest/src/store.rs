@@ -1,4 +1,4 @@
-use std::{fs::File, io, path::Path, time::Duration};
+use std::{env, fs::File, io, path::Path, process::Command, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -12,6 +12,22 @@ use crate::model::Run;
 // Decision changes invalidate plans, but only parsing changes require reimport.
 pub const RULES: i64 = 3;
 const PARSER_VERSION: i64 = 2;
+
+pub fn default_db() -> Result<std::path::PathBuf> {
+    let root = env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))
+        .context("请用 --db 指定索引路径")?;
+    let git = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()?;
+    if !git.status.success() {
+        bail!("请在目标仓库内运行，或用 --db 指定索引路径");
+    }
+    let id = format!("{:x}", Sha256::digest(git.stdout));
+    Ok(root.join("starryos/xtest").join(id).join("results.sqlite3"))
+}
 
 pub struct Store(SqliteConnection);
 

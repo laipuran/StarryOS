@@ -24,10 +24,16 @@ static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-fn conflict(attempt: &mut Attempt, errors: &mut Vec<String>, message: String) {
+fn conflict(
+    attempt: &mut Attempt,
+    errors: &mut Vec<String>,
+    test_diagnostics: &mut Vec<String>,
+    message: String,
+) {
     attempt.cleaned = attempt.cleaned.filter(|ok| !ok);
     attempt.errors.push(message.clone());
-    errors.push(message);
+    errors.push(message.clone());
+    test_diagnostics.push(message);
 }
 
 fn advanced(attempt: &mut Attempt, mode: &str) {
@@ -67,8 +73,22 @@ pub fn parse(
     expected: &BTreeMap<String, Vec<String>>,
     mode: &str,
 ) -> (Vec<Attempt>, Vec<String>) {
+    let (attempts, errors, _) = parse_classified(raw, arch, log, expected, mode);
+    (attempts, errors)
+}
+
+/// Parse with structured separation between diagnostics already represented by
+/// attempt outcomes (conflicts and timeout deadlines) and structural/infra errors.
+pub fn parse_classified(
+    raw: &[u8],
+    arch: &str,
+    log: &str,
+    expected: &BTreeMap<String, Vec<String>>,
+    mode: &str,
+) -> (Vec<Attempt>, Vec<String>, Vec<String>) {
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut errors = Vec::new();
+    let mut test_diagnostics = Vec::new();
     let mut slots = BTreeMap::<_, VecDeque<usize>>::new();
     for (libc, names) in expected {
         for (i, name) in names.iter().enumerate() {
@@ -110,7 +130,12 @@ pub fn parse(
                 if let Some(index) = current.take() {
                     let a = &mut attempts[index];
                     if !matched {
-                        conflict(a, &mut errors, issue("interrupted group"));
+                        conflict(
+                            a,
+                            &mut errors,
+                            &mut test_diagnostics,
+                            issue("interrupted group"),
+                        );
                     } else if mode == "runner" {
                         advanced(a, mode);
                     } else if mode == "full" {
@@ -181,8 +206,18 @@ pub fn parse(
             if let Some(index) = current {
                 let prev = &mut attempts[index];
                 if prev.exit.is_none() {
-                    conflict(prev, &mut errors, issue("overlapping start"));
-                    conflict(&mut a, &mut errors, issue("ambiguous assertion owner"));
+                    conflict(
+                        prev,
+                        &mut errors,
+                        &mut test_diagnostics,
+                        issue("overlapping start"),
+                    );
+                    conflict(
+                        &mut a,
+                        &mut errors,
+                        &mut test_diagnostics,
+                        issue("ambiguous assertion owner"),
+                    );
                 } else {
                     advanced(prev, mode);
                 }
@@ -191,7 +226,12 @@ pub fn parse(
                 || (!expected.is_empty() && slot != Some(*count))
                 || filtered.as_deref().is_some_and(|n| n != name)
             {
-                conflict(&mut a, &mut errors, issue("unexpected start or order"));
+                conflict(
+                    &mut a,
+                    &mut errors,
+                    &mut test_diagnostics,
+                    issue("unexpected start or order"),
+                );
             }
             current = Some(attempts.len());
             started.insert(name.to_owned(), attempts.len());
@@ -229,23 +269,41 @@ pub fn parse(
                 if let Some(&owner) = started.get(&c[2])
                     && owner != index
                 {
-                    conflict(&mut attempts[owner], &mut errors, issue("late status"));
+                    conflict(
+                        &mut attempts[owner],
+                        &mut errors,
+                        &mut test_diagnostics,
+                        issue("late status"),
+                    );
                 }
                 conflict(
                     &mut attempts[index],
                     &mut errors,
+                    &mut test_diagnostics,
                     issue("duplicate or invalid status"),
                 );
             }
         } else if let Some(c) = timeout {
             if mode == "shards" || c[1] != a.name || a.exit.is_some() || a.timeout {
-                conflict(a, &mut errors, issue("unmatched or repeated timeout"));
+                conflict(
+                    a,
+                    &mut errors,
+                    &mut test_diagnostics,
+                    issue("unmatched or repeated timeout"),
+                );
             } else {
                 a.timeout = true;
-                errors.push(issue("deadline"));
+                let message = issue("deadline");
+                errors.push(message.clone());
+                test_diagnostics.push(message);
             }
         } else if marker {
-            conflict(a, &mut errors, issue("malformed marker"));
+            conflict(
+                a,
+                &mut errors,
+                &mut test_diagnostics,
+                issue("malformed marker"),
+            );
         } else if line == "Summary:" {
             summary = true;
         } else if let Some(c) = assertion {
@@ -253,19 +311,35 @@ pub fn parse(
             let owner = source.strip_suffix(".c").unwrap_or(source);
             let same_case = owner == a.name || a.name.strip_suffix("_64") == Some(owner);
             if a.exit.is_some() {
-                conflict(a, &mut errors, issue("assertion after status"));
+                conflict(
+                    a,
+                    &mut errors,
+                    &mut test_diagnostics,
+                    issue("assertion after status"),
+                );
             } else if !same_case
                 && let Some(&previous) = started.get(owner)
                 && previous != index
             {
-                conflict(a, &mut errors, issue("ambiguous assertion owner"));
+                conflict(
+                    a,
+                    &mut errors,
+                    &mut test_diagnostics,
+                    issue("ambiguous assertion owner"),
+                );
                 conflict(
                     &mut attempts[previous],
                     &mut errors,
+                    &mut test_diagnostics,
                     issue("possible late assertion"),
                 );
             } else if summary {
-                conflict(a, &mut errors, issue("assertion after summary"));
+                conflict(
+                    a,
+                    &mut errors,
+                    &mut test_diagnostics,
+                    issue("assertion after summary"),
+                );
             } else if a.errors.is_empty() {
                 a.assertions.entry(c[2].into()).or_default().push(line_no);
             } else {
@@ -298,7 +372,7 @@ pub fn parse(
         }
     }
     attempts.sort_by_key(|a| (a.libc == "glibc", a.ordinal));
-    (attempts, errors)
+    (attempts, errors, test_diagnostics)
 }
 
 #[cfg(test)]

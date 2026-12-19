@@ -6,6 +6,8 @@ pub mod import;
 pub mod lifecycle;
 pub mod ltp;
 pub mod model;
+pub mod output;
+pub mod presentation;
 mod probe;
 pub mod query;
 pub mod resources;

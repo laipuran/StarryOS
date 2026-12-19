@@ -26,6 +26,13 @@ impl Builtin {
         )
     }
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pipe => "pipe",
+            Self::Unix => "unix",
+        }
+    }
+
     pub fn deadline(self) -> Result<Instant> {
         let key = match self {
             Self::Pipe => "PIPE_TEST_TIMEOUT",
@@ -37,7 +44,13 @@ impl Builtin {
         Ok(Instant::now() + Duration::from_secs(seconds.into()))
     }
 
+    #[cfg(test)]
     pub fn verify(self, out: &Path, arch: &str, libc: &str) -> Result<()> {
+        self.verify_evidence(out, arch, libc)?;
+        self.assertion_check(out, arch)
+    }
+
+    pub(crate) fn verify_evidence(self, out: &Path, arch: &str, libc: &str) -> Result<()> {
         let manifest: Value = serde_json::from_slice(&fs::read(out.join("manifest.json"))?)?;
         let summary: Value = serde_json::from_slice(&fs::read(out.join("summary.json"))?)?;
         ensure!(
@@ -60,10 +73,19 @@ impl Builtin {
                 && summary["guest_status"] == json!([0]),
             "incomplete probe result for {arch}/{libc}"
         );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assertion_check(self, out: &Path, arch: &str) -> Result<()> {
         let bytes = fs::read(out.join(format!("{arch}.log")))?;
         let log = String::from_utf8_lossy(&bytes);
+        self.check_assertions(&log)
+    }
+
+    pub(crate) fn check_assertions(self, log: &str) -> Result<()> {
         let ansi = Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]")?;
-        self.assertions(&ansi.replace_all(&log, ""))
+        self.assertions(&ansi.replace_all(log, ""))
     }
 
     fn assertions(self, log: &str) -> Result<()> {

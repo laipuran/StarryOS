@@ -21,9 +21,11 @@ fn run(repo: &Path, db: &Path, args: &[&str]) -> Result<Output> {
 }
 
 fn run_env(repo: &Path, db: &Path, args: &[&str], envs: &[(&str, String)]) -> Result<Output> {
+    let resources = repo.parent().unwrap_or(repo).join("xtest-test-resources");
     let mut command = Command::new(env!("CARGO_BIN_EXE_xtest"));
     command
         .current_dir(repo)
+        .env("XTEST_RESOURCE_DIR", resources)
         .arg("--db")
         .arg(db)
         .arg("--json")

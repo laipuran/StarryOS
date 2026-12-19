@@ -33,6 +33,11 @@ pub struct Run {
     pub summary: serde_json::Value,
     pub complete: Option<bool>,
     pub errors: Vec<String>,
+    /// Parse diagnostics already represented by attempt outcomes (for example a
+    /// timeout deadline marker). Entries here are not treated as infrastructure
+    /// errors by `presentation::run_exit_status`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_diagnostics: Vec<String>,
     pub attempts: Vec<Attempt>,
     pub files: BTreeMap<String, String>,
 }

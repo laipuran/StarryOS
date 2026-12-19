@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -123,6 +123,13 @@ pub struct Assignment {
     pub resume_from: Option<String>,
     pub invocation: usize,
     pub ordinals: BTreeMap<String, Vec<usize>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptDirectory {
+    pub number: usize,
+    pub run_id: String,
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Serialize)]
@@ -272,6 +279,49 @@ impl Campaign {
         publish(&dir.join(format!("attempts/{}.json", a.number)), a)
     }
 
+    fn assignments(&self, dir: &Path) -> Result<Vec<Assignment>> {
+        let mut records = BTreeMap::new();
+        for entry in fs::read_dir(dir.join("attempts"))
+            .with_context(|| dir.join("attempts").display().to_string())?
+        {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                let a: Assignment = read(&path)?;
+                ensure!(
+                    records.insert(a.number, a).is_none(),
+                    "duplicate assignment"
+                );
+            }
+        }
+        let mut seen = BTreeMap::new();
+        let mut assignments = Vec::new();
+        for a in records.into_values() {
+            self.expected(&a)?;
+            ensure!(
+                a.number == assignments.len() + 1
+                    && a.resume_from
+                        .as_ref()
+                        .is_none_or(|id| seen.get(id) == Some(&a.invocation))
+                    && seen.insert(a.run_id.clone(), a.invocation).is_none(),
+                "broken attempt history"
+            );
+            assignments.push(a);
+        }
+        Ok(assignments)
+    }
+
+    pub fn attempt_directories(&self, dir: &Path) -> Result<Vec<AttemptDirectory>> {
+        Ok(self
+            .assignments(dir)?
+            .into_iter()
+            .map(|a| AttemptDirectory {
+                number: a.number,
+                path: dir.join(&a.run_id),
+                run_id: a.run_id,
+            })
+            .collect())
+    }
+
     pub fn rebuild(&self, dir: &Path) -> Result<Coverage> {
         let mut positions = Vec::new();
         let mut offsets = BTreeMap::new();
@@ -300,30 +350,8 @@ impl Campaign {
             statuses: 0,
             conflicts: vec![],
         };
-        let mut records = BTreeMap::new();
-        for entry in fs::read_dir(dir.join("attempts"))
-            .with_context(|| dir.join("attempts").display().to_string())?
-        {
-            let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "json") {
-                let a: Assignment = read(&path)?;
-                ensure!(
-                    records.insert(a.number, a).is_none(),
-                    "duplicate assignment"
-                );
-            }
-        }
-        let mut seen = BTreeMap::new();
-        for a in records.into_values() {
+        for a in self.assignments(dir)? {
             let expected = self.expected(&a)?;
-            ensure!(
-                a.number == coverage.assignments.len() + 1
-                    && a.resume_from
-                        .as_ref()
-                        .is_none_or(|id| seen.get(id) == Some(&a.invocation))
-                    && seen.insert(a.run_id.clone(), a.invocation).is_none(),
-                "broken attempt history"
-            );
             let vm = &self.plan.invocations[a.invocation];
             let path = dir.join(&a.run_id);
             coverage.assignments.push(a.clone());

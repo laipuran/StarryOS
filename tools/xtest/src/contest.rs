@@ -56,46 +56,75 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
-    #[command(about = "Preview named additions against a local Git revision")]
+    #[command(
+        about = "针对本地 Git 版本预览指定清单候选",
+        long_about = "针对本地 Git 版本检查候选新增项，默认只预览差异；`--json` 给出完整绑定与阻止原因。见 docs_cn/testing/README.md。"
+    )]
     Plan {
+        /// 目标 Git 提交或引用。
         #[arg(long)]
         rev: String,
+        /// 要检查的完整 LTP 文件名，可重复。
         #[arg(long = "case", required = true)]
         cases: Vec<String>,
+        /// 严格字段 JSON 预算文件（可选）。
         #[arg(long)]
         budget: Option<PathBuf>,
+        /// 预算原始文件字节的 64 位小写 SHA-256。
         #[arg(long = "confirm-budget")]
         confirm_budget: Option<String>,
     },
-    #[command(about = "Run serial baseline/target comparisons for a plan")]
+    #[command(
+        about = "为计划执行基线/目标的竞赛串行对照",
+        long_about = "按 RV 基线、RV 目标、LA 基线、LA 目标串行执行竞赛对照，输出目录保存四轮 Campaign 原件与 contest-report.json。见 docs_cn/testing/README.md。"
+    )]
     Compare {
+        /// 计划标识。
         plan_id: String,
+        /// 严格字段 JSON 预算文件（可选）。
         #[arg(long)]
         budget: Option<PathBuf>,
+        /// 预算原始文件字节的 64 位小写 SHA-256。
         #[arg(long = "confirm-budget")]
         confirm_budget: Option<String>,
+        /// 保存四轮证据、manifest.patch 与 contest-report.json 的新目录。
         #[arg(long)]
         output: PathBuf,
     },
-    #[command(about = "Recompute a plan and verify serial admission evidence")]
+    #[command(
+        about = "重算计划并复核串行准入证据",
+        long_about = "重算计划并复核预算、工作树与四轮原件，列出阻止原因；失败时返回非零。见 docs_cn/testing/README.md。"
+    )]
     Verify {
+        /// 计划标识。
         plan_id: String,
+        /// 严格字段 JSON 预算文件（可选）。
         #[arg(long)]
         budget: Option<PathBuf>,
+        /// 预算原始文件字节的 64 位小写 SHA-256。
         #[arg(long = "confirm-budget")]
         confirm_budget: Option<String>,
+        /// 已有 contest-report.json 路径（可选）。
         #[arg(long = "serial-report")]
         serial_report: Option<PathBuf>,
     },
-    #[command(about = "Preview or atomically apply a verified manifest write")]
+    #[command(
+        about = "预览或原子写入已验证的竞赛清单",
+        long_about = "默认只预览；显式 `--write` 在重复校验后原子替换 runner/contest.txt。是否写入由 verified/written/blockers 与退出码给出。见 docs_cn/testing/README.md。"
+    )]
     Apply {
+        /// 计划标识。
         plan_id: String,
+        /// 严格字段 JSON 预算文件（可选）。
         #[arg(long)]
         budget: Option<PathBuf>,
+        /// 预算原始文件字节的 64 位小写 SHA-256。
         #[arg(long = "confirm-budget")]
         confirm_budget: Option<String>,
+        /// 已有 contest-report.json 路径（可选）。
         #[arg(long = "serial-report")]
         serial_report: Option<PathBuf>,
+        /// 复核全部校验后原子写入 runner/contest.txt（默认只预览）。
         #[arg(long)]
         write: bool,
     },
@@ -459,6 +488,7 @@ where
             timeout: None,
             profile: Some("contest".into()),
             timing_exclusive: true,
+            verbose: false,
         };
         let result = runner(&spec, &stage);
         match result {
