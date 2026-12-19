@@ -44,7 +44,7 @@ pub struct msqid_ds {
 }
 
 impl msqid_ds {
-    fn new(key: i32, mode: __kernel_mode_t, pid: __kernel_pid_t, uid: u32, gid: u32) -> Self {
+    fn new(key: i32, mode: __kernel_mode_t, uid: u32, gid: u32) -> Self {
         Self {
             msg_perm: IpcPerm {
                 key,
@@ -64,8 +64,8 @@ impl msqid_ds {
             msg_cbytes: 0,
             msg_qnum: 0,
             msg_qbytes: MSGMNB as __kernel_size_t,
-            msg_lspid: pid,
-            msg_lrpid: pid,
+            msg_lspid: 0,
+            msg_lrpid: 0,
         }
     }
 }
@@ -92,9 +92,9 @@ pub struct MessageQueue {
 
 impl MessageQueue {
     /// Creates a new [`MessageQueue`].
-    pub fn new(key: i32, mode: __kernel_mode_t, pid: Pid, uid: u32, gid: u32) -> Self {
+    pub fn new(key: i32, mode: __kernel_mode_t, uid: u32, gid: u32) -> Self {
         MessageQueue {
-            msqid_ds: msqid_ds::new(key, mode, pid as __kernel_pid_t, uid, gid),
+            msqid_ds: msqid_ds::new(key, mode, uid, gid),
             messages: BTreeMap::new(),
             total_bytes: 0,
             mark_removed: false,
@@ -337,12 +337,8 @@ pub struct UserMsgbuf {
 }
 
 pub fn sys_msgget(key: i32, msgflg: i32) -> AxResult<isize> {
-    let current = current();
-    let thread = current.as_thread();
-    let proc_data = &thread.proc_data;
     let current_uid = sys_getuid()? as u32;
     let current_gid = sys_getgid()? as u32;
-    let current_pid = proc_data.proc.pid();
 
     let mut msg_manager = MSG_MANAGER.lock();
 
@@ -357,7 +353,6 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> AxResult<isize> {
         let msg_queue = Arc::new(Mutex::new(MessageQueue::new(
             key,
             (msgflg & 0o777) as _,
-            current_pid,
             current_uid,
             current_gid,
         )));
@@ -406,7 +401,6 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> AxResult<isize> {
     let msg_queue = Arc::new(Mutex::new(MessageQueue::new(
         key,
         (msgflg & 0o777) as _,
-        current_pid,
         current_uid,
         current_gid,
     )));
