@@ -85,7 +85,8 @@ impl From<MappingFlags> for PTEFlags {
             ret |= Self::R;
         }
         if f.contains(MappingFlags::WRITE) {
-            ret |= Self::W;
+            // RISC-V reserves W=1, R=0; writable leaf mappings must also be readable.
+            ret |= Self::R | Self::W;
         }
         if f.contains(MappingFlags::EXECUTE) {
             ret |= Self::X;

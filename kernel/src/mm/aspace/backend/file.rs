@@ -249,4 +249,20 @@ impl Backend {
         inner.register_listener(aspace);
         Self::File(FileBackend(inner))
     }
+
+    /// Creates a new file mapping for `start` over the same file cache and offset.
+    pub fn new_file_like(&self, start: VirtAddr, aspace: &Arc<Mutex<AddrSpace>>) -> Option<Self> {
+        let Self::File(file) = self else {
+            return None;
+        };
+        let inner = Arc::new(FileBackendInner {
+            start,
+            cache: file.0.cache.clone(),
+            flags: file.0.flags,
+            offset_page: file.0.offset_page,
+            handle: AtomicUsize::new(0),
+        });
+        inner.register_listener(aspace);
+        Some(Self::File(FileBackend(inner)))
+    }
 }

@@ -6,7 +6,6 @@ use axhal::paging::{MappingFlags, PageSize};
 use axtask::current;
 use linux_raw_sys::general::*;
 use memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange, align_up_4k};
-use starry_vm::{vm_load, vm_write_slice};
 
 use crate::{
     file::{File, FileLike},
@@ -285,36 +284,45 @@ pub fn sys_mremap(addr: usize, old_size: usize, new_size: usize, flags: u32) -> 
          {flags:#x}"
     );
 
-    // TODO: full implementation
-
-    if !addr.is_multiple_of(PageSize::Size4K as usize) {
+    if !addr.is_multiple_of(PageSize::Size4K as usize)
+        || old_size == 0
+        || new_size == 0
+        || flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0
+        || flags & MREMAP_MAYMOVE == 0
+        || flags & MREMAP_FIXED != 0
+    {
         return Err(AxError::InvalidInput);
     }
     let addr = VirtAddr::from(addr);
-
-    let curr = current();
-    let aspace = curr.as_thread().proc_data.aspace.lock();
     let old_size = align_up_4k(old_size);
     let new_size = align_up_4k(new_size);
 
-    let flags = aspace.find_area(addr).ok_or(AxError::NoMemory)?.flags();
-    drop(aspace);
-    let new_addr = sys_mmap(
-        addr.as_usize(),
-        new_size,
-        flags.bits() as _,
-        MmapFlags::PRIVATE.bits(),
-        -1,
-        0,
-    )? as usize;
+    let curr = current();
+    let mut aspace = curr.as_thread().proc_data.aspace.lock();
+    let area = aspace.find_area(addr).ok_or(AxError::NoMemory)?;
+    if addr != area.start() || old_size > area.size() {
+        return Err(AxError::InvalidInput);
+    }
+    let area_flags = area.flags();
+    let area_backend = area.backend().clone();
+    if !matches!(area_backend, Backend::File(_)) {
+        return Err(AxError::InvalidInput);
+    }
 
-    let copy_len = new_size.min(old_size);
-    let data = vm_load(addr.as_ptr(), copy_len)?;
-    vm_write_slice(new_addr as *mut u8, &data)?;
-
-    sys_munmap(addr.as_usize(), old_size)?;
-
-    Ok(new_addr as isize)
+    let new_addr = aspace
+        .find_free_area(
+            addr,
+            new_size,
+            VirtAddrRange::new(aspace.base(), aspace.end()),
+            PageSize::Size4K as usize,
+        )
+        .ok_or(AxError::NoMemory)?;
+    let new_backend = area_backend
+        .new_file_like(new_addr, &curr.as_thread().proc_data.aspace)
+        .ok_or(AxError::InvalidInput)?;
+    aspace.map(new_addr, new_size, area_flags, false, new_backend)?;
+    aspace.unmap(addr, old_size)?;
+    Ok(new_addr.as_usize() as isize)
 }
 
 pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> AxResult<isize> {
