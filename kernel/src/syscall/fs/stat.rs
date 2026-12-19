@@ -167,7 +167,7 @@ pub fn sys_faccessat2(dirfd: c_int, path: *const c_char, mode: u32, flags: u32) 
     Ok(0)
 }
 
-fn check_directory_search(
+pub(crate) fn check_directory_search(
     directory: &Location,
     uid: u32,
     gid: u32,
