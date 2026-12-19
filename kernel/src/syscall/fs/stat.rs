@@ -188,7 +188,7 @@ fn check_directory_search(
     )
 }
 
-fn check_access_mode(
+pub(crate) fn check_access_mode(
     mode: u16,
     owner_uid: u32,
     owner_gid: u32,
