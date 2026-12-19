@@ -8,7 +8,8 @@ use axnet::{
     SocketOps,
 };
 use linux_raw_sys::net::{
-    MSG_PEEK, MSG_TRUNC, SCM_RIGHTS, SOL_SOCKET, cmsghdr, msghdr, sockaddr, socklen_t,
+    MSG_ERRQUEUE, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_RIGHTS, SOL_SOCKET, cmsghdr, msghdr, sockaddr,
+    socklen_t,
 };
 
 use super::addr::SocketAddrExt;
@@ -107,6 +108,27 @@ fn recv_impl(
     debug!("sys_recv <= fd: {fd}, flags: {flags}");
 
     let socket = Socket::from_fd(fd)?;
+    if !addr.is_null() && *addrlen.get_as_mut()? > i32::MAX as socklen_t {
+        return Err(AxError::InvalidInput);
+    }
+    match &socket.0 {
+        AxnetSocket::Tcp(_) => {
+            // TCP without urgent data rejects MSG_OOB; an empty error queue
+            // reports EAGAIN instead of reading normal stream data.
+            if flags & MSG_OOB != 0 {
+                return Err(AxError::InvalidInput);
+            }
+            if flags & MSG_ERRQUEUE != 0 {
+                return Err(AxError::WouldBlock);
+            }
+        }
+        AxnetSocket::Udp(_) => {
+            if flags & MSG_ERRQUEUE != 0 {
+                return Err(AxError::WouldBlock);
+            }
+        }
+        _ => {}
+    }
     let mut recv_flags = RecvFlags::empty();
     if flags & MSG_PEEK != 0 {
         recv_flags |= RecvFlags::PEEK;
@@ -136,14 +158,12 @@ fn recv_impl(
     )?;
 
     if let Some(remote_addr) = remote_addr {
-        // A zero return can be an empty datagram; only a UDP receive with no
-        // source address set is shutdown EOF.
-        let udp_eof_without_source =
-            recv == 0 && matches!(&socket.0, AxnetSocket::Udp(_)) && !remote_addr_is_set;
-        if udp_eof_without_source {
-            *addrlen.get_as_mut()? = 0;
-        } else {
+        // Stream transports do not provide a sender address; Linux reports
+        // a zero length without touching the user address buffer.
+        if remote_addr_is_set {
             remote_addr.write_to_user(addr, addrlen.get_as_mut()?)?;
+        } else {
+            *addrlen.get_as_mut()? = 0;
         }
     }
 
