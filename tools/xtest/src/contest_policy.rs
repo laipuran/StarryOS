@@ -5,6 +5,31 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+// A complete serial comparison can supply missing observations, but cannot
+// resolve conflicting originals or contradictory results in the selected run set.
+pub fn candidate_blockers(checks: &[Value], serial_passed: bool) -> Vec<String> {
+    let mut blockers = Vec::new();
+    for check in checks {
+        let name = check["name"].as_str().unwrap_or("unknown");
+        let Some(reasons) = check["reasons"].as_array() else {
+            blockers.push(format!("candidate:{name}:invalid_check"));
+            continue;
+        };
+        for reason in reasons {
+            let reason = reason.as_str().unwrap_or("invalid_check");
+            if !serial_passed
+                || matches!(
+                    reason,
+                    "flaky" | "conflict" | "run_conflict" | "included" | "invalid_check"
+                )
+            {
+                blockers.push(format!("candidate:{name}:{reason}"));
+            }
+        }
+    }
+    blockers
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BudgetPolicy {
@@ -201,6 +226,20 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn serial_evidence_fills_gaps_but_does_not_resolve_conflicts() {
+        let checks = [
+            json!({"name":"a","reasons":["missing_la_musl"]}),
+            json!({"name":"b","reasons":["flaky","run_conflict"]}),
+        ];
+        assert_eq!(candidate_blockers(&checks, false).len(), 3);
+        assert_eq!(
+            candidate_blockers(&checks, true),
+            ["candidate:b:flaky", "candidate:b:run_conflict"]
+        );
+        assert!(candidate_blockers(&checks[..1], true).is_empty());
+    }
 
     fn valid_policy() -> BudgetPolicy {
         BudgetPolicy {

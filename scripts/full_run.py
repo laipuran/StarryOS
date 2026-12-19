@@ -193,13 +193,52 @@ def capture(command, raw, timeline, diagnostics=None, env=None):
     return proc.returncode, launches
 
 
+def prepare_probe(out, arch, libc, probe):
+    source = out / probe["file"]
+    if hashlib.sha256(source.read_bytes()).hexdigest() != probe["sha256"]:
+        raise ValueError("archived probe source changed")
+    if source.name == "guest.sh":
+        return []
+    cflags = probe.get("cflags", ["-std=gnu11", "-O2", "-static", "-pthread"])
+    if (
+        not isinstance(cflags, list)
+        or not cflags
+        or any(not isinstance(flag, str) or not flag for flag in cflags)
+    ):
+        raise ValueError("probe cflags must be a non-empty list of strings")
+
+    target = {"rv": "riscv64", "la": "loongarch64"}[arch]
+    abi = {"musl": "musl", "glibc": "gnu"}[libc]
+    compiler = f"{target}-linux-{abi}-gcc"
+    binary = out / "probe"
+    command = [compiler, *cflags, source.name, "-o", binary.name]
+    build = {"arch": arch, "libc": libc, "command": command, "log": "compile.log"}
+    try:
+        build["version"] = subprocess.check_output(
+            [compiler, "--version"], text=True
+        ).strip()
+        with (out / "compile.log").open("wb") as log:
+            result = subprocess.run(
+                command, cwd=out, stdout=log, stderr=subprocess.STDOUT
+            )
+        build["exit"] = result.returncode
+        result.check_returncode()
+        build["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        build["error"] = str(exc)
+        raise
+    finally:
+        (out / "compile.json").write_text(json.dumps(build, indent=2) + "\n")
+
+    (out / "guest.sh").write_text('exec /tmp/runner-disk/probe "$1"\n')
+    return [binary]
+
+
 def prepare_replay(out, arch, replay):
     libc = replay["libc"]
     script = out / "guest.sh"
     files = [script]
     if "probe" in replay:
-        from guest_probe import prepare_probe
-
         files.extend(prepare_probe(out, arch, libc, replay["probe"]))
     disk = out / "replay.img"
     source = f"target/runner/{arch}/disk.img"
@@ -240,6 +279,7 @@ def record_launch(out, args, error):
         manifest.update(elf=elf, elf_sha256=sha256(elf), extra_disk=disk,
                         extra_disk_sha256=sha256(disk) if disk else None,
                         runner_sha256=runner_sha256(disk) if disk else None,
+                        runner_source_sha256=sha256(ROOT / "runner" / "src" / "main.rs"),
                         qemu_version=first_line(args[0], "--version"))
         manifest["build_environment"] = {k: os.getenv(k) for k in (
             "RUN_MODE", "TEST_ONLY", "MEM", "SMP", "MODE", "FEATURES", "APP_FEATURES",
@@ -372,7 +412,8 @@ def run_full(arch, revision, container, image, cases, out=Path("/test-results"))
         ),
         "timing_exclusive": bool(inputs.get("timing_exclusive", False)),
         "timeout_seconds": timeout, "elf_sha256": None, "runner_sha256": None,
-        "extra_disk_sha256": None, "qemu_version": None, "launch_check": None,
+        "runner_source_sha256": None, "extra_disk_sha256": None, "qemu_version": None,
+        "launch_check": None,
         "qemu_command": None, "build_environment": None,
         "environment": {k: os.environ.get(k) for k in (
             "MEM", "SMP", "SNAPSHOT", "HOSTFWD_PORT", "RUSTUP_TOOLCHAIN", "LTP_PROFILE"

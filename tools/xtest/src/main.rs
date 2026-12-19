@@ -17,7 +17,7 @@ use xtest::{
 };
 
 #[derive(Parser)]
-#[command(about = "导入 StarryOS 回归证据，查询四组合覆盖与准入缺口")]
+#[command(about = "StarryOS 回归、探针与竞赛清单工作流")]
 struct Cli {
     #[arg(long, global = true)]
     db: Option<PathBuf>,
@@ -158,22 +158,28 @@ fn emit(data: &Value) -> Result<()> {
 
 async fn execute(cli: Cli) -> Result<ExitCode> {
     if let Action::Execute(action) = cli.command {
-        use std::os::unix::process::CommandExt;
         if matches!(action, xtest::schedule::Action::Campaign { .. }) {
             return xtest::schedule::execute(action);
         }
-        if env::var_os("XTEST_PARENT_RUN_ID").is_none() {
-            let parent = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
-            return Err(Command::new("python3")
-                .args(["-B", "scripts/task_lock.py"])
-                .arg(env::current_exe()?)
-                .args(env::args_os().skip(1))
-                .env("XTEST_PARENT_RUN_ID", parent.trim())
-                .exec()
-                .into());
+        let root = env::current_dir()?;
+        let name = env::args().nth(1).unwrap_or_else(|| "xtest".into());
+        let lock = xtest::task_lock::TaskLock::acquire(&root, &name)?;
+        // The CLI is single-threaded at this point. Subprocesses use these
+        // variables to join the same task lease and derive campaign identity.
+        unsafe {
+            if env::var_os("XTEST_TASK").as_deref()
+                != Some(std::ffi::OsStr::new(lock.token.as_str()))
+            {
+                env::set_var("XTEST_TASK", &lock.token);
+            }
+            if env::var_os("XTEST_PARENT_RUN_ID").is_none() {
+                let parent = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+                env::set_var("XTEST_PARENT_RUN_ID", parent.trim().replace('-', ""));
+            }
         }
-        ensure!(env::var_os("XTEST_TASK").is_some(), "missing task lock");
-        return xtest::schedule::execute(action);
+        let result = xtest::schedule::execute(action);
+        drop(lock);
+        return result;
     }
     let path = match cli.db {
         Some(p) => p,

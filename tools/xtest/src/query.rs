@@ -340,6 +340,84 @@ fn source_gap(verified: bool) -> String {
     .into()
 }
 
+fn timeout_text(run: &Run) -> Option<String> {
+    let environment = &run.manifest["environment"]["FULL_TIMEOUT"];
+    let raw = if known(environment) {
+        environment
+    } else {
+        &run.manifest["command"][3]
+    };
+    match raw {
+        Value::Number(number) => Some(number.to_string()),
+        Value::String(text) => {
+            let text = text.trim().trim_end_matches('s');
+            (!text.is_empty()).then(|| text.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn retest_command(sample: Option<Sample>, arch: &str, libc: &str, name: &str) -> Vec<Value> {
+    let mut command = match sample {
+        Some(sample) if sample.ctx.run.mode == "full" => {
+            vec![json!("just"), json!("test-full"), json!(arch)]
+        }
+        Some(sample) => {
+            let mut command = vec![
+                json!("just"),
+                json!("xtest"),
+                json!("run"),
+                json!(arch),
+                json!("--libc"),
+                json!(libc),
+            ];
+            command.extend(
+                sample.ctx.run.manifest["expected"][&sample.a.libc]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+            command
+        }
+        None => vec![
+            json!("just"),
+            json!("xtest"),
+            json!("run"),
+            json!(arch),
+            json!("--libc"),
+            json!(libc),
+            json!(name),
+        ],
+    };
+    if let Some(sample) = sample {
+        let run = sample.ctx.run;
+        let mut environment = BTreeMap::new();
+        for (key, default) in [("MEM", "1G"), ("SMP", "1")] {
+            if let Some(value) = run.manifest["environment"][key]
+                .as_str()
+                .filter(|value| *value != default)
+            {
+                environment.insert(key, value.to_owned());
+            }
+        }
+        if let Some(timeout) = timeout_text(run).filter(|timeout| timeout != "86400") {
+            environment.insert("FULL_TIMEOUT", timeout);
+        }
+        if !environment.is_empty() {
+            let mut prefixed = vec![json!("env")];
+            prefixed.extend(
+                environment
+                    .into_iter()
+                    .map(|(key, value)| json!(format!("{key}={value}"))),
+            );
+            prefixed.extend(command);
+            command = prefixed;
+        }
+    }
+    command
+}
+
 fn assess(name: &str, cells: &Cells, target: &Target, history: SourceGaps) -> Value {
     let included = target.contest.contains(name);
     let mut matrix = Vec::new();
@@ -349,13 +427,14 @@ fn assess(name: &str, cells: &Cells, target: &Target, history: SourceGaps) -> Va
         reasons.insert("included".to_owned());
     }
     let selected = select_matrix(cells, target);
-    let reference = selected.iter().flatten().next();
+    let reference = selected.iter().flatten().next().copied();
     for (((&(arch, libc), samples), choice), mut gaps) in
         MATRIX.iter().zip(cells).zip(selected).zip(history)
     {
         let mut outcomes = BTreeSet::new();
         let mut stale = Vec::new();
-        let mut conditions = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut flaky = false;
+        let mut run_conflict = false;
         let mut eligible = false;
         let mut evidence = Vec::new();
         for &s in samples {
@@ -379,16 +458,19 @@ fn assess(name: &str, cells: &Cells, target: &Target, history: SourceGaps) -> Va
             let issues = s.gaps();
             eligible |= issues.is_empty();
             gaps.extend(issues);
-            if matches!(r.mode.as_str(), "full" | "runner") && outcome != "not_run" {
-                conditions
-                    .entry((&s.ctx.condition, r.manifest["elf_sha256"].as_str()))
-                    .or_default()
-                    .insert(outcome);
+            if let Some(selected) = choice
+                && selected.ctx.condition == s.ctx.condition
+                && selected.ctx.run.manifest["elf_sha256"] == r.manifest["elf_sha256"]
+            {
+                // Selection already requires one strict pass under these conditions.
+                flaky |= !matches!(outcome, "passing" | "not_run");
+                // Missing historical copies do not contradict an intact original.
+                run_conflict |= r
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("conflict") || error.contains("digest mismatch"));
             }
         }
-        let flaky = conditions
-            .values()
-            .any(|set| set.contains("passing") && set.len() > 1);
         if eligible {
             gaps.clear();
             if choice.is_none() {
@@ -398,26 +480,15 @@ fn assess(name: &str, cells: &Cells, target: &Target, history: SourceGaps) -> Va
         if flaky {
             gaps.insert("flaky".into());
         }
+        if run_conflict {
+            gaps.insert("run_conflict".into());
+        }
         if evidence.is_empty() {
             gaps.insert(format!("missing_{arch}_{libc}"));
         }
         if !gaps.is_empty() {
             reasons.extend(gaps.iter().cloned());
-            let mut command = vec![json!("just"), json!("test-full"), json!(arch)];
-            match reference {
-                Some(sample) if sample.ctx.run.mode == "full" => {}
-                Some(sample) => {
-                    command.extend([json!("--runner"), json!(libc)]);
-                    command.extend(
-                        sample.ctx.run.manifest["expected"][&sample.a.libc]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .cloned(),
-                    );
-                }
-                None => command.extend([json!("--runner"), json!(libc), json!(name)]),
-            }
+            let command = retest_command(reference, arch, libc, name);
             retest.push(json!({"arch":arch,"libc":libc,"command":command}));
         }
         let observed = if flaky {
@@ -871,13 +942,7 @@ mod tests {
         assert_eq!(
             ordered["retest"][0]["command"],
             json!([
-                "just",
-                "test-full",
-                "la",
-                "--runner",
-                "glibc",
-                "prefix",
-                CASE
+                "just", "xtest", "run", "la", "--libc", "glibc", "prefix", CASE
             ])
         );
         for (mode, names) in [("runner", json!(["prefix", CASE])), ("full", json!([CASE]))] {
@@ -1055,5 +1120,107 @@ mod tests {
         assert_eq!(changes(&runs), json!(["coverage_lost", "outcome_changed"]));
         runs[1].manifest["expected"]["musl"] = json!(["prefix", CASE]);
         assert_eq!(changes(&runs), json!(["incomparable"]));
+    }
+
+    #[test]
+    fn selected_condition_separates_flaky_from_other_environment_and_sequence() {
+        let target = Target {
+            sha: "a".into(),
+            tree: "t".into(),
+            contest: BTreeSet::new(),
+        };
+        let mut runs = matrix("t");
+        let mut sequence_failure = runs[0].clone();
+        sequence_failure.id = "sequence-failure".into();
+        sequence_failure.manifest["expected"]["musl"] = json!(["before", CASE]);
+        sequence_failure.attempts[0].ordinal = 2;
+        sequence_failure.attempts[0].exit = Some(1);
+        runs.push(sequence_failure);
+        let v = row(&runs, &target);
+        assert_eq!(v["stage"], "Candidate");
+        assert_eq!(v["reasons"], json!([]));
+        assert_eq!(v["matrix"][0]["flaky"], false);
+        assert_eq!(v["matrix"][0]["selected"]["run_id"], "rv-musl");
+        assert_eq!(v["retest"], json!([]));
+
+        let mut smp2_pass = runs[0].clone();
+        smp2_pass.id = "smp2-pass".into();
+        smp2_pass.manifest["environment"]["SMP"] = json!("2");
+        let mut smp2_fail = smp2_pass.clone();
+        smp2_fail.id = "smp2-fail".into();
+        smp2_fail.attempts[0].exit = Some(1);
+        runs.extend([smp2_pass, smp2_fail]);
+        let v = row(&runs, &target);
+        assert_eq!(v["stage"], "Candidate");
+        assert_eq!(v["reasons"], json!([]));
+        assert_eq!(v["matrix"][0]["flaky"], false);
+        assert_eq!(v["matrix"][0]["selected"]["run_id"], "rv-musl");
+        assert_eq!(v["retest"], json!([]));
+        let evidence = v["matrix"][0]["evidence"].as_array().unwrap();
+        assert!(evidence.iter().any(|e| {
+            e["run_id"] == "smp2-fail"
+                && e["reasons"].as_array().unwrap().contains(&json!("failed"))
+        }));
+        let mut conflict = runs[0].clone();
+        conflict.id = "changed-original".into();
+        conflict.errors.push("conflicting_run_id".into());
+        runs.push(conflict);
+        assert_eq!(row(&runs, &target)["reasons"], json!(["run_conflict"]));
+    }
+
+    #[test]
+    fn selected_condition_flaky_retest_carries_selected_environment_and_mode() {
+        let target = Target {
+            sha: "a".into(),
+            tree: "t".into(),
+            contest: BTreeSet::new(),
+        };
+        let mut runs = matrix("t");
+        for r in &mut runs {
+            r.manifest["environment"]["SMP"] = json!("2");
+        }
+        let mut failed = runs[0].clone();
+        failed.id = "smp2-retry".into();
+        failed.attempts[0].exit = Some(1);
+        runs.push(failed);
+        let v = row(&runs, &target);
+        assert_eq!(v["stage"], "Blocked");
+        assert_eq!(v["matrix"][0]["flaky"], true);
+        assert_eq!(v["matrix"][0]["reasons"], json!(["flaky"]));
+        assert_eq!(
+            v["retest"][0]["command"],
+            json!([
+                "env", "SMP=2", "just", "xtest", "run", "rv", "--libc", "musl", CASE
+            ])
+        );
+
+        let mut full = matrix("t");
+        for r in &mut full {
+            r.mode = "full".into();
+            r.manifest["build_environment"]["TEST_ONLY"] = json!("");
+            r.manifest["expected"] = json!({"musl":[CASE],"glibc":[CASE]});
+            r.manifest["environment"]["SMP"] = json!("2");
+            r.manifest["environment"]["MEM"] = json!("2G");
+            r.manifest["command"][3] = json!("30s");
+        }
+        let mut retry = full[0].clone();
+        retry.id = "full-retry".into();
+        retry.attempts[0].exit = Some(1);
+        full.push(retry);
+        let v = row(&full, &target);
+        assert_eq!(v["stage"], "Blocked");
+        assert_eq!(v["matrix"][0]["flaky"], true);
+        assert_eq!(
+            v["retest"][0]["command"],
+            json!([
+                "env",
+                "FULL_TIMEOUT=30",
+                "MEM=2G",
+                "SMP=2",
+                "just",
+                "test-full",
+                "rv"
+            ])
+        );
     }
 }

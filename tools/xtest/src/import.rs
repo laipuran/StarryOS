@@ -4,12 +4,54 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{ltp, model::Run};
+use crate::{
+    ltp,
+    model::{Attempt, Run},
+};
 
 type Expected = BTreeMap<String, Vec<String>>;
 
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn trusted_sha256(value: &Value) -> Option<String> {
+    let raw = value.as_str()?;
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+
+// The collector records the replay disk digest at launch. Current bytes and
+// the manifest digest must agree before the run can support admission.
+fn check_replay_disk(run: &mut Run, inputs: &Value) {
+    // Full runs also attach a Runner disk, but only replay archives it locally.
+    let replay_expected = !run.manifest["replay"].is_null()
+        || !inputs["replay"].is_null()
+        || matches!(run.manifest["mode"].as_str(), Some("runner" | "guest"))
+        || run.files.contains_key("replay.img")
+        || run.manifest["extra_disk"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).ends_with("replay.img"));
+    if !replay_expected {
+        return;
+    }
+    let Some(expected) = run
+        .manifest
+        .get("extra_disk_sha256")
+        .and_then(trusted_sha256)
+    else {
+        run.errors
+            .push("replay disk unverified: missing trusted extra_disk_sha256".into());
+        return;
+    };
+    match run.files.get("replay.img") {
+        None => run.errors.push("missing replay.img".into()),
+        Some(actual) if *actual != expected => run
+            .errors
+            .push("replay disk conflict: replay.img differs from extra_disk_sha256".into()),
+        Some(_) => {}
+    }
 }
 
 // 采集器把原件平铺在单轮目录中。解析和指纹使用同一份字节。
@@ -104,6 +146,7 @@ pub fn load(dir: &Path) -> Result<Run> {
             read(&mut run, name)?;
         }
     }
+    check_replay_disk(&mut run, &inputs);
     run.revision = run.manifest["revision"].as_str().map(str::to_owned);
     run.tree = run.manifest["source_tree"]
         .as_str()
@@ -147,7 +190,12 @@ pub fn load(dir: &Path) -> Result<Run> {
 }
 
 fn parse_log(run: &mut Run, arch: &str, log: &str, expected: &Expected, raw: &[u8]) {
-    let (attempts, errors) = ltp::parse(raw, arch, log, expected, &run.mode);
+    let (mut attempts, errors) = ltp::parse(raw, arch, log, expected, &run.mode);
+    if !ltp::session_cleanup_supported(&run.manifest) {
+        for attempt in &mut attempts {
+            attempt.cleaned = attempt.cleaned.filter(|ok| !ok);
+        }
+    }
     run.attempts.extend(attempts);
     run.errors.extend(errors);
 }
@@ -348,6 +396,62 @@ pub(crate) fn csv_rows(text: &str) -> Result<Vec<Vec<String>>> {
     Ok(rows)
 }
 
+fn outcomes_conflict(recorded: &[Value], parsed: &[Attempt]) -> bool {
+    recorded.len() != parsed.len()
+        || parsed.iter().any(|a| {
+            let actual = match (a.start, a.exit) {
+                (None, _) => "not_started".into(),
+                (_, None) => "unfinished".into(),
+                (_, Some(code)) => Value::from(code),
+            };
+            recorded.get(a.ordinal.wrapping_sub(1)) != Some(&actual)
+        })
+}
+
+// Without the original log only the CSV outcomes and recovery origin remain
+// reviewable; assertions and cleanup stay explicitly unverifiable.
+fn missing_log_attempts(
+    run: &mut Run,
+    arch: &str,
+    log: &str,
+    expected: &Expected,
+    recorded: &[Value],
+    line: usize,
+) {
+    let mut conflict = recorded.len() != expected.values().map(Vec::len).sum::<usize>();
+    for (libc, names) in expected {
+        for (index, name) in names.iter().enumerate() {
+            let mut attempt = Attempt {
+                arch: arch.into(),
+                libc: libc.clone(),
+                name: name.clone(),
+                ordinal: index + 1,
+                log: log.into(),
+                ..Default::default()
+            };
+            let outcome = recorded.get(index);
+            match outcome {
+                Some(Value::String(value))
+                    if matches!(value.as_str(), "not_started" | "unfinished") => {}
+                Some(Value::Number(value)) => {
+                    attempt.exit = value.as_i64().and_then(|code| code.try_into().ok());
+                    conflict |= attempt.exit.is_none();
+                }
+                Some(_) | None => conflict = true,
+            }
+            attempt.errors.push(format!(
+                "results.csv record {line}: outcome {}; missing original log; assertions and cleanup unverifiable",
+                outcome.unwrap_or(&Value::Null)
+            ));
+            run.attempts.push(attempt);
+        }
+    }
+    if conflict {
+        run.errors
+            .push(format!("results.csv record {line}: outcome conflict"));
+    }
+}
+
 fn shards(run: &mut Run, text: &str) -> Result<()> {
     let mut rows = csv_rows(text)?.into_iter();
     let header = rows.next().context("empty results.csv")?;
@@ -395,14 +499,46 @@ fn shards(run: &mut Run, text: &str) -> Result<()> {
                 "results.csv record {line}: {arch} {selector} {status} rc={code}"
             ));
         }
+        let recorded = if row.len() == 9 && !row[7].is_empty() {
+            Some(
+                serde_json::from_str::<Vec<Value>>(&row[7])
+                    .with_context(|| format!("results.csv record {line}: ltp_outcomes"))?,
+            )
+        } else {
+            None
+        };
+        let record_metadata = |run: &mut Run, key: &str| {
+            if row.len() == 9 {
+                if !row[6].is_empty() {
+                    run.summary["recovery_of"][key] = row[6].clone().into();
+                }
+                if !row[8].is_empty() {
+                    run.errors
+                        .push(format!("results.csv record {line}: {}", row[8]));
+                }
+            }
+        };
         if path.is_empty() {
+            record_metadata(run, selector);
             if status.starts_with("not_run") || status == "launch_error" {
                 if !expected.is_empty() {
+                    let start = run.attempts.len();
                     parse_log(run, arch, "", &expected, b"");
+                    if let Some(recorded) = &recorded
+                        && outcomes_conflict(recorded, &run.attempts[start..])
+                    {
+                        run.errors
+                            .push(format!("results.csv record {line}: outcome conflict"));
+                    }
                 }
             } else {
                 run.errors
                     .push(format!("missing shard log at record {line}"));
+                if !expected.is_empty()
+                    && let Some(recorded) = recorded
+                {
+                    missing_log_attempts(run, arch, "", &expected, &recorded, line);
+                }
             }
             continue;
         }
@@ -417,40 +553,25 @@ fn shards(run: &mut Run, text: &str) -> Result<()> {
             run.errors.push(format!("duplicate shard log: {log}"));
             continue;
         }
+        record_metadata(run, log);
         if let Some(raw) = read(run, log)? {
             if !expected.is_empty() {
                 let start = run.attempts.len();
                 parse_log(run, arch, log, &expected, &raw);
-                if row.len() == 9 {
-                    if !row[7].is_empty() {
-                        let recorded: Vec<Value> =
-                            serde_json::from_str(&row[7]).context("ltp_outcomes")?;
-                        let parsed = &run.attempts[start..];
-                        if recorded.len() != parsed.len()
-                            || parsed.iter().any(|a| {
-                                let actual = match (a.start, a.exit) {
-                                    (None, _) => "not_started".into(),
-                                    (_, None) => "unfinished".into(),
-                                    (_, Some(code)) => Value::from(code),
-                                };
-                                recorded.get(a.ordinal.wrapping_sub(1)) != Some(&actual)
-                            })
-                        {
-                            run.errors
-                                .push(format!("results.csv record {line}: outcome conflict"));
-                        }
-                    }
-                    if !row[6].is_empty() {
-                        run.summary["recovery_of"][log] = row[6].clone().into();
-                    }
-                    if !row[8].is_empty() {
-                        run.errors
-                            .push(format!("results.csv record {line}: {}", row[8]));
-                    }
+                if let Some(recorded) = recorded
+                    && outcomes_conflict(&recorded, &run.attempts[start..])
+                {
+                    run.errors
+                        .push(format!("results.csv record {line}: outcome conflict"));
                 }
             }
         } else {
             run.errors.push(format!("missing {log}"));
+            if !expected.is_empty()
+                && let Some(recorded) = recorded
+            {
+                missing_log_attempts(run, arch, log, &expected, &recorded, line);
+            }
         }
     }
     Ok(())
@@ -554,6 +675,203 @@ mod tests {
             ["A.sh", "b_64", "A.sh", "c"]
         );
         assert!(run.errors.iter().any(|s| s.contains("resource_guard")));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_disk_must_match_collected_fingerprint() -> Result<()> {
+        let d = tempdir()?;
+        let image = b"replay-image-original";
+        let hash = sha256(image);
+        fs::write(d.path().join("replay.img"), image)?;
+        fs::write(
+            d.path().join("manifest.json"),
+            format!(
+                r#"{{"arch":"rv","run_id":"replay","mode":"runner","revision":"{}",
+                 "source_tree":"tree","source_verified":true,
+                 "runner_sha256":"{hash}",
+                 "runner_source_sha256":"8ce238a3585e5b4bc5a5d31b219ae69a510b571f66914707fca57bfda7cf00b3",
+                 "replay":{{"libc":"musl","cases":["a"]}},
+                 "expected":{{"musl":["a"]}},
+                 "extra_disk":"/test-results/replay.img",
+                 "extra_disk_sha256":"{hash}","environment":{{"SNAPSHOT":"y"}}}}"#,
+                "f".repeat(40)
+            ),
+        )?;
+        fs::write(
+            d.path().join("summary.json"),
+            br#"{"mode":"runner","complete":true}"#,
+        )?;
+        fs::write(
+            d.path().join("rv.log"),
+            "#### OS COMP TEST GROUP START ltp-musl ####\nRUN LTP CASE a\na.c:1: TPASS: ok\n\
+             FAIL LTP CASE a : 0\n#### OS COMP TEST GROUP END ltp-musl ####\n",
+        )?;
+        let ok = load(d.path())?;
+        assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+        assert_eq!(ok.attempts.len(), 1);
+        assert_eq!(ok.files["replay.img"], hash);
+        assert_eq!(ok.attempts[0].outcome(), "passing");
+
+        fs::write(d.path().join("replay.img"), b"changed replay")?;
+        let changed = load(d.path())?;
+        assert!(
+            changed
+                .errors
+                .iter()
+                .any(|s| s.contains("replay disk conflict")),
+            "{:?}",
+            changed.errors
+        );
+        assert_eq!(changed.attempts.len(), 1);
+
+        fs::remove_file(d.path().join("replay.img"))?;
+        let missing = load(d.path())?;
+        assert!(
+            missing.errors.iter().any(|s| s == "missing replay.img"),
+            "{:?}",
+            missing.errors
+        );
+        assert_eq!(missing.attempts.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn full_runner_disk_is_not_an_archived_replay() {
+        let mut run = Run {
+            manifest: serde_json::json!({
+                "mode": "full", "extra_disk": "target/runner/rv/disk.img",
+                "extra_disk_sha256": sha256(b"runner")
+            }),
+            ..Default::default()
+        };
+        check_replay_disk(&mut run, &Value::Null);
+        assert!(run.errors.is_empty(), "{:?}", run.errors);
+    }
+
+    #[test]
+    fn legacy_replay_without_fingerprint_keeps_observation_but_blocks_admission() -> Result<()> {
+        let d = tempdir()?;
+        fs::write(d.path().join("replay.img"), b"image")?;
+        fs::write(
+            d.path().join("manifest.json"),
+            br#"{"arch":"rv","run_id":"legacy","mode":"runner",
+             "revision":"1a03b9a5010e42cf9b9accb849f7f9feb91e19ea",
+             "replay":{"libc":"musl","cases":["a"]},"expected":{"musl":["a"]}}"#,
+        )?;
+        fs::write(
+            d.path().join("summary.json"),
+            br#"{"mode":"runner","complete":true}"#,
+        )?;
+        fs::write(
+            d.path().join("rv.log"),
+            "#### OS COMP TEST GROUP START ltp-musl ####\nRUN LTP CASE a\na.c:1: TPASS: ok\n\
+             FAIL LTP CASE a : 0\n#### OS COMP TEST GROUP END ltp-musl ####\n",
+        )?;
+        let run = load(d.path())?;
+        assert_eq!(run.attempts.len(), 1);
+        assert_eq!(run.attempts[0].count("TPASS"), 1);
+        assert_eq!(run.attempts[0].outcome(), "cleanup_unknown");
+        assert!(!run.source_verified);
+        assert!(
+            run.errors.iter().any(|s| {
+                s.contains("replay disk unverified") && s.contains("extra_disk_sha256")
+            }),
+            "{:?}",
+            run.errors
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_shard_log_keeps_csv_outcomes_recovery_and_unverifiable_assertions() -> Result<()> {
+        let d = tempdir()?;
+        let outcomes = serde_json::json!([0, "unfinished", "not_started"]).to_string();
+        let fields = [
+            "rv",
+            "ltp-batch:musl:a,b,c",
+            "timeout",
+            "124",
+            "1",
+            "missing.log",
+            "old.log:2",
+            outcomes.as_str(),
+            "runner error",
+        ];
+        let encoded = fields
+            .iter()
+            .map(|field| {
+                if field.contains([',', '"']) {
+                    format!("\"{}\"", field.replace('"', "\"\""))
+                } else {
+                    (*field).to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        fs::write(
+            d.path().join("results.csv"),
+            format!(
+                "arch,selector,status,return_code,duration_s,log,recovery_of,ltp_outcomes,\
+                 ltp_errors\r\n{encoded}\r\n"
+            ),
+        )?;
+        let run = load(d.path())?;
+        assert_eq!(run.summary["recovery_of"]["missing.log"], "old.log:2");
+        assert!(run.attempts[1].errors[0].contains("unfinished"));
+        assert!(run.attempts[2].errors[0].contains("not_started"));
+        assert_eq!(
+            run.attempts
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert_eq!(
+            run.attempts.iter().map(|a| a.exit).collect::<Vec<_>>(),
+            [Some(0), None, None]
+        );
+        assert!(
+            run.errors.iter().any(|s| s == "missing missing.log"),
+            "{:?}",
+            run.errors
+        );
+        assert!(
+            run.errors.iter().any(|s| s.contains("runner error")),
+            "{:?}",
+            run.errors
+        );
+        assert!(
+            run.errors.iter().any(|s| s.contains("rc=124")),
+            "{:?}",
+            run.errors
+        );
+        for attempt in &run.attempts {
+            assert!(attempt.assertions.is_empty());
+            assert_eq!(attempt.cleaned, None);
+            assert_eq!(attempt.outcome(), "conflict");
+            assert!(
+                attempt.errors.iter().any(|s| s.contains("unverifiable")),
+                "{:?}",
+                attempt.errors
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unstarted_shard_without_log_keeps_recovery_and_cannot_pass() -> Result<()> {
+        let d = tempdir()?;
+        fs::write(
+            d.path().join("results.csv"),
+            "arch,selector,status,return_code,duration_s,log,recovery_of,ltp_outcomes,\
+             ltp_errors\r\nla,ltp-batch:glibc:c,not_run_resource_guard,,0,,old.log:2,,\r\n",
+        )?;
+        let run = load(d.path())?;
+        assert_eq!(run.summary["recovery_of"]["ltp-batch:glibc:c"], "old.log:2");
+        assert_eq!(run.attempts.len(), 1);
+        assert_eq!(run.attempts[0].name, "c");
+        assert_eq!(run.attempts[0].outcome(), "not_run");
         Ok(())
     }
 

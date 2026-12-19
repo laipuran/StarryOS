@@ -5,7 +5,7 @@ task_goals := $(or $(MAKECMDGOALS),all)
 .PHONY: $(task_goals) xtest-locked
 $(task_goals): xtest-locked
 xtest-locked:
-	@XTEST_MAKE_ENTRY=1 python3 -B scripts/task_lock.py $(MAKE) --no-print-directory $(task_goals)
+	@XTEST_MAKE_ENTRY=1 sh scripts/task-lock.sh $(MAKE) --no-print-directory $(task_goals)
 else
 unexport XTEST_MAKE_ENTRY
 

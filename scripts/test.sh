@@ -14,7 +14,7 @@ case "$arch" in rv|la) ;; *) echo 'Expected rv or la' >&2; exit 2 ;; esac
 for filter do
     case "$filter" in ''|*[!A-Za-z0-9_.:-]*) echo "Invalid test filter: $filter" >&2; exit 2 ;; esac
     if [ "$filter" = unix_abstract_bind ]; then
-        echo "unix_abstract_bind dedicated selector was retired; run on host: bash scripts/test-unix-abstract-bind.sh $arch" >&2
+        echo "unix_abstract_bind dedicated selector was retired; run on host: just xtest probe $arch tests/probes/unix_abstract_bind_regression.c --libc all" >&2
         exit 2
     fi
 done

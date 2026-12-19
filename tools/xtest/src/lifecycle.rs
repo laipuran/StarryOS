@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     campaign::{Campaign, ExecutionPlan},
+    probe::Builtin,
     resources::{PortRequest, VmRequest, host_pool, memory_bytes},
 };
 
@@ -34,6 +35,20 @@ pub struct InvocationSpec {
     pub arch: String,
     pub libc: Option<String>,
     pub cases: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProbeOptions {
+    pub source: PathBuf,
+    pub guest: bool,
+    pub cflags: Vec<String>,
+}
+
+pub(crate) struct ProbeRun<'a> {
+    pub arch: &'a str,
+    pub libc: &'a str,
+    pub parent_run_id: Option<&'a str>,
+    pub limits: Option<(Builtin, Instant)>,
 }
 
 fn deserialize_profile<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
@@ -468,6 +483,7 @@ fn prepare_invocation(
     out: &Path,
     parent_run_id: Option<&str>,
     progress: bool,
+    probe: Option<&ProbeOptions>,
 ) -> Result<(PathBuf, Value)> {
     fs::create_dir(out).with_context(|| out.display().to_string())?;
     let revision = String::from_utf8(git(root, &["rev-parse", "HEAD"])?)?
@@ -574,7 +590,44 @@ fn prepare_invocation(
         )
         .with_context(|| format!("linking test image {}", disk.display()))?;
     }
-    if let Some(libc) = &invocation.libc {
+    if let Some(probe) = probe {
+        let libc = invocation.libc.as_deref().context("missing probe libc")?;
+        let source = if probe.source.is_absolute() {
+            probe.source.clone()
+        } else {
+            root.join(&probe.source)
+        };
+        let data = fs::read(&source).with_context(|| source.display().to_string())?;
+        if probe.guest {
+            fs::write(out.join("guest.sh"), &data)?;
+            inputs["guest_sha256"] = json!(sha256_hex(&data));
+            inputs["replay"] = json!({"libc": libc, "cases": []});
+        } else {
+            ensure!(
+                probe.cflags.iter().all(|flag| !flag.is_empty()),
+                "probe cflags must be non-empty strings"
+            );
+            let file = if probe.source.extension().is_some_and(|ext| ext == "c") {
+                "probe.c"
+            } else {
+                "guest.sh"
+            };
+            fs::write(out.join(file), &data)?;
+            let mut archived = json!({
+                "source": source.canonicalize()?.display().to_string(),
+                "file": file,
+                "sha256": sha256_hex(&data),
+            });
+            if !probe.cflags.is_empty() {
+                archived["cflags"] = json!(probe.cflags);
+            }
+            inputs["replay"] = json!({
+                "libc": libc,
+                "cases": [],
+                "probe": archived,
+            });
+        }
+    } else if let Some(libc) = &invocation.libc {
         inputs["replay"] = json!({"libc": libc, "cases": invocation.cases});
     }
     inputs["image_sha256"] = sha256_file(&disk).map_or(Value::Null, Value::String);
@@ -703,17 +756,32 @@ pub(crate) fn status_code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
-pub(crate) fn run_supervised(mut command: Command) -> Result<ExitStatus> {
-    let mut child = command.spawn().context("starting execution")?;
+pub(crate) fn run_supervised(command: Command) -> Result<ExitStatus> {
+    run_supervised_with(command, None, Command::spawn)
+}
+
+pub(crate) fn run_supervised_with(
+    mut command: Command,
+    deadline: Option<Instant>,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<std::process::Child>,
+) -> Result<ExitStatus> {
+    ensure!(
+        deadline.is_none_or(|end| Instant::now() < end),
+        "probe timeout before launch"
+    );
+    let mut child = spawn(&mut command).context("starting execution")?;
     let pid = child.id();
     let mut forwarded = 0;
     let mut kill_after: Option<Instant> = None;
+    let mut timed_out = false;
     let result = (|| -> Result<ExitStatus> {
         loop {
             if let Some(status) = child.try_wait()? {
+                ensure!(!timed_out, "probe timeout");
                 return Ok(status);
             }
-            let signal = signals::received();
+            timed_out |= deadline.is_some_and(|end| Instant::now() >= end);
+            let signal = if timed_out { 15 } else { signals::received() };
             if signal != 0 && signal != forwarded {
                 signals::send(pid, signal);
                 forwarded = signal;
@@ -829,6 +897,7 @@ fn execute_in_mode(
             &out,
             parent_run_id.as_deref(),
             progress,
+            None,
         )?;
         ensure!(
             identity(root, &spec.patches)? == initial,
@@ -946,7 +1015,7 @@ fn execute_in_mode(
             .arg(&item.image)
             .env("CONTAINER_TEST_RESULTS_DIR", &out)
             .env_remove("TEST_RESUME_FROM");
-        let status = run_supervised(command)?;
+        let status = run_supervised_with(command, None, |command| lease.spawn(command))?;
         let signal = signals::received();
         let summary = out.join("summary.json");
         if signal != 0 && !summary.try_exists()? {
@@ -973,6 +1042,160 @@ fn execute_in_mode(
         }
     }
     Ok(0)
+}
+
+pub(crate) fn execute_probe(
+    root: &Path,
+    run: ProbeRun<'_>,
+    options: &ProbeOptions,
+    included: &[PathBuf],
+    patches: &[PathBuf],
+) -> Result<ExitCode> {
+    let ProbeRun {
+        arch,
+        libc,
+        parent_run_id,
+        limits,
+    } = run;
+    ensure!(matches!(arch, "rv" | "la"), "invalid architecture: {arch}");
+    ensure!(matches!(libc, "musl" | "glibc"), "invalid libc: {libc}");
+    ensure!(
+        options.source.is_file(),
+        "missing probe: {}",
+        options.source.display()
+    );
+    ensure!(
+        options.cflags.iter().all(|flag| !flag.is_empty()),
+        "probe cflags must be non-empty strings"
+    );
+    signals::reset();
+    signals::install();
+    let spec = RunSpec {
+        mode: "probe".into(),
+        invocations: vec![InvocationSpec {
+            arch: arch.into(),
+            libc: Some(libc.into()),
+            cases: Vec::new(),
+        }],
+        inputs: included.to_vec(),
+        patches: patches.to_vec(),
+        timeout: None,
+        profile: None,
+        timing_exclusive: false,
+    };
+    let initial = identity(root, patches)?;
+    let base = Path::new("/tmp/opencode");
+    fs::create_dir_all(base)?;
+    let mut selected = None;
+    for _ in 0..16 {
+        let id = uuid_hex()?;
+        let candidate = base.join(format!("full-{arch}-{}", &id[..8]));
+        if candidate.exists() {
+            continue;
+        }
+        selected = Some(candidate);
+        break;
+    }
+    let out = selected.context("cannot allocate probe evidence directory")?;
+    let (work_root, mut inputs) = prepare_invocation(
+        root,
+        &spec,
+        &spec.invocations[0],
+        &out,
+        parent_run_id,
+        true,
+        Some(options),
+    )?;
+    ensure!(
+        identity(root, patches)? == initial,
+        "source changed during preparation"
+    );
+    let image = container_image(&work_root)?;
+    let image_id = container_id(&image).context("cannot identify container image")?;
+    let toolchain = toolchain(&work_root)?;
+    let mut resource = resources(None, None);
+    if let Some((kind, _)) = limits {
+        if kind == Builtin::Pipe && env::var_os("SMP").is_none() {
+            resource.insert("SMP".into(), "2".into());
+        }
+        if arch == "la" && resource["HOSTFWD_PORT"].is_empty() {
+            resource.insert(
+                "HOSTFWD_PORT".into(),
+                if kind == Builtin::Pipe {
+                    "15542"
+                } else {
+                    "5555"
+                }
+                .into(),
+            );
+        }
+    }
+    let revision = inputs["revision"]
+        .as_str()
+        .context("missing revision")?
+        .to_owned();
+    let object = inputs.as_object_mut().context("invalid prepared inputs")?;
+    object.insert("arch".into(), json!(arch));
+    object.insert("container_id".into(), json!(image_id));
+    object.insert("resources".into(), json!(resource));
+    fs::write(out.join("inputs.json"), serde_json::to_vec_pretty(&inputs)?)?;
+    ensure!(
+        inputs["source_conflict"] != json!(true),
+        "cannot verify prepared source"
+    );
+    let memory = memory_bytes(&resource["MEM"])?;
+    let port = match (arch, resource["HOSTFWD_PORT"].as_str()) {
+        ("la", "") => PortRequest::Auto,
+        ("la", value) => PortRequest::Fixed(value.parse().context("invalid HOSTFWD_PORT")?),
+        _ => PortRequest::Disabled,
+    };
+    let lease = host_pool()?.try_acquire_vm(VmRequest::normal(memory, port))?;
+    println!("Evidence: {}", out.display());
+    let mut command = Command::new("bash");
+    command
+        .current_dir(&work_root)
+        .arg("scripts/container.sh")
+        .arg("env")
+        .arg("RUSTUP_AUTO_INSTALL=0")
+        .arg(format!("RUSTUP_TOOLCHAIN={toolchain}"))
+        .arg("SNAPSHOT=y");
+    for (key, value) in &resource {
+        if key == "HOSTFWD_PORT"
+            && let Some(port) = lease.port()
+        {
+            command.arg(format!("HOSTFWD_PORT={port}"));
+            continue;
+        }
+        command.arg(format!("{key}={value}"));
+    }
+    command
+        .arg("python3")
+        .arg("-B")
+        .arg("scripts/full_run.py")
+        .arg("--run")
+        .arg(arch)
+        .arg(&revision)
+        .arg(&image)
+        .env("CONTAINER_TEST_RESULTS_DIR", &out)
+        .env_remove("TEST_RESUME_FROM");
+    let status = run_supervised_with(command, limits.map(|(_, end)| end), |command| {
+        lease.spawn(command)
+    })?;
+    if let Some(code) = interrupted() {
+        return Ok(ExitCode::from(code as u8));
+    }
+    ensure!(
+        identity(root, patches)? == initial,
+        "source changed during launch ({status})"
+    );
+    if !status.success() {
+        return Ok(ExitCode::from(status_code(status) as u8));
+    }
+    if let Some((kind, _)) = limits {
+        kind.verify(&out, arch, libc)
+            .with_context(|| format!("probe failed: {}", out.display()))?;
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn interrupted() -> Option<i32> {
@@ -1149,7 +1372,8 @@ raise SystemExit(2)
             fs::create_dir_all(&bin).unwrap();
             write_exec(repo.join("scripts/container.sh"), FAKE_CONTAINER);
             fs::write(repo.join("scripts/full_run.py"), FAKE_FULL_RUN).unwrap();
-            fs::write(repo.join("scripts/regression.py"), "# placeholder\n").unwrap();
+            fs::write(repo.join("scripts/fixture.txt"), "# placeholder\n").unwrap();
+            fs::write(repo.join("probe.c"), "int main(void) { return 0; }\n").unwrap();
             fs::write(
                 repo.join("rust-toolchain.toml"),
                 "[toolchain]\nchannel = \"test\"\n",
@@ -1374,7 +1598,7 @@ raise SystemExit(2)
     fn patched_run_isolates_worktree_and_records_snapshot() {
         let fixture = Fixture::new();
         let patch = fixture.tmp.path().join("candidate.patch");
-        let bytes = b"--- a/scripts/regression.py\n+++ b/scripts/regression.py\n@@ -1 +1 @@\n-# placeholder\n+# patched\n";
+        let bytes = b"--- a/scripts/fixture.txt\n+++ b/scripts/fixture.txt\n@@ -1 +1 @@\n-# placeholder\n+# patched\n";
         fs::write(&patch, bytes).unwrap();
         let mut spec = fixture.spec("runner", "rv", Some("musl"), &["A"]);
         spec.patches.push(patch);
@@ -1388,7 +1612,7 @@ raise SystemExit(2)
         );
         let worktree = fixture.tmp.path().join("starryos-campaign-patch-0");
         assert_eq!(
-            fs::read_to_string(worktree.join("scripts/regression.py")).unwrap(),
+            fs::read_to_string(worktree.join("scripts/fixture.txt")).unwrap(),
             "# patched\n"
         );
         assert!(worktree.join("testdata/sdcard-rv.img").is_file());
@@ -1713,6 +1937,89 @@ raise SystemExit(2)
     }
 
     #[test]
+    fn expired_probe_deadline_prevents_launch() {
+        let result = run_supervised_with(Command::new("true"), Some(Instant::now()), |_| {
+            panic!("expired probe must not start")
+        });
+        assert!(result.unwrap_err().to_string().contains("probe timeout"));
+    }
+
+    #[test]
+    fn running_probe_is_terminated_and_reported_at_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let result = run_supervised_with(
+            {
+                let mut command = Command::new("sleep");
+                command.arg("5");
+                command
+            },
+            Some(deadline),
+            Command::spawn,
+        );
+        assert!(Instant::now() < deadline + Duration::from_secs(1));
+        assert!(result.unwrap_err().to_string().contains("probe timeout"));
+    }
+
+    #[test]
+    fn probe_preparation_archives_source_guest_and_cflags() -> Result<()> {
+        let fixture = Fixture::new();
+        let spec = fixture.spec("probe", "rv", Some("musl"), &[]);
+        let c_out = fixture.tmp.path().join("probe-c");
+        let options = ProbeOptions {
+            source: PathBuf::from("probe.c"),
+            guest: false,
+            cflags: vec!["-std=c11".into(), "-Werror".into()],
+        };
+        prepare_invocation(
+            &fixture.repo,
+            &spec,
+            &spec.invocations[0],
+            &c_out,
+            Some("task-1"),
+            true,
+            Some(&options),
+        )?;
+        let inputs: Value = serde_json::from_slice(&fs::read(c_out.join("inputs.json"))?)?;
+        let archived = &inputs["replay"]["probe"];
+        assert_eq!(archived["file"], "probe.c");
+        assert_eq!(archived["cflags"], json!(["-std=c11", "-Werror"]));
+        assert_eq!(
+            fs::read(c_out.join("probe.c"))?,
+            fs::read(fixture.repo.join("probe.c"))?
+        );
+        assert_eq!(inputs["source_checks"]["prepared"], "verified");
+        assert_eq!(inputs["image_sha256"].as_str().map(str::len), Some(64));
+
+        let guest_out = fixture.tmp.path().join("probe-guest");
+        let guest = ProbeOptions {
+            source: PathBuf::from("probe.c"),
+            guest: true,
+            cflags: vec![],
+        };
+        prepare_invocation(
+            &fixture.repo,
+            &spec,
+            &spec.invocations[0],
+            &guest_out,
+            Some("task-1"),
+            true,
+            Some(&guest),
+        )?;
+        let guest_inputs: Value =
+            serde_json::from_slice(&fs::read(guest_out.join("inputs.json"))?)?;
+        assert_eq!(guest_inputs["replay"], json!({"libc": "musl", "cases": []}));
+        assert_eq!(
+            guest_inputs["guest_sha256"],
+            json!(sha256_hex(&fs::read(fixture.repo.join("probe.c"))?))
+        );
+        assert_eq!(
+            fs::read(guest_out.join("guest.sh"))?,
+            fs::read(fixture.repo.join("probe.c"))?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn prepared_inputs_record_profile_and_timing_exclusive() {
         let fixture = Fixture::new();
         let mut spec = fixture.spec("full", "rv", None, &[]);
@@ -1726,6 +2033,7 @@ raise SystemExit(2)
             &out,
             Some("task-1"),
             true,
+            None,
         )
         .unwrap();
         let inputs: Value =

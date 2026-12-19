@@ -15,10 +15,37 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Seek, SeekFrom, Write},
     net::{Ipv4Addr, TcpListener, UdpSocket},
+    os::{fd::AsRawFd, raw::c_int, unix::process::CommandExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+const F_GETFD: c_int = 1;
+const F_SETFD: c_int = 2;
+const FD_CLOEXEC: c_int = 1;
+const XTEST_CONTAINER_PARENT_PID: &str = "XTEST_CONTAINER_PARENT_PID";
+const XTEST_CONTAINER_LEASE_FDS: &str = "XTEST_CONTAINER_LEASE_FDS";
+
+unsafe extern "C" {
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+}
+
+fn set_cloexec(fd: c_int, cloexec: bool) -> io::Result<()> {
+    let flags = unsafe { fcntl(fd, F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let desired = if cloexec {
+        flags | FD_CLOEXEC
+    } else {
+        flags & !FD_CLOEXEC
+    };
+    if desired != flags && unsafe { fcntl(fd, F_SETFD, desired) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// First automatic host-forward port, matching `scripts/run_evidence.py`.
 pub const DEFAULT_LA_FORWARD_PORT: u16 = 5555;
@@ -639,6 +666,48 @@ impl VmLease {
     pub fn port(&self) -> Option<u16> {
         self.port_lease.as_ref().map(|lease| lease.port)
     }
+
+    fn lock_fds(&self) -> [c_int; 3] {
+        let mut fds = [-1; 3];
+        fds[0] = self._vm_marker.as_raw_fd();
+        if let Some(lock) = &self._timing_lock {
+            fds[1] = lock.as_raw_fd();
+        }
+        if let Some(port) = &self.port_lease {
+            fds[2] = port._marker.as_raw_fd();
+        }
+        fds
+    }
+
+    /// Spawn a VM process that inherits this lease's task, port and timing lock
+    /// descriptors. Only those descriptors lose close-on-exec in the child; the
+    /// parent's descriptor flags are not changed. The original parent PID and the
+    /// inherited descriptor numbers are passed explicitly for `scripts/container.sh`.
+    pub fn spawn(
+        &self,
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::process::Child> {
+        let fds = self.lock_fds();
+        let env_fds = fds
+            .iter()
+            .filter(|fd| **fd >= 0)
+            .map(|fd| fd.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        command.env(XTEST_CONTAINER_PARENT_PID, std::process::id().to_string());
+        command.env(XTEST_CONTAINER_LEASE_FDS, env_fds);
+        unsafe {
+            command.pre_exec(move || {
+                for fd in fds {
+                    if fd >= 0 {
+                        set_cloexec(fd, false)?;
+                    }
+                }
+                Ok(())
+            });
+        }
+        command.spawn()
+    }
 }
 
 #[cfg(test)]
@@ -1171,6 +1240,111 @@ mod tests {
         drop(normal);
         pool.try_acquire_vm(VmRequest::timing_exclusive(GIB, PortRequest::Disabled))
             .unwrap();
+    }
+
+    #[test]
+    fn child_inspect_helper() {
+        if std::env::var_os("XTEST_RESOURCE_CHILD_INSPECT").is_none() {
+            return;
+        }
+        println!(
+            "INSPECT_PARENT {}",
+            std::env::var("XTEST_CONTAINER_PARENT_PID").unwrap_or_default()
+        );
+        println!(
+            "INSPECT_FDS {}",
+            std::env::var("XTEST_CONTAINER_LEASE_FDS").unwrap_or_default()
+        );
+        let mut targets = fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .collect::<Vec<_>>();
+        targets.sort();
+        for target in targets {
+            println!("INSPECT_FD {}", target.display());
+        }
+    }
+
+    #[test]
+    fn spawn_inherits_only_this_leases_lock_descriptors() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        let pool = make_pool(&shared, 2 * GIB, 4, 16 * GIB);
+        let port = free_tcp_port();
+        let lease = pool
+            .try_acquire_vm(VmRequest::timing_exclusive(GIB, PortRequest::Fixed(port)))
+            .unwrap();
+        let other_dir = dir.path().join("other");
+        let other_pool = make_pool(&other_dir, 2 * GIB, 4, 16 * GIB);
+        let other = other_pool
+            .try_acquire_vm(VmRequest::normal(GIB, PortRequest::Disabled))
+            .unwrap();
+        let fds = lease.lock_fds();
+        assert!(fds.iter().all(|fd| *fd >= 0));
+        let targets = fds
+            .iter()
+            .map(|fd| fs::read_link(format!("/proc/self/fd/{fd}")).unwrap())
+            .collect::<Vec<_>>();
+        let other_fd = other.lock_fds()[0];
+        let other_target = fs::read_link(format!("/proc/self/fd/{other_fd}")).unwrap();
+        for fd in fds {
+            assert_ne!(unsafe { fcntl(fd, F_GETFD) } & FD_CLOEXEC, 0);
+        }
+        assert_ne!(unsafe { fcntl(other_fd, F_GETFD) } & FD_CLOEXEC, 0);
+
+        let mut command = Command::new(child_exe());
+        command
+            .args([
+                "--exact",
+                "resources::tests::child_inspect_helper",
+                "--nocapture",
+            ])
+            .env("XTEST_RESOURCE_CHILD_INSPECT", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = lease.spawn(&mut command).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        let mut seen_targets = Vec::new();
+        let mut parent_env = None;
+        let mut fds_env = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("INSPECT_FD ") {
+                seen_targets.push(PathBuf::from(rest));
+            } else if let Some(rest) = line.strip_prefix("INSPECT_PARENT ") {
+                parent_env = Some(rest.to_owned());
+            } else if let Some(rest) = line.strip_prefix("INSPECT_FDS ") {
+                fds_env = Some(rest.to_owned());
+            }
+        }
+        for target in &targets {
+            assert!(
+                seen_targets.contains(target),
+                "missing inherited descriptor {target:?} in {seen_targets:?}"
+            );
+        }
+        assert!(
+            !seen_targets.contains(&other_target),
+            "unrelated lease descriptor {other_target:?} was inherited: {seen_targets:?}"
+        );
+        let expected_parent = std::process::id().to_string();
+        assert_eq!(parent_env.as_deref(), Some(expected_parent.as_str()));
+        let expected_fds = fds
+            .iter()
+            .map(|fd| fd.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(fds_env.as_deref(), Some(expected_fds.as_str()));
+        for fd in fds {
+            assert_ne!(unsafe { fcntl(fd, F_GETFD) } & FD_CLOEXEC, 0);
+        }
+        assert_ne!(unsafe { fcntl(other_fd, F_GETFD) } & FD_CLOEXEC, 0);
     }
 
     #[test]

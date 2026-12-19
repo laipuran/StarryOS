@@ -313,37 +313,9 @@ fn parse_binding(input: &ComparisonInput) -> Binding {
 fn evaluate_isolated_timing(input: &ComparisonInput) -> (bool, Vec<Value>) {
     let mut details = Vec::new();
     let mut ok = true;
-    let valid_keys: BTreeSet<(String, String)> = VARIANTS
-        .iter()
-        .flat_map(|variant| ARCHES.iter().map(move |arch| key(variant, arch)))
-        .collect();
-    if input.order.len() != 4 {
+    if input.order != crate::contest::SERIAL_ORDER.map(|(variant, arch)| key(variant, arch)) {
         ok = false;
-        details.push(json!(format!(
-            "order must contain exactly 4 entries, got {}",
-            input.order.len()
-        )));
-    }
-    let mut seen = BTreeSet::new();
-    for entry in &input.order {
-        if !valid_keys.contains(entry) {
-            ok = false;
-            details.push(json!(format!(
-                "order contains invalid key {}/{}",
-                entry.0, entry.1
-            )));
-        }
-        if !seen.insert(entry.clone()) {
-            ok = false;
-            details.push(json!(format!("order repeats key {}/{}", entry.0, entry.1)));
-        }
-    }
-    for missing in valid_keys.difference(&seen) {
-        ok = false;
-        details.push(json!(format!(
-            "order is missing key {}/{}",
-            missing.0, missing.1
-        )));
+        details.push(json!("unexpected serial execution order"));
     }
     for variant in VARIANTS {
         for arch in ARCHES {
@@ -423,6 +395,63 @@ fn evaluate_matched_build_inputs(input: &ComparisonInput, binding: &Binding) -> 
     let tree = binding.tree.as_deref();
     let base_sha = binding.baseline_sha256.as_deref();
     let target_sha = binding.target_sha256.as_deref();
+    let plan_environment = input
+        .plan
+        .get("environment")
+        .filter(|value| value.is_object());
+    if plan_environment.is_none() {
+        ok = false;
+        details.push(json!("plan.environment missing or not an object"));
+    }
+    if plan_environment
+        .and_then(|environment| environment.get("profile"))
+        .and_then(Value::as_str)
+        != Some("contest")
+    {
+        ok = false;
+        details.push(json!("plan.environment.profile is not contest"));
+    }
+    let plan_container_image = plan_environment
+        .and_then(|environment| environment.get("container_image"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let plan_container_id = plan_environment
+        .and_then(|environment| environment.get("container_id"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let plan_toolchain = plan_environment
+        .and_then(|environment| environment.get("toolchain"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    if plan_container_image.is_none() {
+        ok = false;
+        details.push(json!("plan.environment.container_image missing or empty"));
+    }
+    if plan_container_id.is_none() {
+        ok = false;
+        details.push(json!("plan.environment.container_id missing or empty"));
+    }
+    if plan_toolchain.is_none() {
+        ok = false;
+        details.push(json!("plan.environment.toolchain missing or empty"));
+    }
+    let plan_disks = plan_environment
+        .and_then(|environment| environment.get("test_disks"))
+        .filter(|value| value.is_object());
+    let plan_disk_sha = |arch: &str| -> Option<&str> {
+        plan_disks
+            .and_then(|disks| disks.get(arch))
+            .and_then(Value::as_str)
+            .filter(|value| is_hex64_str(value))
+    };
+    for arch in ARCHES {
+        if plan_disk_sha(arch).is_none() {
+            ok = false;
+            details.push(json!(format!(
+                "plan.environment.test_disks.{arch} missing or not a 64-digit hex digest"
+            )));
+        }
+    }
     for variant in VARIANTS {
         for arch in ARCHES {
             let k = key(variant, arch);
@@ -432,6 +461,60 @@ fn evaluate_matched_build_inputs(input: &ComparisonInput, binding: &Binding) -> 
                 continue;
             };
             let manifest = &run.manifest;
+            match (
+                manifest.get("container").and_then(Value::as_str),
+                plan_container_image,
+            ) {
+                (Some(actual), Some(expected)) if actual == expected => {}
+                (actual, expected) => {
+                    ok = false;
+                    details.push(json!(format!(
+                        "{variant}/{arch} manifest.container {actual:?} != plan {expected:?}"
+                    )));
+                }
+            }
+            match (
+                manifest.get("container_id").and_then(Value::as_str),
+                plan_container_id,
+            ) {
+                (Some(actual), Some(expected)) if actual == expected => {}
+                (actual, expected) => {
+                    ok = false;
+                    details.push(json!(format!(
+                        "{variant}/{arch} manifest.container_id {actual:?} != plan {expected:?}"
+                    )));
+                }
+            }
+            if let Some(expected) = plan_toolchain {
+                let build_toolchain = manifest
+                    .get("build_environment")
+                    .and_then(|environment| environment.get("RUSTUP_TOOLCHAIN"))
+                    .and_then(Value::as_str);
+                let run_toolchain = manifest
+                    .get("environment")
+                    .and_then(|environment| environment.get("RUSTUP_TOOLCHAIN"))
+                    .and_then(Value::as_str);
+                if build_toolchain != Some(expected) || run_toolchain != Some(expected) {
+                    ok = false;
+                    details.push(json!(format!(
+                        "{variant}/{arch} RUSTUP_TOOLCHAIN build={build_toolchain:?} \
+                         environment={run_toolchain:?} != plan {expected:?}"
+                    )));
+                }
+            }
+            match (
+                manifest.get("image_sha256").and_then(Value::as_str),
+                plan_disk_sha(arch),
+            ) {
+                (Some(actual), Some(expected)) if actual == expected => {}
+                (actual, expected) => {
+                    ok = false;
+                    details.push(json!(format!(
+                        "{variant}/{arch} manifest.image_sha256 {actual:?} != plan test disk \
+                         {expected:?}"
+                    )));
+                }
+            }
             if !run.source_verified
                 || manifest.get("source_verified").and_then(Value::as_bool) == Some(false)
             {
@@ -1862,19 +1945,17 @@ pub fn evaluate(input: &ComparisonInput) -> Result<Value> {
     }
 
     let mut runs = Vec::new();
-    for variant in VARIANTS {
-        for arch in ARCHES {
-            let run = input.runs.get(&key(variant, arch));
-            runs.push(json!({
-                "variant": variant,
-                "arch": arch,
-                "run_id": run.map(|r| r.id.as_str()),
-                "directory": run.map(|r| r.directory.as_str()),
-                "fingerprint": run.map(|r| r.fingerprint.as_str()),
-                "source_tree": run.and_then(|r| r.tree.as_deref()),
-                "revision": run.and_then(|r| r.revision.as_deref()),
-            }));
-        }
+    for (variant, arch) in crate::contest::SERIAL_ORDER {
+        let run = input.runs.get(&key(variant, arch));
+        runs.push(json!({
+            "variant": variant,
+            "arch": arch,
+            "run_id": run.map(|r| r.id.as_str()),
+            "directory": run.map(|r| r.directory.as_str()),
+            "fingerprint": run.map(|r| r.fingerprint.as_str()),
+            "source_tree": run.and_then(|r| r.tree.as_deref()),
+            "revision": run.and_then(|r| r.revision.as_deref()),
+        }));
     }
 
     let verified = all_passed && blockers.is_empty() && binding.errors.is_empty();
@@ -2077,6 +2158,7 @@ mod tests {
                 "profile": "contest",
                 "contest_manifest_sha256": manifest_sha,
                 "mode": "full",
+                "container": "contest-env",
                 "container_id": container_id,
                 "image_sha256": image_sha,
                 "elf_sha256": hash(elf_ch),
@@ -2095,6 +2177,7 @@ mod tests {
                     "SMP": "4",
                     "SNAPSHOT": "y",
                     "RUSTUP_TOOLCHAIN": "toolchain-1",
+                    "LTP_PROFILE": "contest",
                 },
                 "expected": {
                     "musl": expected,
@@ -2186,12 +2269,18 @@ mod tests {
                 "target_count": target_manifest.len(),
                 "cases": [NEW_CASE],
                 "confirmed_budget": null,
-                "environment": null,
+                "environment": {
+                    "profile": "contest",
+                    "container_image": "contest-env",
+                    "container_id": format!("sha256:{}", hash('c')),
+                    "toolchain": "toolchain-1",
+                    "test_disks": {"rv": hash('d'), "la": hash('e')},
+                },
             });
             let order = vec![
                 key("baseline", "rv"),
-                key("baseline", "la"),
                 key("target", "rv"),
+                key("baseline", "la"),
                 key("target", "la"),
             ];
             Self {
@@ -2334,6 +2423,7 @@ mod tests {
 
     #[test]
     fn isolated_timing_requires_exact_unique_order_and_exclusive_manifests() {
+        assert_fails_after("isolated_timing", |fixture| fixture.order.swap(1, 2));
         let mut fixture = Fixture::new();
         fixture.order.pop();
         let value = evaluate(&fixture.input()).unwrap();
@@ -2378,6 +2468,28 @@ mod tests {
         });
         assert_fails_after("matched_build_inputs", |fixture| {
             fixture.run_mut("target", "rv").manifest["container_id"] = json!(hash('8'));
+        });
+        assert_fails_after("matched_build_inputs", |fixture| {
+            fixture.run_mut("baseline", "rv").manifest["container"] = json!("other-env");
+        });
+        assert_fails_after("matched_build_inputs", |fixture| {
+            fixture.run_mut("target", "la").manifest["environment"]["RUSTUP_TOOLCHAIN"] =
+                json!("other-toolchain");
+        });
+        assert_fails_after("matched_build_inputs", |fixture| {
+            fixture.run_mut("target", "la").manifest["image_sha256"] = json!(hash('f'));
+        });
+        assert_fails_after("matched_build_inputs", |fixture| {
+            fixture.plan["environment"]["test_disks"]["rv"] = json!(hash('f'));
+        });
+        assert_fails_after("matched_build_inputs", |fixture| {
+            fixture.plan["environment"]["container_image"] = json!("other-env");
+        });
+        assert_fails_after("matched_build_inputs", |fixture| {
+            fixture.plan["environment"]["toolchain"] = json!("other-toolchain");
+        });
+        assert_fails_after("matched_build_inputs", |fixture| {
+            fixture.plan["environment"] = Value::Null;
         });
         assert_fails_after("matched_build_inputs", |fixture| {
             fixture.run_mut("target", "la").manifest["artifact_conflicts"] = json!(["elf"]);

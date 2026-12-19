@@ -419,10 +419,12 @@ impl<'a> Resolver<'a> {
 
 #[derive(Clone)]
 struct RowInfo {
+    line: usize,
     arch: String,
     selector: String,
     status: String,
     log_name: String,
+    csv_log: Option<String>,
     origin: String,
     origin_source: Option<(String, usize)>,
     parts: Option<(String, Vec<String>)>,
@@ -465,14 +467,125 @@ fn read_results_table(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>)> {
     Ok((header, rows))
 }
 
+fn reconcile_request_plan(
+    requests: &[Shard],
+    arches: &[String],
+    rows: Vec<RowInfo>,
+) -> Result<Vec<RowInfo>> {
+    let mut matched = vec![false; rows.len()];
+    let mut ordered_indices = Vec::new();
+    let mut seen_plan_logs = BTreeSet::new();
+    let mut missing = Vec::new();
+    let mut by_request = BTreeMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let key = (
+            row.arch.as_str(),
+            row.selector.as_str(),
+            row.origin.as_str(),
+            row.csv_log.as_deref(),
+        );
+        by_request
+            .entry(key)
+            .or_insert_with(VecDeque::new)
+            .push_back(index);
+    }
+    for (position, request) in requests.iter().enumerate() {
+        if !arches.iter().any(|arch| arch == &request.arch) {
+            continue;
+        }
+        let expected_log = request
+            .log
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .with_context(|| {
+                format!(
+                    "original request #{} has an invalid log path: {}",
+                    position + 1,
+                    request.log.display()
+                )
+            })?;
+        ensure!(
+            seen_plan_logs.insert((request.arch.clone(), expected_log.to_owned())),
+            "original request #{} duplicates log {} in the request plan",
+            position + 1,
+            expected_log
+        );
+        let index = [Some(expected_log), None].into_iter().find_map(|log| {
+            let key = (
+                request.arch.as_str(),
+                request.selector.as_str(),
+                request.recovery_of.as_str(),
+                log,
+            );
+            by_request.get_mut(&key)?.pop_front()
+        });
+        if let Some(index) = index {
+            matched[index] = true;
+            ordered_indices.push(index);
+        } else {
+            missing.push(format!(
+                "#{} ({} {} {})",
+                position + 1,
+                request.arch,
+                request.selector,
+                request.log.display()
+            ));
+        }
+    }
+    ensure!(
+        missing.is_empty(),
+        "results.csv is missing records for {} original request(s); outcome is unknown and refusing unsafe resume: {}",
+        missing.len(),
+        missing.join("; ")
+    );
+    for (index, row) in rows.iter().enumerate() {
+        if matched[index] {
+            continue;
+        }
+        let Some((origin_name, _)) = &row.origin_source else {
+            bail!(
+                "results.csv record {} ({} {}) does not match any original request; outcome is unknown and refusing unsafe resume",
+                row.line,
+                row.arch,
+                row.selector
+            );
+        };
+        let source_present = rows
+            .iter()
+            .any(|candidate| candidate.arch == row.arch && candidate.log_name == *origin_name);
+        ensure!(
+            source_present,
+            "results.csv record {} ({} {}): recovery origin {} has no source record and is not part of the original request plan; outcome is unknown",
+            row.line,
+            row.arch,
+            row.selector,
+            row.origin
+        );
+    }
+    let mut ordered = Vec::with_capacity(rows.len());
+    for &index in &ordered_indices {
+        ordered.push(rows[index].clone());
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        if !matched[index] {
+            ordered.push(row);
+        }
+    }
+    Ok(ordered)
+}
+
 /// Select the requests to resume from an existing shard `results.csv`.
 ///
-/// `available` is the complete shard manifest supplied by the caller. Original
-/// logs must be present beside the CSV, including for copied legacy runs.
+/// `available` is the complete shard manifest supplied by the caller, and
+/// `requests` is the immutable request plan recorded in the original run's
+/// manifest. Every planned request position must be accounted for in the CSV.
+/// Original logs must be present beside the CSV, including for copied runs.
 pub fn select_resume_tasks(
     available: &[Shard],
     arches: &[String],
     results_csv: &Path,
+    requests: &[Shard],
     batch_size: usize,
 ) -> Result<Vec<Shard>> {
     ensure!(batch_size > 0, "batch size must be positive");
@@ -495,12 +608,12 @@ pub fn select_resume_tasks(
     let status_col =
         column("status").context("Invalid resume results CSV: missing status column")?;
     let log_col = column("log").context("Invalid resume results CSV: missing log column")?;
-    let origin_col = column("recovery_of");
+    let origin_col = column("recovery_of").context(
+        "Invalid resume results CSV: missing recovery_of column; legacy CSV remains history-only and cannot be resumed safely",
+    )?;
     let outcomes_col = column("ltp_outcomes");
     let errors_col = column("ltp_errors");
-    let legacy = origin_col.is_none();
 
-    let mut outstanding = BTreeMap::<(String, String), VecDeque<String>>::new();
     let mut rows = Vec::<RowInfo>::new();
     for (row_index, raw) in raw_rows.iter().enumerate() {
         let line = row_index + 2;
@@ -513,8 +626,9 @@ pub fn select_resume_tasks(
         let log_field = raw[log_col].as_str();
         validate_resume_selector(&arch, &selector, available)?;
         let parts = ltp_selector_parts(&selector);
-        let raw_origin = origin_col.map_or("", |index| raw[index].as_str());
+        let raw_origin = raw[origin_col].as_str();
 
+        let ignored_log = status.starts_with("not_run") || status == "launch_error";
         let field_log_name = if log_field.is_empty() {
             None
         } else {
@@ -526,10 +640,12 @@ pub fn select_resume_tasks(
                 bail!("results.csv record {line}: recovery_of on non-LTP shard");
             }
             rows.push(RowInfo {
+                line,
                 arch,
                 selector,
                 status,
                 log_name: String::new(),
+                csv_log: field_log_name,
                 origin: String::new(),
                 origin_source: None,
                 parts: None,
@@ -538,7 +654,6 @@ pub fn select_resume_tasks(
             continue;
         };
 
-        let ignored_log = status.starts_with("not_run") || status == "launch_error";
         let mut log_name = String::new();
         let missing = if ignored_log {
             if let Some(col) = outcomes_col {
@@ -559,6 +674,7 @@ pub fn select_resume_tasks(
                 format!("results.csv record {line}: missing original log for {arch} {selector}")
             })?;
             log_name = field_log_name
+                .clone()
                 .or_else(|| {
                     path.file_name()
                         .and_then(|name| name.to_str())
@@ -595,28 +711,7 @@ pub fn select_resume_tasks(
             coverage.missing()
         };
 
-        let mut origin = if legacy {
-            String::new()
-        } else {
-            raw_origin.to_owned()
-        };
-        if legacy
-            && cases.len() == 1
-            && let Some(queue) = outstanding.get_mut(&(arch.clone(), selector.clone()))
-            && let Some(found) = queue.pop_front()
-        {
-            origin = found;
-        }
-        if origin.is_empty() && legacy && missing.len() < cases.len() {
-            for &index in &missing {
-                let singleton = format!("ltp-batch:{libc}:{}", cases[index]);
-                outstanding
-                    .entry((arch.clone(), singleton))
-                    .or_default()
-                    .push_back(format!("{log_name}:{index}"));
-            }
-        }
-
+        let origin = raw_origin.to_owned();
         let origin_source = if origin.is_empty() {
             None
         } else {
@@ -629,16 +724,20 @@ pub fn select_resume_tasks(
             Some(parsed)
         };
         rows.push(RowInfo {
+            line,
             arch,
             selector,
             status,
             log_name,
+            csv_log: field_log_name,
             origin,
             origin_source,
             parts: Some((libc, cases)),
             missing,
         });
     }
+
+    let rows = reconcile_request_plan(requests, arches, rows)?;
 
     // Verify explicit recovery source relationships and reject conflicting
     // duplicate origins. Sources from an earlier run may be absent from this
@@ -650,10 +749,10 @@ pub fn select_resume_tasks(
         };
         ensure!(
             seen_origins
-                .insert((row.arch.clone(), row.origin.clone()), row_index)
+                .insert((row.arch.clone(), row.origin.clone()), row.line)
                 .is_none(),
             "results.csv record {}: duplicate recovery origin {}",
-            row_index + 2,
+            row.line,
             row.origin
         );
         let Some((libc, cases)) = &row.parts else {
@@ -671,11 +770,6 @@ pub fn select_resume_tasks(
             .map(|(candidate_index, _)| candidate_index)
             .collect();
         if candidates.is_empty() {
-            ensure!(
-                !legacy,
-                "legacy recovery origin {} has no source row in results.csv",
-                row.origin
-            );
             continue;
         }
         for candidate_index in candidates {
@@ -683,14 +777,14 @@ pub fn select_resume_tasks(
             let Some((source_libc, source_cases)) = &candidate.parts else {
                 bail!(
                     "results.csv record {}: recovery origin {} references a non-LTP source",
-                    row_index + 2,
+                    row.line,
                     row.origin
                 );
             };
             ensure!(
                 candidate.origin_source.is_none(),
                 "results.csv record {}: recovery origin {} references another recovery row",
-                row_index + 2,
+                row.line,
                 row.origin
             );
             ensure!(
@@ -698,13 +792,13 @@ pub fn select_resume_tasks(
                     && *origin_index < source_cases.len()
                     && source_cases[*origin_index] == *case,
                 "results.csv record {}: recovery origin {} does not match source case",
-                row_index + 2,
+                row.line,
                 row.origin
             );
             ensure!(
                 candidate.missing.contains(origin_index),
                 "results.csv record {}: recovery origin {} was already started in source attempt",
-                row_index + 2,
+                row.line,
                 row.origin
             );
         }
@@ -836,11 +930,16 @@ mod tests {
 
     fn write_csv(dir: &Path, header: &[&str], rows: &[Vec<&str>]) -> Result<PathBuf> {
         let path = dir.join("results.csv");
+        let add_origin = !header.contains(&"recovery_of");
+        let mut header = header.to_vec();
+        if add_origin {
+            header.push("recovery_of");
+        }
         let mut out = String::new();
         out.push_str(&header.join(","));
         out.push('\n');
         for row in rows {
-            let encoded: Vec<String> = row
+            let mut cells: Vec<String> = row
                 .iter()
                 .map(|cell| {
                     if cell.contains(&[',', '"', '\n'][..]) {
@@ -850,7 +949,10 @@ mod tests {
                     }
                 })
                 .collect();
-            out.push_str(&encoded.join(","));
+            if add_origin {
+                cells.push(String::new());
+            }
+            out.push_str(&cells.join(","));
             out.push('\n');
         }
         fs::write(&path, out)?;
@@ -978,7 +1080,8 @@ mod tests {
             ],
             &[vec!["rv", selector, "timeout", "-15", "300.0", "batch.log"]],
         )?;
-        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, 32)?;
+        let plan = vec![shard("rv", selector, "batch.log")];
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)?;
         assert_eq!(
             tasks
                 .iter()
@@ -997,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_csv_does_not_repeat_case_completed_by_recovery_singleton() -> Result<()> {
+    fn explicit_recovery_row_does_not_repeat_completed_singleton() -> Result<()> {
         let dir = tempdir()?;
         let batch = "ltp-batch:musl:first,second,third";
         fs::write(
@@ -1018,9 +1121,10 @@ mod tests {
                 "return_code",
                 "duration_s",
                 "log",
+                "recovery_of",
             ],
             &[
-                vec!["rv", batch, "timeout", "-15", "300.0", "batch.log"],
+                vec!["rv", batch, "timeout", "-15", "300.0", "batch.log", ""],
                 vec![
                     "rv",
                     "ltp-batch:musl:second",
@@ -1028,10 +1132,12 @@ mod tests {
                     "0",
                     "6.0",
                     "second.log",
+                    "batch.log:1",
                 ],
             ],
         )?;
-        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, 32)?;
+        let plan = vec![shard("rv", batch, "batch.log")];
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)?;
         assert_eq!(
             tasks
                 .iter()
@@ -1059,7 +1165,8 @@ mod tests {
             ],
             &[vec!["rv", selector, "not_run_resource_guard", "", "0", ""]],
         )?;
-        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, 32)?;
+        let plan = vec![shard("rv", selector, "rv-ltp-glibc-batch-0001.log")];
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)?;
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].selector, selector);
         assert_eq!(tasks[0].log, PathBuf::from("rv-ltp-glibc-batch-0001.log"));
@@ -1088,7 +1195,7 @@ mod tests {
                 vec!["rv", "glibc:basic_testcode.sh", "timeout", "-15", "5.0", ""],
             ],
         )?;
-        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, 32)?;
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &available, 32)?;
         assert!(tasks.is_empty());
         let csv = write_csv(
             dir.path(),
@@ -1112,7 +1219,7 @@ mod tests {
                 ],
             ],
         )?;
-        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, 32)?;
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &available, 32)?;
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].selector, "glibc:basic_testcode.sh");
         assert_eq!(tasks[0].log, PathBuf::from("rv-glibc-basic.log"));
@@ -1132,7 +1239,11 @@ mod tests {
                 vec!["rv", selector, "launch_error", ""],
             ],
         )?;
-        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, 2)?;
+        let plan = vec![
+            shard("rv", selector, "rv-ltp-glibc-batch-0001.log"),
+            shard("rv", selector, "rv-ltp-glibc-batch-0002.log"),
+        ];
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 2)?;
         assert_eq!(tasks.len(), 4);
         assert_eq!(
             tasks
@@ -1161,6 +1272,7 @@ mod tests {
             "RUN LTP CASE a\nEND LTP CASE a : 0\n",
         )?;
         let available = vec![shard("rv", selector, "rv-batch.log")];
+        let plan = vec![shard("rv", selector, "batch.log")];
         let csv = write_csv(
             dir.path(),
             &[
@@ -1186,7 +1298,7 @@ mod tests {
                 "missing RUN #2 b",
             ]],
         )?;
-        assert!(select_resume_tasks(&available, &["rv".into()], &csv, 32).is_err());
+        assert!(select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32).is_err());
 
         let csv = write_csv(
             dir.path(),
@@ -1213,7 +1325,7 @@ mod tests {
                 "missing RUN #2 b",
             ]],
         )?;
-        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, 32)?;
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)?;
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].selector, "ltp-batch:musl:b");
         Ok(())
@@ -1232,24 +1344,27 @@ mod tests {
             "duration_s",
             "log",
         ];
+        let missing_plan = vec![shard("rv", selector, "missing.log")];
         let csv = write_csv(
             dir.path(),
             &header,
             &[vec!["rv", selector, "timeout", "-15", "1", "missing.log"]],
         )?;
-        assert!(select_resume_tasks(&available, &["rv".into()], &csv, 32).is_err());
+        assert!(select_resume_tasks(&available, &["rv".into()], &csv, &missing_plan, 32).is_err());
 
         fs::write(
             dir.path().join("bad.log"),
             "RUN LTP CASE a\nEND LTP CASE a : 0\nEND LTP CASE a : 0\n",
         )?;
+        let bad_plan = vec![shard("rv", selector, "bad.log")];
         let csv = write_csv(
             dir.path(),
             &header,
             &[vec!["rv", selector, "timeout", "-15", "1", "bad.log"]],
         )?;
-        assert!(select_resume_tasks(&available, &["rv".into()], &csv, 32).is_err());
+        assert!(select_resume_tasks(&available, &["rv".into()], &csv, &bad_plan, 32).is_err());
 
+        let outside_plan = vec![shard("rv", selector, "outside.log")];
         let csv = write_csv(
             dir.path(),
             &header,
@@ -1262,7 +1377,7 @@ mod tests {
                 "../outside.log",
             ]],
         )?;
-        assert!(select_resume_tasks(&available, &["rv".into()], &csv, 32).is_err());
+        assert!(select_resume_tasks(&available, &["rv".into()], &csv, &outside_plan, 32).is_err());
         Ok(())
     }
 
@@ -1284,7 +1399,8 @@ mod tests {
             ],
             &[vec!["rv", selector, "timeout", "-15", "1", "batch.log"]],
         )?;
-        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, 32)?;
+        let plan = vec![shard("rv", selector, "batch.log")];
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)?;
         // The first RUN matched the first occurrence and remains unfinished;
         // only the second occurrence is resumed, with its own source origin.
         assert_eq!(tasks.len(), 1);
@@ -1306,6 +1422,7 @@ mod tests {
             "RUN LTP CASE b\nEND LTP CASE b : 0\n",
         )?;
         let available = vec![shard("rv", parent, "rv-batch.log")];
+        let plan = vec![shard("rv", parent, "parent.log")];
         let header = ["arch", "selector", "status", "log", "recovery_of"];
 
         let bad_origin = write_csv(
@@ -1322,7 +1439,7 @@ mod tests {
                 ],
             ],
         )?;
-        assert!(select_resume_tasks(&available, &["rv".into()], &bad_origin, 32).is_err());
+        assert!(select_resume_tasks(&available, &["rv".into()], &bad_origin, &plan, 32).is_err());
 
         let duplicate_origin = write_csv(
             dir.path(),
@@ -1345,7 +1462,9 @@ mod tests {
                 ],
             ],
         )?;
-        assert!(select_resume_tasks(&available, &["rv".into()], &duplicate_origin, 32).is_err());
+        assert!(
+            select_resume_tasks(&available, &["rv".into()], &duplicate_origin, &plan, 32).is_err()
+        );
         Ok(())
     }
 
@@ -1365,7 +1484,10 @@ mod tests {
                 "older.log:2",
             ]],
         )?;
-        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, 32)?;
+        let mut plan = available.clone();
+        assert!(select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32).is_err());
+        plan[0].recovery_of = "older.log:2".into();
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)?;
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].selector, selector);
         assert_eq!(tasks[0].recovery_of, "older.log:2");
@@ -1378,6 +1500,10 @@ mod tests {
         let source = shard("rv", "ltp-batch:musl:a,a,a", "b.log");
         fs::write(dir.path().join("b.log"), "RUN LTP CASE a\n")?;
         fs::write(dir.path().join("child.log"), "RUN LTP CASE a\n")?;
+        fs::write(
+            dir.path().join("child2.log"),
+            "RUN LTP CASE a\nEND LTP CASE a : 0\n",
+        )?;
         let available = vec![source.clone()];
         let csv = write_csv(
             dir.path(),
@@ -1392,10 +1518,14 @@ mod tests {
                     "b.log:1",
                 ],
                 vec!["rv", "ltp-batch:musl:a", "timeout", "child.log", "b.log:2"],
-                vec!["rv", "ltp-batch:musl:a", "finished", "child.log", ""],
+                vec!["rv", "ltp-batch:musl:a", "finished", "child2.log", ""],
             ],
         )?;
-        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, 32)?;
+        let plan = vec![
+            shard("rv", "ltp-batch:musl:a,a,a", "b.log"),
+            shard("rv", "ltp-batch:musl:a", "child2.log"),
+        ];
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)?;
         assert_eq!(
             tasks
                 .iter()
@@ -1444,7 +1574,11 @@ mod tests {
                 vec!["la", &selector, "launch_error", ""],
             ],
         )?;
-        let tasks = select_resume_tasks(&available, &["la".into()], &csv, 2)?;
+        let plan = vec![
+            shard("la", &selector, "request-0001.log"),
+            shard("la", &selector, "request-0002.log"),
+        ];
+        let tasks = select_resume_tasks(&available, &["la".into()], &csv, &plan, 2)?;
         assert_eq!(
             tasks.iter().map(|t| t.selector.clone()).collect::<Vec<_>>(),
             [batches.clone(), batches].concat()
@@ -1472,8 +1606,9 @@ mod tests {
             &["arch", "selector", "status", "log"],
             &[vec!["rv", selector, "timeout", "batch.log"]],
         )?;
+        let plan = vec![shard("rv", selector, "batch.log")];
         // The started case is unfinished, not unstarted, so nothing is requeued.
-        assert!(select_resume_tasks(&available, &["rv".into()], &csv, 32)?.is_empty());
+        assert!(select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)?.is_empty());
         Ok(())
     }
 
@@ -1497,9 +1632,114 @@ mod tests {
                 vec!["rv", selector, "finished", "old-0002.log"],
             ],
         )?;
-        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, 32)?;
+        let plan = vec![
+            shard("rv", selector, "old-0001.log"),
+            shard("rv", selector, "old-0002.log"),
+        ];
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)?;
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].log, PathBuf::from("rv-batch-0001.log"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_csv_without_recovery_column_is_history_only() -> Result<()> {
+        let dir = tempdir()?;
+        let selector = "ltp-batch:musl:a";
+        let available = vec![shard("rv", selector, "rv-batch.log")];
+        let plan = vec![shard("rv", selector, "old.log")];
+        let csv = dir.path().join("results.csv");
+        fs::write(
+            &csv,
+            "arch,selector,status,return_code,duration_s,log\n\
+             rv,ltp-batch:musl:a,finished,0,1,old.log\n",
+        )?;
+        let error = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("history") || error.contains("recovery_of"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_plan_rows_are_unknown_instead_of_complete() -> Result<()> {
+        let dir = tempdir()?;
+        let selector = "musl:plain_testcode.sh";
+        let available = vec![shard("rv", selector, "rv-script-0001.log")];
+        let plan: Vec<Shard> = (0..100)
+            .map(|index| shard("rv", selector, &format!("rv-script-{:04}.log", index + 1)))
+            .collect();
+        let path = dir.path().join("results.csv");
+        let mut text =
+            String::from("arch,selector,status,return_code,duration_s,log,recovery_of\n");
+        for index in 0..80 {
+            text.push_str(&format!(
+                "rv,{selector},finished,0,1,rv-script-{:04}.log,\n",
+                index + 1
+            ));
+        }
+        fs::write(&path, text)?;
+        let error = select_resume_tasks(&available, &["rv".into()], &path, &plan, 32)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown"), "{error}");
+        assert!(error.contains("missing") || error.contains("20"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn resume_preserves_original_plan_order_not_csv_completion_order() -> Result<()> {
+        let dir = tempdir()?;
+        let selector_a = "musl:a_testcode.sh";
+        let selector_b = "musl:b_testcode.sh";
+        let available = vec![
+            shard("rv", selector_b, "rv-b.log"),
+            shard("rv", selector_a, "rv-a.log"),
+        ];
+        let csv = write_csv(
+            dir.path(),
+            &["arch", "selector", "status", "log"],
+            &[
+                vec!["rv", selector_b, "not_run_resource_guard", "plan-b.log"],
+                vec!["rv", selector_a, "not_run_resource_guard", "plan-a.log"],
+            ],
+        )?;
+        let plan = vec![
+            shard("rv", selector_a, "plan-a.log"),
+            shard("rv", selector_b, "plan-b.log"),
+        ];
+        let tasks = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)?;
+        assert_eq!(
+            tasks
+                .iter()
+                .map(|task| (task.selector.as_str(), task.log.to_str().unwrap()))
+                .collect::<Vec<_>>(),
+            [(selector_a, "rv-a.log"), (selector_b, "rv-b.log")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn extra_unplanned_record_is_rejected() -> Result<()> {
+        let dir = tempdir()?;
+        let selector = "musl:plain_testcode.sh";
+        let available = vec![shard("rv", selector, "rv-script-0001.log")];
+        let plan = vec![shard("rv", selector, "rv-script-0001.log")];
+        let csv = write_csv(
+            dir.path(),
+            &["arch", "selector", "status", "log"],
+            &[
+                vec!["rv", selector, "finished", "rv-script-0001.log"],
+                vec!["rv", selector, "finished", "rv-script-0002.log"],
+            ],
+        )?;
+        let error = select_resume_tasks(&available, &["rv".into()], &csv, &plan, 32)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not match"), "{error}");
         Ok(())
     }
 }

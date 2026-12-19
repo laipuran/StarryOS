@@ -40,6 +40,26 @@ fn advanced(attempt: &mut Attempt, mode: &str) {
     }
 }
 
+// 已审阅的 runner/src/main.rs 内容摘要，对应 Runner 在报告状态后回收组长并扫描
+// /proc 确认同一会话没有剩余成员的清组协议。该值由 scripts/full_run.py 的
+// record_launch 写入 manifest.runner_source_sha256。修改 Runner 后必须先复核清组
+// 与失败停止行为，再更新此常量；未知、缺失或畸形证据均不支持推断清组。
+const REVIEWED_RUNNER_SOURCE_SHA256: &str =
+    "8ce238a3585e5b4bc5a5d31b219ae69a510b571f66914707fca57bfda7cf00b3";
+
+pub fn session_cleanup_supported(manifest: &serde_json::Value) -> bool {
+    let hex64 = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    hex64(manifest.get("runner_sha256"))
+        && manifest
+            .get("runner_source_sha256")
+            .and_then(serde_json::Value::as_str)
+            == Some(REVIEWED_RUNNER_SOURCE_SHA256)
+}
+
 pub fn parse(
     raw: &[u8],
     arch: &str,
@@ -231,9 +251,11 @@ pub fn parse(
         } else if let Some(c) = assertion {
             let source = c[1].rsplit('/').next().unwrap();
             let owner = source.strip_suffix(".c").unwrap_or(source);
+            let same_case = owner == a.name || a.name.strip_suffix("_64") == Some(owner);
             if a.exit.is_some() {
                 conflict(a, &mut errors, issue("assertion after status"));
-            } else if let Some(&previous) = started.get(owner)
+            } else if !same_case
+                && let Some(&previous) = started.get(owner)
                 && previous != index
             {
                 conflict(a, &mut errors, issue("ambiguous assertion owner"));
@@ -281,6 +303,8 @@ pub fn parse(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn runner(body: &str, names: &[&str]) -> (Vec<Attempt>, Vec<String>) {
@@ -350,6 +374,137 @@ mod tests {
         );
         assert_eq!(a[1].count("TPASS"), 0);
         assert!(a.iter().all(|a| a.outcome() == "conflict"));
+    }
+
+    #[test]
+    fn shared_source_assertions_belong_to_current_64_variant() {
+        let (a, errors) = runner(
+            "RUN LTP CASE fcntl02\nfcntl02.c:41: TPASS: ok\nFAIL LTP CASE fcntl02 : 0\n\
+             RUN LTP CASE fcntl02_64\nfcntl02.c:41: TPASS: ok\nFAIL LTP CASE fcntl02_64 : 0\n",
+            &["fcntl02", "fcntl02_64"],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(a.len(), 2);
+        assert_eq!(
+            (a[0].name.as_str(), a[0].ordinal, a[0].count("TPASS")),
+            ("fcntl02", 1, 1)
+        );
+        assert_eq!(
+            (a[1].name.as_str(), a[1].ordinal, a[1].count("TPASS")),
+            ("fcntl02_64", 2, 1)
+        );
+        assert!(a.iter().all(|a| a.outcome() == "passing"));
+    }
+
+    #[test]
+    fn repeated_requests_keep_positions_and_64_assertions() {
+        let (a, errors) = runner(
+            "RUN LTP CASE fcntl02\nfcntl02.c:1: TPASS: a\nFAIL LTP CASE fcntl02 : 0\n\
+             RUN LTP CASE fcntl02_64\nfcntl02.c:1: TPASS: a\nfcntl02.c:2: TPASS: b\nFAIL LTP \
+             CASE fcntl02_64 : 0\n\
+             RUN LTP CASE fcntl02\nfcntl02.c:1: TPASS: a\nfcntl02.c:2: TPASS: b\nfcntl02.c:3: \
+             TPASS: c\nFAIL LTP CASE fcntl02 : 0\n\
+             RUN LTP CASE fcntl02_64\nfcntl02.c:1: TPASS: a\nfcntl02.c:2: TPASS: b\nfcntl02.c:3: \
+             TPASS: c\nfcntl02.c:4: TPASS: d\nFAIL LTP CASE fcntl02_64 : 0\n",
+            &["fcntl02", "fcntl02_64", "fcntl02", "fcntl02_64"],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            a.iter()
+                .map(|a| (a.name.as_str(), a.ordinal, a.count("TPASS"), a.outcome()))
+                .collect::<Vec<_>>(),
+            [
+                ("fcntl02", 1, 1, "passing"),
+                ("fcntl02_64", 2, 2, "passing"),
+                ("fcntl02", 3, 3, "passing"),
+                ("fcntl02_64", 4, 4, "passing"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unrelated_late_assertion_still_conflicts_with_64_variant() {
+        let (a, errors) = runner(
+            "RUN LTP CASE x\nx.c:1: TPASS: ok\nFAIL LTP CASE x : 0\n\
+             RUN LTP CASE fcntl02_64\nx.c:2: TPASS: late\nFAIL LTP CASE fcntl02_64 : 0\n",
+            &["x", "fcntl02_64"],
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("ambiguous assertion owner"))
+        );
+        assert!(errors.iter().any(|e| e.contains("possible late assertion")));
+        assert_eq!(a[1].count("TPASS"), 0);
+        assert_eq!(a[0].outcome(), "conflict");
+        assert_eq!(a[1].outcome(), "conflict");
+    }
+
+    #[test]
+    fn missing_status_keeps_64_assertions_without_owner_conflict() {
+        let (a, errors) = runner(
+            "RUN LTP CASE fcntl02_64\nfcntl02.c:41: TPASS: ok\n",
+            &["fcntl02_64"],
+        );
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].count("TPASS"), 1);
+        assert_eq!(a[0].outcome(), "incomplete");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("missing status for fcntl02_64"))
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("ambiguous assertion owner"))
+        );
+    }
+
+    #[test]
+    fn out_of_order_64_case_still_conflicts() {
+        let (a, errors) = runner(
+            "RUN LTP CASE y\ny.c:1: TPASS: ok\nFAIL LTP CASE y : 0\n\
+             RUN LTP CASE fcntl02_64\nfcntl02.c:1: TPASS: ok\nFAIL LTP CASE fcntl02_64 : 0\n",
+            &["fcntl02_64", "y"],
+        );
+        assert_eq!(
+            a.iter().map(Attempt::outcome).collect::<Vec<_>>(),
+            ["conflict", "conflict"]
+        );
+        assert!(
+            errors
+                .iter()
+                .filter(|e| e.contains("unexpected start or order"))
+                .count()
+                == 2
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("ambiguous assertion owner"))
+        );
+    }
+
+    #[test]
+    fn session_cleanup_requires_valid_artifact_and_reviewed_source() {
+        let runner = "a".repeat(64);
+        let source = "8ce238a3585e5b4bc5a5d31b219ae69a510b571f66914707fca57bfda7cf00b3";
+        assert!(session_cleanup_supported(&json!({
+            "runner_sha256": runner,
+            "runner_source_sha256": source,
+        })));
+        for manifest in [
+            json!({"runner_source_sha256": source}),
+            json!({"runner_sha256": null, "runner_source_sha256": source}),
+            json!({"runner_sha256": runner, "runner_source_sha256": null}),
+            json!({"runner_sha256": runner}),
+            json!({"runner_sha256": runner, "runner_source_sha256": "0".repeat(64)}),
+            json!({"runner_sha256": "a".repeat(63), "runner_source_sha256": source}),
+            json!({"runner_sha256": "g".repeat(64), "runner_source_sha256": source}),
+        ] {
+            assert!(!session_cleanup_supported(&manifest), "{manifest}");
+        }
     }
 
     #[test]

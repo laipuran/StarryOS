@@ -51,6 +51,15 @@ pub(crate) struct Scan {
 }
 
 impl Scan {
+    fn require_public_disk_snapshot(&self) -> Result<()> {
+        ensure!(
+            self.snapshot == "y",
+            "scan/resume require SNAPSHOT=y because the public test image may be shared; got: {}",
+            self.snapshot
+        );
+        Ok(())
+    }
+
     fn container(&self, out: &Path) -> Command {
         let mut cmd = Command::new("bash");
         cmd.env("CONTAINER_TEST_RESULTS_DIR", out)
@@ -119,6 +128,7 @@ impl Scan {
         lease: &VmLease,
         ready: &Path,
     ) -> Result<Child> {
+        self.require_public_disk_snapshot()?;
         ensure!(
             shard
                 .log
@@ -152,10 +162,11 @@ impl Scan {
         cmd.stdin(Stdio::null())
             .stderr(log.try_clone()?)
             .stdout(log);
-        Ok(cmd.spawn()?)
+        Ok(lease.spawn(&mut cmd)?)
     }
 
     pub(crate) fn execute(self, root: &Path) -> Result<ExitCode> {
+        self.require_public_disk_snapshot()?;
         signals::reset();
         signals::install();
         let initial = lifecycle::identity(root, &[])?;
@@ -166,29 +177,39 @@ impl Scan {
         fs::create_dir(&out)?;
         println!("Evidence: {}", out.display());
         let mut manifest = lifecycle::prepare_scan(root, &out, &self.inputs)?;
+        let mut resume_plan = None;
         if let Some(csv) = &resume {
             let previous = csv.with_file_name("manifest.json");
-            if previous.try_exists()? {
-                let old: Value = serde_json::from_slice(&fs::read(previous)?)?;
-                for key in ["source_tree", "container_id"] {
-                    ensure!(
-                        old[key].is_null() || old[key] == manifest[key],
-                        "resume input changed: {key}"
-                    );
-                }
+            ensure!(
+                previous.try_exists()?,
+                "resume requires the original manifest with its request plan at {}; legacy results.csv remains history-only",
+                previous.display()
+            );
+            let old: Value = serde_json::from_slice(&fs::read(previous)?)?;
+            for key in ["source_tree", "container_id"] {
                 ensure!(
-                    old["source_conflict"] != true
-                        && !old["artifact_conflicts"]
-                            .as_array()
-                            .is_some_and(|items| !items.is_empty()),
-                    "conflicting source or artifact in resume evidence"
+                    old[key].is_null() || old[key] == manifest[key],
+                    "resume input changed: {key}"
                 );
-                manifest["resume_from"] = old["run_id"].clone();
             }
+            ensure!(
+                old["source_conflict"] != true
+                    && !old["artifact_conflicts"]
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty()),
+                "conflicting source or artifact in resume evidence"
+            );
+            let requests = old
+                .get("requests")
+                .context("resume manifest missing original request plan")?;
+            let requests: Vec<Shard> = serde_json::from_value(requests.clone())
+                .context("invalid original request plan in resume manifest")?;
+            manifest["resume_from"] = old["run_id"].clone();
             manifest["resume_csv_sha256"] = json!(format!(
                 "{:x}",
                 sha2::digest::Output::<sha2::Sha256>::from(lifecycle::file_hash(csv)?)
             ));
+            resume_plan = Some(requests);
         }
         let discovered = self.discover(&out)?;
         let tasks = if let Some(csv) = &resume {
@@ -200,6 +221,9 @@ impl Scan {
                     .map(|&arch| arch.to_owned())
                     .collect::<Vec<_>>(),
                 csv,
+                resume_plan
+                    .as_deref()
+                    .context("missing original request plan for resume")?,
                 self.batch_size,
             )?
         } else if self.selectors.is_empty() {
@@ -715,6 +739,31 @@ mod tests {
         assert!(scan.resume_file().is_err());
         scan.resume = Some(outside);
         assert!(scan.resume_file().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn public_disk_snapshot_is_rejected_before_any_evidence_is_created() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().join("results");
+        let scan = Scan {
+            arches: &["rv"],
+            selectors: vec![],
+            resume: None,
+            inputs: vec![],
+            base: base.clone(),
+            jobs: 1,
+            batch_size: 32,
+            memory: "1G".into(),
+            smp: "1".into(),
+            cpu: None,
+            snapshot: "n".into(),
+            script_timeout: Duration::from_secs(10),
+            ltp_timeout: Duration::from_secs(10),
+        };
+        let error = scan.execute(temp.path()).unwrap_err();
+        assert!(error.to_string().contains("SNAPSHOT=y"), "{error}");
+        assert!(!base.exists());
         Ok(())
     }
 

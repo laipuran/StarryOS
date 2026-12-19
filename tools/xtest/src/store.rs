@@ -10,8 +10,8 @@ use sqlx::{
 use crate::model::Run;
 
 // Decision changes invalidate plans, but only parsing changes require reimport.
-pub const RULES: i64 = 2;
-const PARSER_VERSION: i64 = 1;
+pub const RULES: i64 = 3;
+const PARSER_VERSION: i64 = 2;
 
 pub struct Store(SqliteConnection);
 
@@ -292,6 +292,31 @@ mod tests {
 
     use super::*;
     use crate::model::Attempt;
+
+    #[test]
+    fn old_assertion_rules_require_reimport_without_duplicating_runs() -> Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()?
+            .block_on(async {
+                let dir = tempfile::tempdir()?;
+                let mut db = Store::open(&dir.path().join("index")).await?;
+                let run = Run {
+                    id: "old".into(),
+                    fingerprint: "same-originals".into(),
+                    ..Default::default()
+                };
+                db.put(&run).await?;
+                sqlx::query("UPDATE records SET rules=1")
+                    .execute(&mut db.0)
+                    .await?;
+                assert_eq!(db.read(None, None).await?[0].errors, ["reimport_required"]);
+                db.put(&run).await?;
+                let results = db.read(None, None).await?;
+                assert_eq!(results.len(), 1);
+                assert!(results[0].errors.is_empty());
+                Ok(())
+            })
+    }
 
     #[test]
     fn reimport_relocates_and_conflict_blocks_original() -> Result<()> {

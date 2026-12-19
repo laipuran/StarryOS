@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 from contextlib import redirect_stdout
 from pathlib import Path
 import tempfile
@@ -258,6 +259,10 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(manifest["artifact_conflicts"], ["elf"])
         self.assertEqual(manifest["elf_sha256"], hashlib.sha256(b"kernel.elf").hexdigest())
         self.assertEqual(manifest["runner_sha256"], hashlib.sha256(b"runner").hexdigest())
+        self.assertEqual(
+            manifest["runner_source_sha256"],
+            hashlib.sha256((full_run.ROOT / "runner/src/main.rs").read_bytes()).hexdigest(),
+        )
         self.assertEqual(manifest["extra_disk_sha256"], evidence.sha256(disk))
         self.assertEqual(manifest["qemu_version"], "QEMU version 9")
         self.assertFalse(manifest["source_verified"])
@@ -273,6 +278,27 @@ class EvidenceTest(unittest.TestCase):
         self.assertIsNone(manifest["extra_disk"])
         self.assertIsNone(manifest["runner_sha256"])
 
+    def test_launch_records_runner_source_and_missing_source_is_unknown(self):
+        elf, image = [self.root / name for name in ("kernel.elf", "test.img")]
+        for path in (elf, image):
+            path.write_bytes(path.name.encode())
+        args = ["qemu-system-loongarch64", "-kernel", str(elf),
+                "-drive", f"file={image},id=x0"]
+        source = self.root / "runner/src/main.rs"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"reviewed runner source\n")
+        for expected in (evidence.sha256(source), None):
+            if expected is None:
+                source.unlink()
+            evidence.write_manifest(
+                self.out, {"image": str(image), "image_sha256": evidence.sha256(image)}
+            )
+            with patch.object(full_run, "ROOT", self.root), \
+                    patch("subprocess.check_output", return_value="QEMU version 9\n"):
+                full_run.record_launch(self.out, args, None)
+            manifest = json.loads((self.out / "manifest.json").read_text())
+            self.assertEqual(manifest["runner_source_sha256"], expected)
+
     def test_failed_build_keeps_order_and_unknowns(self):
         cases = ["b", "a.sh", "b"]
         inputs = {"replay": {"libc": "glibc", "cases": cases}}
@@ -287,6 +313,7 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(manifest["expected"], {"glibc": cases})
         self.assertEqual(manifest["mode"], "runner")
         self.assertIsNone(manifest["elf_sha256"])
+        self.assertIsNone(manifest["runner_source_sha256"])
         self.assertEqual(manifest["source_checks"]["end"], "unknown")
 
     def test_full_cli_has_dedicated_plan_and_run_entries(self):
@@ -317,6 +344,169 @@ class EvidenceTest(unittest.TestCase):
         (self.out / "manifest.json").write_text("{}")
         with self.assertRaisesRegex(ValueError, "already launched"):
             full_run.run_full("rv", "rev", "tag", "disk", {"musl": ["a"], "glibc": ["b"]}, self.out)
+
+
+def archive_probe(source, out, cflags=None):
+    data = source.read_bytes()
+    name = "probe.c" if source.suffix == ".c" else "guest.sh"
+    (out / name).write_bytes(data)
+    result = {
+        "source": str(source.resolve()),
+        "file": name,
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+    if cflags is not None:
+        result["cflags"] = list(cflags)
+    return result
+
+
+class GuestProbeTest(unittest.TestCase):
+    def test_script_is_frozen_and_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            source = out / "my script"
+            source.write_bytes(b'echo "$1"\n')
+            probe = archive_probe(source, out)
+            self.assertEqual(
+                full_run.prepare_probe(out, "la", "glibc", probe), []
+            )
+            self.assertEqual((out / "guest.sh").read_bytes(), b'echo "$1"\n')
+            (out / "guest.sh").write_bytes(b"exit 0")
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                full_run.prepare_probe(out, "la", "glibc", probe)
+
+    def test_custom_cflags_are_passed_verbatim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            source = out / "probe.c"
+            source.write_text("int main(void) { return 0; }\n")
+            probe = archive_probe(
+                source, out, ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+            )
+            commands = []
+
+            class Result:
+                returncode = 0
+
+                def check_returncode(self):
+                    return None
+
+            def fake_run(command, cwd=None, stdout=None, stderr=None):
+                commands.append(command)
+                Path(cwd, "probe").write_bytes(b"binary")
+                return Result()
+
+            with patch.object(
+                full_run.subprocess, "check_output", return_value="gcc\n"
+            ), patch.object(full_run.subprocess, "run", side_effect=fake_run):
+                full_run.prepare_probe(out, "rv", "musl", probe)
+            self.assertEqual(
+                commands[0],
+                [
+                    "riscv64-linux-musl-gcc",
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "probe.c",
+                    "-o",
+                    "probe",
+                ],
+            )
+            invalid = dict(probe, cflags=[])
+            with self.assertRaisesRegex(ValueError, "non-empty list"):
+                full_run.prepare_probe(out, "rv", "musl", invalid)
+
+    def test_failed_compile_retains_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            source = out / "broken.c"
+            source.write_text("#error intentional_failure\n")
+            probe = archive_probe(source, out)
+            with self.assertRaises(subprocess.CalledProcessError):
+                full_run.prepare_probe(out, "rv", "musl", probe)
+            build = json.loads((out / "compile.json").read_text())
+            self.assertNotEqual(build["exit"], 0)
+            self.assertIn(
+                "intentional_failure", (out / build["log"]).read_text()
+            )
+            self.assertFalse((out / "guest.sh").exists())
+
+    def test_private_disk_payload(self):
+        root = Path(__file__).resolve().parents[1]
+        run = subprocess.run
+        for arch, libc, name, machine in (
+            ("rv", "musl", "pipe-atomicity.c", 243),
+            ("rv", "glibc", "unix_abstract_bind_regression.c", 243),
+            ("la", "musl", "pipe-atomicity.c", 258),
+            ("la", "glibc", "unix_abstract_bind_regression.c", 258),
+            ("rv", "musl", None, None),
+        ):
+            with self.subTest(
+                arch=arch, libc=libc, name=name
+            ), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                if name:
+                    source = root / "tests/probes" / name
+                else:
+                    source = out / "script.sh"
+                    source.write_text('echo "$1"\n')
+                probe = archive_probe(source, out)
+                base = out / "base.img"
+                with base.open("wb") as stream:
+                    stream.truncate(17 << 20)
+                run(
+                    [
+                        "mkfs.vfat",
+                        "-F",
+                        "16",
+                        "--offset=2048",
+                        base,
+                        "16384",
+                    ],
+                    check=True,
+                )
+                original = base.read_bytes()
+
+                def without_build(command, **kwargs):
+                    if command[0] != "make":
+                        return run(command, **kwargs)
+
+                copy = full_run.shutil.copyfile
+                with patch.object(
+                    subprocess, "run", without_build
+                ), patch.object(
+                    full_run.shutil,
+                    "copyfile",
+                    lambda src, dst: copy(base, dst),
+                ):
+                    full_run.prepare_replay(
+                        out,
+                        arch,
+                        {"libc": libc, "cases": [], "probe": probe},
+                    )
+                self.assertEqual(base.read_bytes(), original)
+                disk = os.environ["EXTRA_DISK"]
+
+                def payload(file):
+                    return subprocess.check_output(
+                        ["mtype", "-i", f"{disk}@@1048576", f"::/{file}"]
+                    )
+
+                if not name:
+                    self.assertEqual(
+                        payload("guest.sh"), source.read_bytes()
+                    )
+                    continue
+                self.assertIn(
+                    b"/tmp/runner-disk/probe", payload("guest.sh")
+                )
+                data = payload("probe")
+                self.assertEqual(data, (out / "probe").read_bytes())
+                self.assertEqual(data[:4], b"\x7fELF")
+                self.assertEqual(
+                    int.from_bytes(data[18:20], "little"), machine
+                )
 
 
 if __name__ == "__main__":

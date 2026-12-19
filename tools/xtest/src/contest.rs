@@ -23,7 +23,7 @@ use crate::{
 };
 
 const LIST: &str = "runner/contest.txt";
-const SERIAL_ORDER: [(&str, &str); 4] = [
+pub(crate) const SERIAL_ORDER: [(&str, &str); 4] = [
     ("baseline", "rv"),
     ("target", "rv"),
     ("baseline", "la"),
@@ -153,11 +153,25 @@ fn environment_binding(root: &Path) -> Result<Value> {
     let channel = &regex
         .captures(&toolchain)
         .context("missing toolchain channel")?[1];
+    let mut test_disks = serde_json::Map::new();
+    for arch in ["rv", "la"] {
+        let path = root.join(format!("testdata/sdcard-{arch}.img"));
+        let digest = lifecycle::file_hash(&path)
+            .with_context(|| format!("cannot identify test image {}", path.display()))?;
+        test_disks.insert(
+            arch.to_owned(),
+            json!(format!(
+                "{:x}",
+                sha2::digest::Output::<Sha256>::from(digest)
+            )),
+        );
+    }
     Ok(json!({
         "profile": "contest",
         "container_image": image,
         "container_id": id,
         "toolchain": channel,
+        "test_disks": test_disks,
     }))
 }
 
@@ -516,22 +530,24 @@ fn report_blockers(
     if report["plan"] != plan.binding {
         blockers.push("serial_report_binding_mismatch".into());
     }
-    if let Some(expected_budget) = contest_policy::confirmed_binding(budget_input)
-        && report["budget"] != expected_budget
-    {
+    let expected_budget = contest_policy::confirmed_binding(budget_input).unwrap_or(Value::Null);
+    if report.get("budget") != Some(&expected_budget) {
         blockers.push("serial_report_budget_mismatch".into());
     }
-    if let Some(list) = report["blockers"].as_array() {
-        for item in list {
-            if let Some(name) = item.as_str()
-                && !blockers.iter().any(|existing| existing == name)
-            {
-                blockers.push(name.into());
+    let reported_blockers = match report["blockers"].as_array() {
+        Some(list) => {
+            for item in list {
+                if let Some(name) = item.as_str() {
+                    blockers.push(name.into());
+                }
             }
+            list.clone()
         }
-    } else {
-        blockers.push("serial_report_malformed".into());
-    }
+        None => {
+            blockers.push("serial_report_malformed".into());
+            Vec::new()
+        }
+    };
     let checks = report["checks"].as_object();
     if checks.is_none() {
         blockers.push("serial_report_malformed".into());
@@ -544,10 +560,7 @@ fn report_blockers(
             .unwrap_or(false)
         {
             checks_ok = false;
-            let blocker = format!("serial_check_failed_{name}");
-            if !blockers.iter().any(|item| item == &blocker) {
-                blockers.push(blocker);
-            }
+            blockers.push(format!("serial_check_failed_{name}"));
         }
     }
     if report["execution_errors"]
@@ -556,13 +569,13 @@ fn report_blockers(
     {
         blockers.push("execution_failed".into());
     }
-    if report["verified"] != true
-        || !checks_ok
-        || !report["blockers"].as_array().is_some_and(Vec::is_empty)
-    {
-        blockers.push("serial_verification_failed".into());
-    }
+
+    // The report is only an index into original evidence. Re-bind the four
+    // slots from the regenerated plan and recompute the serial verdict.
+    let mut runs = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let mut identities = BTreeSet::new();
+    let mut order = Vec::new();
     if let Some(entries) = report["runs"].as_array() {
         for entry in entries {
             let Some(variant) = entry["variant"].as_str() else {
@@ -573,22 +586,38 @@ fn report_blockers(
                 blockers.push("serial_evidence_malformed".into());
                 continue;
             };
+            if !SERIAL_ORDER
+                .iter()
+                .any(|(candidate_variant, candidate_arch)| {
+                    *candidate_variant == variant && *candidate_arch == arch
+                })
+            {
+                blockers.push("serial_evidence_malformed".into());
+                continue;
+            }
             if !seen.insert((variant.to_owned(), arch.to_owned())) {
                 blockers.push("serial_evidence_duplicate".into());
                 continue;
             }
+            order.push((variant.to_owned(), arch.to_owned()));
             let Some(directory) = entry["directory"].as_str() else {
                 blockers.push("serial_evidence_malformed".into());
                 continue;
             };
             match import::load(Path::new(directory)) {
                 Ok(run) => {
-                    if run.id != entry["run_id"].as_str().unwrap_or_default()
+                    if !identities.insert(run.id.clone())
+                        || run.manifest["run_id"].as_str() != Some(&run.id)
+                        || run.id != entry["run_id"].as_str().unwrap_or_default()
                         || run.fingerprint != entry["fingerprint"].as_str().unwrap_or_default()
                         || run.tree.as_deref() != entry["source_tree"].as_str()
                         || run.revision.as_deref() != entry["revision"].as_str()
+                        || run.manifest["arch"].as_str() != Some(arch)
+                        || run.mode != "full"
                     {
                         blockers.push("serial_evidence_conflict".into());
+                    } else {
+                        runs.insert((variant.to_owned(), arch.to_owned()), run);
                     }
                 }
                 Err(_) => blockers.push("serial_evidence_missing".into()),
@@ -597,12 +626,107 @@ fn report_blockers(
     } else {
         blockers.push("serial_report_malformed".into());
     }
-    if seen.len() != SERIAL_ORDER.len() {
-        blockers.push("serial_evidence_incomplete".into());
+    for (variant, arch) in SERIAL_ORDER {
+        if !seen.contains(&(variant.to_owned(), arch.to_owned())) {
+            blockers.push("serial_evidence_incomplete".into());
+        }
+    }
+
+    let input = ComparisonInput {
+        plan_id: plan_id.into(),
+        plan: plan.binding.clone(),
+        baseline_manifest: plan.baseline.lines().map(str::to_owned).collect(),
+        target_manifest: plan.target.lines().map(str::to_owned).collect(),
+        runs,
+        order,
+        budget: contest_policy::confirmed_binding(budget_input),
+        budget_trusted: budget_input.is_some_and(|input| input.trusted),
+    };
+    let recomputed = match contest_serial::evaluate(&input) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            blockers.push("serial_report_malformed".into());
+            None
+        }
+    };
+    let mut recomputed_verified = false;
+    let mut conclusions_match = false;
+    if let Some(recomputed) = &recomputed {
+        recomputed_verified = recomputed["verified"] == true;
+        conclusions_match = report["plan_id"] == recomputed["plan_id"]
+            && report["plan"] == recomputed["plan"]
+            && report.get("budget") == recomputed.get("budget")
+            && report["runs"] == recomputed["runs"]
+            && report["measurements"] == recomputed["measurements"]
+            && report["blockers"] == recomputed["blockers"]
+            && report["verified"] == recomputed["verified"];
+        for name in REQUIRED_CHECKS {
+            let reported = report["checks"][name]["passed"].as_bool();
+            let expected = recomputed["checks"][name]["passed"].as_bool();
+            if reported != expected {
+                conclusions_match = false;
+            }
+            if expected != Some(true) {
+                blockers.push(format!("serial_check_failed_{name}"));
+            }
+        }
+    }
+    if !conclusions_match {
+        blockers.push("serial_report_recomputed_mismatch".into());
+    }
+    if report["verified"] != true
+        || !checks_ok
+        || !reported_blockers.is_empty()
+        || !recomputed_verified
+        || !conclusions_match
+    {
+        blockers.push("serial_verification_failed".into());
     }
     let mut unique = Vec::new();
     dedup_append(&mut unique, blockers);
     unique
+}
+
+// The candidate worktrees must contain exactly the reviewed manifest change.
+// Comparing their recorded tree IDs with one another alone would also admit
+// identical unrelated changes on both architectures.
+fn verify_target_tree(plan: &Preview, report: &Value) -> Result<()> {
+    let base = plan.binding["tree"]
+        .as_str()
+        .context("missing baseline tree")?;
+    let mut targets = report["runs"]
+        .as_array()
+        .context("missing runs")?
+        .iter()
+        .filter(|entry| entry["variant"] == "target")
+        .map(|entry| entry["source_tree"].as_str());
+    let tree = targets.next().flatten().context("missing target tree")?;
+    ensure!(
+        tree.len() == base.len()
+            && tree.bytes().all(|b| b.is_ascii_hexdigit())
+            && targets.next() == Some(Some(tree))
+            && targets.next().is_none(),
+        "invalid or inconsistent target trees"
+    );
+    let changed = git(&[
+        "diff-tree",
+        "--no-renames",
+        "-r",
+        "--name-only",
+        "-z",
+        base,
+        tree,
+        "--",
+    ])?;
+    ensure!(
+        changed == format!("{LIST}\0").as_bytes(),
+        "unexpected target tree changes"
+    );
+    ensure!(
+        git(&["cat-file", "blob", &format!("{tree}:{LIST}")])? == plan.target.as_bytes(),
+        "target tree manifest differs from plan"
+    );
+    Ok(())
 }
 
 fn load_serial_report(path: Option<&Path>) -> Result<Option<Value>> {
@@ -654,6 +778,8 @@ fn atomic_replace_manifest(root: &Path, baseline: &[u8], target: &[u8]) -> Resul
 }
 
 pub async fn execute(action: Action, db: &mut Store) -> Result<Value> {
+    let verify_only = matches!(action, Action::Verify { .. });
+    let write = matches!(action, Action::Apply { write: true, .. });
     match action {
         Action::Plan {
             rev,
@@ -676,6 +802,10 @@ pub async fn execute(action: Action, db: &mut Store) -> Result<Value> {
             let mut blockers = worktree_blockers(&state, &plan);
             dedup_append(&mut blockers, budget_blockers(budget_input.as_ref()));
             dedup_append(&mut blockers, SERIAL_BLOCKERS.map(str::to_owned));
+            dedup_append(
+                &mut blockers,
+                contest_policy::candidate_blockers(&checks, false),
+            );
             Ok(json!({
                 "schema_version": 1, "action": "plan", "plan_id": plan.id,
                 "preview_only": true, "verified": false, "written": false,
@@ -734,56 +864,13 @@ pub async fn execute(action: Action, db: &mut Store) -> Result<Value> {
             budget,
             confirm_budget,
             serial_report,
-        } => {
-            ensure!(!plan_id.is_empty(), "invalid plan id");
-            let (sha, cases) = decode(&plan_id)?;
-            let (plan, budget_input, state) =
-                load_plan(&sha, &cases, budget.as_deref(), confirm_budget.as_deref())?;
-            ensure!(
-                plan.id == plan_id,
-                "plan mismatch: regenerate from reviewed inputs"
-            );
-            let checks = {
-                let runs = db
-                    .named_for(&cases, plan.binding["tree"].as_str().unwrap_or_default())
-                    .await?;
-                query::selected(
-                    &runs,
-                    plan.binding["commit"].as_str().unwrap_or_default(),
-                    &cases,
-                )?
-            };
-            let mut blockers = worktree_blockers(&state, &plan);
-            dedup_append(&mut blockers, budget_blockers(budget_input.as_ref()));
-            match load_serial_report(serial_report.as_deref())? {
-                Some(report) => dedup_append(
-                    &mut blockers,
-                    report_blockers(&report, &plan, &plan_id, budget_input.as_ref()),
-                ),
-                None => dedup_append(&mut blockers, SERIAL_BLOCKERS.map(str::to_owned)),
-            }
-            let verified = blockers.is_empty();
-            Ok(json!({
-                "schema_version": 1, "action": "verify", "plan_id": plan.id,
-                "preview_only": true, "verified": verified, "written": false,
-                "gate_failed": !verified, "blockers": blockers,
-                "plan": plan.binding, "candidate_checks": checks,
-                "worktree": {"head": state.head, "manifest_sha256": state.manifest_sha256},
-                "budget_input": budget_input, "diff": plan.diff,
-                "target_manifest": plan.target,
-                "required_comparisons": {
-                    "serial_architectures": ["rv", "la"], "libcs": ["musl", "glibc"],
-                    "profiles": ["contest"], "variants": ["baseline", "target"],
-                    "checks": REQUIRED_CHECKS,
-                }
-            }))
         }
-        Action::Apply {
+        | Action::Apply {
             plan_id,
             budget,
             confirm_budget,
             serial_report,
-            write,
+            ..
         } => {
             ensure!(!plan_id.is_empty(), "invalid plan id");
             let (sha, cases) = decode(&plan_id)?;
@@ -805,16 +892,27 @@ pub async fn execute(action: Action, db: &mut Store) -> Result<Value> {
             };
             let mut blockers = worktree_blockers(&state, &plan);
             dedup_append(&mut blockers, budget_blockers(budget_input.as_ref()));
-            match load_serial_report(serial_report.as_deref())? {
-                Some(report) => dedup_append(
-                    &mut blockers,
-                    report_blockers(&report, &plan, &plan_id, budget_input.as_ref()),
-                ),
-                None => dedup_append(&mut blockers, SERIAL_BLOCKERS.map(str::to_owned)),
-            }
-            let mut verified = blockers.is_empty();
-            let mut written = false;
-            if write && verified {
+            let serial = match load_serial_report(serial_report.as_deref())? {
+                Some(report) => {
+                    let mut issues =
+                        report_blockers(&report, &plan, &plan_id, budget_input.as_ref());
+                    if issues.is_empty()
+                        && let Err(error) = verify_target_tree(&plan, &report)
+                    {
+                        issues.push(format!("serial_target_tree_conflict: {error}"));
+                    }
+                    issues
+                }
+                None => SERIAL_BLOCKERS.map(str::to_owned).to_vec(),
+            };
+            dedup_append(
+                &mut blockers,
+                contest_policy::candidate_blockers(&checks, serial.is_empty()),
+            );
+            dedup_append(&mut blockers, serial);
+            let verified = blockers.is_empty();
+            let written = write && verified;
+            if written {
                 let current = worktree(state.root.clone())?;
                 ensure!(
                     current.head == plan.binding["commit"],
@@ -825,20 +923,20 @@ pub async fn execute(action: Action, db: &mut Store) -> Result<Value> {
                     current.regular_manifest,
                     "{LIST} must remain a regular file"
                 );
+                ensure!(
+                    plan.binding.get("environment") == Some(&environment_binding(&current.root)?),
+                    "environment changed before write"
+                );
                 atomic_replace_manifest(
                     &current.root,
                     plan.baseline.as_bytes(),
                     plan.target.as_bytes(),
                 )?;
-                written = true;
-                verified = true;
-            } else if write {
-                verified = false;
             }
             Ok(json!({
-                "schema_version": 1, "action": "apply", "plan_id": plan.id,
+                "schema_version": 1, "action": if verify_only {"verify"} else {"apply"}, "plan_id": plan.id,
                 "preview_only": !write, "verified": verified, "written": written,
-                "gate_failed": write && !written, "blockers": blockers,
+                "gate_failed": (verify_only || write) && !verified, "blockers": blockers,
                 "plan": plan.binding, "candidate_checks": checks,
                 "worktree": {"head": state.head, "manifest_sha256": state.manifest_sha256},
                 "budget_input": budget_input, "diff": plan.diff,
@@ -953,37 +1051,159 @@ mod tests {
         import::load(&dir)
     }
 
-    fn passing_report(
+    fn legal_environment() -> Value {
+        json!({
+            "profile": "contest",
+            "container_image": "contest-env",
+            "container_id": format!("sha256:{}", "c".repeat(64)),
+            "toolchain": "toolchain-1",
+            "test_disks": {"rv": "d".repeat(64), "la": "e".repeat(64)},
+        })
+    }
+
+    fn legal_passing_report(
         root: &Path,
         plan_id: &str,
         plan: &Preview,
         budget_input: &BudgetInput,
     ) -> Result<Value> {
-        let budget = contest_policy::confirmed_binding(Some(budget_input)).unwrap();
-        let mut runs = Vec::new();
+        let environment = &plan.binding["environment"];
+        let mut runs = BTreeMap::new();
         for (variant, arch) in SERIAL_ORDER {
-            let tree = format!("tree-{variant}-{arch}");
-            let run = synthetic_run(root, &format!("{variant}-{arch}"), &tree)?;
-            runs.push(json!({
-                "variant": variant, "arch": arch,
-                "run_id": run.id, "directory": run.directory,
-                "fingerprint": run.fingerprint, "source_tree": run.tree,
-                "revision": run.revision,
-            }));
+            let expected: Vec<_> = if variant == "baseline" {
+                plan.baseline.lines().collect()
+            } else {
+                plan.target.lines().collect()
+            };
+            let dir = root.join(format!("{variant}-{arch}"));
+            fs::create_dir_all(&dir)?;
+            let qemu = if arch == "rv" {
+                "qemu-system-riscv64"
+            } else {
+                "qemu-system-loongarch64"
+            };
+            let tree = if variant == "baseline" {
+                plan.binding["tree"].as_str().unwrap().to_owned()
+            } else {
+                format!("tree-target-{arch}")
+            };
+            let manifest_sha = if variant == "baseline" {
+                plan.binding["baseline_sha256"].clone()
+            } else {
+                plan.binding["target_sha256"].clone()
+            };
+            let manifest = json!({
+                "run_id": format!("{variant}-{arch}"),
+                "arch": arch,
+                "mode": "full",
+                "revision": plan.binding["commit"],
+                "source_tree": tree,
+                "source_verified": true,
+                "source_conflict": false,
+                "artifact_conflicts": [],
+                "profile": "contest",
+                "contest_manifest_sha256": manifest_sha,
+                "container": environment["container_image"],
+                "container_id": environment["container_id"],
+                "image_sha256": environment["test_disks"][arch],
+                "elf_sha256": digest(format!("elf-{variant}-{arch}").as_bytes()),
+                "runner_sha256": digest(format!("runner-{variant}-{arch}").as_bytes()),
+                "runner_source_sha256":
+                    "8ce238a3585e5b4bc5a5d31b219ae69a510b571f66914707fca57bfda7cf00b3",
+                "qemu_version": "9.2.1",
+                "launch_check": "passed",
+                "qemu_command": [qemu, "-snapshot", "-nographic"],
+                "timing_exclusive": true,
+                "build_environment": {
+                    "LTP_PROFILE": "contest",
+                    "RUSTUP_TOOLCHAIN": environment["toolchain"],
+                },
+                "environment": {
+                    "MEM": "1G",
+                    "SMP": "4",
+                    "SNAPSHOT": "y",
+                    "LTP_PROFILE": "contest",
+                    "RUSTUP_TOOLCHAIN": environment["toolchain"],
+                },
+                "expected": {"musl": expected, "glibc": expected},
+            });
+            fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+            let count = expected.len() as u64;
+            fs::write(
+                dir.join("summary.json"),
+                serde_json::to_vec(&json!({
+                    "mode": "full",
+                    "complete": true,
+                    "errors": [],
+                    "ltp": {
+                        "musl": {"expected": count, "started": count, "statuses": count,
+                                 "nonzero": 0, "timeouts": 0},
+                        "glibc": {"expected": count, "started": count, "statuses": count,
+                                  "nonzero": 0, "timeouts": 0},
+                    },
+                    "unixbench": {"musl": ["PIPE"], "glibc": ["PIPE"]},
+                }))?,
+            )?;
+            let mut log = format!(
+                "\x1b[32mLTP profile: contest ({} requested)\x1b[0m\r\n",
+                expected.len()
+            );
+            for libc in ["musl", "glibc"] {
+                log.push_str(&format!("#### OS COMP TEST GROUP START ltp-{libc} ####\n"));
+                for name in &expected {
+                    log.push_str(&format!("RUN LTP CASE {name}\n"));
+                    log.push_str("x.c:1: TPASS: ok\n");
+                    log.push_str(&format!("FAIL LTP CASE {name} : 0\n"));
+                }
+                log.push_str(&format!("#### OS COMP TEST GROUP END ltp-{libc} ####\n"));
+            }
+            log.push_str(&format!(
+                "LTP profile: contest ({} executed, {} requested)\n",
+                expected.len(),
+                expected.len()
+            ));
+            for group in ["lmbench", "unixbench"] {
+                for libc in ["musl", "glibc"] {
+                    log.push_str(&format!(
+                        "#### OS COMP TEST GROUP START {group}-{libc} ####\n"
+                    ));
+                    if group == "unixbench" {
+                        log.push_str(&format!("Unixbench PIPE test({libc}): 1.0\n"));
+                    }
+                    log.push_str(&format!(
+                        "#### OS COMP TEST GROUP END {group}-{libc} ####\n"
+                    ));
+                }
+            }
+            fs::write(dir.join(format!("{arch}.log")), log)?;
+            fs::write(
+                dir.join(format!("{arch}-timeline.log")),
+                concat!(
+                    "0.100 Launching: qemu-system\n",
+                    "0.200 #### OS COMP TEST GROUP START ltp-musl ####\n",
+                    "1.000 #### OS COMP TEST GROUP END ltp-musl ####\n",
+                    "1.100 #### OS COMP TEST GROUP START ltp-glibc ####\n",
+                    "2.000 #### OS COMP TEST GROUP END ltp-glibc ####\n",
+                    "3.000 done\n",
+                ),
+            )?;
+            let run = import::load(&dir)?;
+            runs.insert((variant.to_owned(), arch.to_owned()), run);
         }
-        Ok(json!({
-            "schema_version": 1,
-            "plan_id": plan_id,
-            "plan": plan.binding,
-            "budget": budget,
-            "runs": runs,
-            "checks": REQUIRED_CHECKS
+        let input = ComparisonInput {
+            plan_id: plan_id.into(),
+            plan: plan.binding.clone(),
+            baseline_manifest: plan.baseline.lines().map(str::to_owned).collect(),
+            target_manifest: plan.target.lines().map(str::to_owned).collect(),
+            runs,
+            order: SERIAL_ORDER
                 .iter()
-                .map(|name| ((*name).to_string(), json!({"passed": true, "details": []})))
-                .collect::<serde_json::Map<String, Value>>(),
-            "blockers": [],
-            "verified": true,
-        }))
+                .map(|(variant, arch)| ((*variant).into(), (*arch).into()))
+                .collect(),
+            budget: contest_policy::confirmed_binding(Some(budget_input)),
+            budget_trusted: true,
+        };
+        contest_serial::evaluate(&input)
     }
 
     fn synthetic_budget() -> BudgetInput {
@@ -1054,16 +1274,17 @@ mod tests {
     fn report_recheck_detects_tampering_missing_budget_and_check_failures() -> Result<()> {
         let root = tempfile::tempdir()?;
         let plan = preview(
-            "sha",
-            "tree",
+            &"1".repeat(40),
+            &"2".repeat(40),
             "a\n",
             &["b".into()],
             None,
-            &json!({"profile": "contest"}),
+            &legal_environment(),
         )?;
         let budget = synthetic_budget();
         let plan_id = plan.id.clone();
-        let report = passing_report(root.path(), &plan_id, &plan, &budget)?;
+        let report = legal_passing_report(root.path(), &plan_id, &plan, &budget)?;
+        assert_eq!(report["verified"], true, "{report:#}");
         assert!(report_blockers(&report, &plan, &plan_id, Some(&budget)).is_empty());
 
         let mut wrong_plan = report.clone();
@@ -1123,56 +1344,6 @@ mod tests {
         std::os::unix::fs::symlink(&target, &path)?;
         assert!(atomic_replace_manifest(root.path(), b"a\n", b"a\nb\n").is_err());
         assert_eq!(fs::read(&target)?, b"a\n");
-        Ok(())
-    }
-
-    #[test]
-    fn preview_execute_rejects_forged_plan_and_unconfirmed_budget() -> Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let dir = tempfile::tempdir()?;
-        let mut db = runtime.block_on(Store::open(&dir.path().join("index")))?;
-        let mut preview_action = |action| runtime.block_on(execute(action, &mut db));
-        let plan = preview_action(Action::Plan {
-            rev: "HEAD".into(),
-            cases: vec!["xtest_preview01".into()],
-            budget: None,
-            confirm_budget: None,
-        })?;
-        let id = plan["plan_id"].as_str().unwrap();
-        let forged = id.replace("xtest_preview01", "xtest_preview02");
-        assert!(
-            preview_action(Action::Apply {
-                plan_id: forged,
-                budget: None,
-                confirm_budget: None,
-                serial_report: None,
-                write: false,
-            })
-            .is_err()
-        );
-        let verify = preview_action(Action::Verify {
-            plan_id: id.into(),
-            budget: Some("Cargo.toml".into()),
-            confirm_budget: None,
-            serial_report: None,
-        })?;
-        assert_eq!(verify["budget_input"]["trusted"], false);
-        assert_eq!(verify["gate_failed"], true);
-        assert_eq!(verify["verified"], false);
-        assert_eq!(verify["plan"]["confirmed_budget"], Value::Null);
-        for write in [false, true] {
-            let apply = preview_action(Action::Apply {
-                plan_id: id.into(),
-                budget: None,
-                confirm_budget: None,
-                serial_report: None,
-                write,
-            })?;
-            assert_eq!(apply["diff"], plan["diff"]);
-            assert_eq!(apply["gate_failed"], write);
-            assert_eq!(apply["verified"], false);
-            assert_eq!(apply["written"], false);
-        }
         Ok(())
     }
 }

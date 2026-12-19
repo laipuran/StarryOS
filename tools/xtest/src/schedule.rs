@@ -1,17 +1,12 @@
-use std::{
-    env,
-    num::NonZeroU32,
-    os::unix::process::ExitStatusExt,
-    path::{Path, PathBuf},
-    process::{Command, ExitCode},
-};
+use std::{env, num::NonZeroU32, path::PathBuf, process::ExitCode};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 
 use crate::{
     campaign::Campaign,
-    lifecycle::{self, InvocationSpec, RunSpec},
+    lifecycle::{self, InvocationSpec, ProbeOptions, RunSpec},
+    probe::Builtin,
 };
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -79,8 +74,9 @@ pub enum Action {
         input: Vec<PathBuf>,
         #[arg(long)]
         patch: Vec<PathBuf>,
-        #[arg(long, default_value = "musl")]
-        libc: Libc,
+        /// Defaults to both libcs for the Unix regression and musl otherwise.
+        #[arg(long)]
+        libc: Option<Libc>,
         /// Treat source as a guest shell script even when its suffix is `.c`.
         #[arg(long)]
         guest: bool,
@@ -134,14 +130,6 @@ fn filename(name: &str) -> Result<String, String> {
         return Err(format!("expected an exact LTP filename: {name}"));
     }
     Ok(name.to_owned())
-}
-
-fn command(root: &Path, program: &str) -> Command {
-    let mut cmd = Command::new(program);
-    cmd.current_dir(root)
-        .env("SNAPSHOT", "y")
-        .env_remove("TEST_RESUME_FROM");
-    cmd
 }
 
 impl Regression {
@@ -215,8 +203,8 @@ impl Shards {
         );
         let snapshot = env::var("SNAPSHOT").unwrap_or_else(|_| "y".into());
         ensure!(
-            snapshot == "y" || snapshot == "n",
-            "SNAPSHOT must be y or n, got: {snapshot}"
+            snapshot == "y",
+            "scan/resume require SNAPSHOT=y because the public test image may be shared; got: {snapshot}"
         );
         let timeout =
             |arg: Option<NonZeroU32>, name: &str, default: &str| -> Result<std::time::Duration> {
@@ -274,56 +262,25 @@ fn scan_selectors(cases: Vec<String>, libc: Option<Libc>) -> Result<Vec<String>>
     Ok(selectors)
 }
 
-impl Action {
-    fn commands(&self, root: &Path) -> Result<Vec<Command>> {
-        Ok(match self {
-            Self::Campaign { .. } => anyhow::bail!("campaign inspection does not launch commands"),
-            Self::Probe {
-                arch,
-                source,
-                libc,
-                input,
-                patch,
-                guest,
-                cflag,
-            } => {
-                ensure!(source.is_file(), "missing probe: {}", source.display());
-                let mut commands = Vec::new();
-                for platform in match arch {
-                    Arch::All => &["rv", "la"][..],
-                    Arch::Rv => &["rv"][..],
-                    Arch::La => &["la"][..],
-                } {
-                    for abi in libc.names() {
-                        let mut cmd = command(root, "python3");
-                        cmd.args(["-B", "scripts/probe_prepare.py", platform]);
-                        for path in input {
-                            cmd.arg("--input").arg(path);
-                        }
-                        for path in patch {
-                            cmd.arg("--patch").arg(path);
-                        }
-                        if *guest {
-                            cmd.arg("--guest");
-                        }
-                        for flag in cflag {
-                            cmd.arg(format!("--cflag={flag}"));
-                        }
-                        cmd.args(["--libc", abi]).arg(source);
-                        commands.push(cmd);
-                    }
-                }
-                commands
-            }
-            _ => anyhow::bail!("only probes use the probe preparation wrapper"),
-        })
+fn probe_targets(arch: Arch, libc: Libc) -> Vec<(&'static str, &'static str)> {
+    let arches: &[&'static str] = match arch {
+        Arch::Rv => &["rv"],
+        Arch::La => &["la"],
+        Arch::All => &["rv", "la"],
+    };
+    let mut targets = Vec::new();
+    for arch in arches {
+        for abi in libc.names() {
+            targets.push((*arch, *abi));
+        }
     }
+    targets
 }
 
 pub fn execute(action: Action) -> Result<ExitCode> {
     let root = env::current_dir()?;
     ensure!(
-        root.join("scripts/regression.py").is_file(),
+        root.join("scripts/full_run.py").is_file(),
         "run xtest from the repository root"
     );
     match action {
@@ -363,48 +320,93 @@ pub fn execute(action: Action) -> Result<ExitCode> {
         Action::Resume { csv, arch, shards } => {
             shards.plan(arch, vec![], Some(csv))?.execute(&root)
         }
-        action => {
-            let patches: Vec<PathBuf> = match &action {
-                Action::Probe { source, patch, .. } => std::iter::once(source.clone())
-                    .chain(patch.iter().cloned())
-                    .collect(),
-                _ => Vec::new(),
+        Action::Probe {
+            arch,
+            source,
+            libc,
+            input,
+            patch,
+            guest,
+            cflag,
+        } => {
+            let parent = env::var("XTEST_PARENT_RUN_ID").ok();
+            let builtin = Builtin::identify(&root, &source)?;
+            let unix = builtin == Some(Builtin::Unix);
+            let libc = libc.unwrap_or(if unix { Libc::All } else { Libc::Musl });
+            if builtin.is_some() {
+                ensure!(!guest, "built-in C probes cannot run as shell scripts");
+                ensure!(
+                    env::var("SNAPSHOT").is_ok_and(|v| v == "y")
+                        || env::var_os("SNAPSHOT").is_none(),
+                    "built-in probes require SNAPSHOT=y"
+                );
+            }
+            if unix {
+                ensure!(
+                    matches!(libc, Libc::All),
+                    "Unix regression requires both libcs"
+                );
+                ensure!(
+                    env::var("CI_TEST").as_deref() != Ok("y")
+                        && env::var("EXTRA_DISK").unwrap_or_default().is_empty(),
+                    "Unix regression requires a private replay disk and guest status"
+                );
+            }
+            let mut options = ProbeOptions {
+                source,
+                guest,
+                cflags: cflag,
             };
-            let commands = action.commands(&root)?;
-            dispatch(commands, || lifecycle::identity(&root, &patches))
+            if unix && options.cflags.is_empty() {
+                options.cflags = "-std=c11 -static -O2 -Wall -Wextra -Werror -pthread"
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+            }
+            let original = lifecycle::identity(&root, &patch)?;
+            let source_hash = lifecycle::file_hash(&options.source)?;
+            let mut previous = None;
+            let mut limits = None;
+            for (target_arch, abi) in probe_targets(arch, libc) {
+                if previous != Some(target_arch) {
+                    limits = builtin
+                        .map(|kind| kind.deadline().map(|end| (kind, end)))
+                        .transpose()?;
+                    previous = Some(target_arch);
+                }
+                ensure!(
+                    lifecycle::identity(&root, &patch)? == original
+                        && lifecycle::file_hash(&options.source)? == source_hash,
+                    "probe inputs changed between invocations"
+                );
+                let code = lifecycle::execute_probe(
+                    &root,
+                    lifecycle::ProbeRun {
+                        arch: target_arch,
+                        libc: abi,
+                        parent_run_id: parent.as_deref(),
+                        limits,
+                    },
+                    &options,
+                    &input,
+                    &patch,
+                )?;
+                if code != ExitCode::SUCCESS {
+                    return Ok(code);
+                }
+            }
+            ensure!(
+                !unix || env::var("UNIX_ABSTRACT_BIND_TEST_FORCE_FAILURE").as_deref() != Ok("1"),
+                "INTENTIONAL guest regression failure requested"
+            );
+            Ok(ExitCode::SUCCESS)
         }
     }
-}
-
-fn exit_code(status: std::process::ExitStatus) -> ExitCode {
-    ExitCode::from(
-        status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8,
-    )
-}
-
-fn dispatch(commands: Vec<Command>, source: impl Fn() -> Result<[u8; 32]>) -> Result<ExitCode> {
-    let initial = source()?;
-    for (i, mut cmd) in commands.into_iter().enumerate() {
-        if i > 0 {
-            ensure!(source()? == initial, "source changed before {cmd:?}");
-        }
-        let status = cmd.status().with_context(|| format!("starting {cmd:?}"))?;
-        ensure!(
-            source()? == initial,
-            "source changed during {cmd:?} ({status})"
-        );
-        if !status.success() {
-            return Ok(exit_code(status));
-        }
-    }
-    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, fs};
+    use std::{fs, path::Path};
 
     use clap::Parser;
 
@@ -511,10 +513,8 @@ mod tests {
     }
 
     #[test]
-    fn probe_invokes_low_level_prepare_with_supported_compat_options() -> Result<()> {
-        let tmp = sandbox();
-        let source = tmp.path().join("probe.c");
-        fs::write(&source, "int main(void) { return 0; }\n")?;
+    fn probe_parses_profile_flags_and_expands_arch_libc_targets() -> Result<()> {
+        let source = "probe.c";
         let Action::Probe {
             arch,
             source: probe_source,
@@ -523,61 +523,30 @@ mod tests {
             patch,
             guest,
             cflag,
-        } = Cli::try_parse_from(
-            format!(
-                "xtest probe rv --libc glibc --input inc --patch a --patch b --guest --cflag \
-                 -std=c11 --cflag=-Werror {}",
-                source.display()
-            )
-            .split_whitespace(),
+        } = parse(
+            "xtest probe all --libc all --input inc --patch a --patch b --guest --cflag \
+             -std=c11 --cflag=-Werror probe.c",
         )
-        .unwrap()
-        .action
         else {
             panic!("expected probe");
         };
-        assert!(matches!(arch, Arch::Rv));
-        assert!(matches!(libc, Libc::Glibc));
+        assert!(matches!(arch, Arch::All));
+        assert!(matches!(libc, Some(Libc::All)));
         assert!(guest);
-        assert_eq!(probe_source, source);
+        assert_eq!(probe_source, PathBuf::from(source));
         assert_eq!(input, [PathBuf::from("inc")]);
         assert_eq!(patch, [PathBuf::from("a"), PathBuf::from("b")]);
         assert_eq!(cflag, ["-std=c11", "-Werror"]);
-        let action = Action::Probe {
-            arch,
-            source: probe_source,
-            libc,
-            input,
-            patch,
-            guest,
-            cflag,
-        };
-        let commands = action.commands(tmp.path())?;
-        assert_eq!(commands.len(), 1);
-        let args: Vec<_> = commands[0]
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
         assert_eq!(
-            args,
+            probe_targets(arch, libc.unwrap()),
             [
-                "-B",
-                "scripts/probe_prepare.py",
-                "rv",
-                "--input",
-                "inc",
-                "--patch",
-                "a",
-                "--patch",
-                "b",
-                "--guest",
-                "--cflag=-std=c11",
-                "--cflag=-Werror",
-                "--libc",
-                "glibc",
-                source.to_str().unwrap(),
+                ("rv", "musl"),
+                ("rv", "glibc"),
+                ("la", "musl"),
+                ("la", "glibc")
             ]
         );
+        assert_eq!(probe_targets(Arch::Rv, Libc::Musl), [("rv", "musl")]);
         Ok(())
     }
 
@@ -633,28 +602,5 @@ mod tests {
                 "{args}"
             );
         }
-    }
-
-    #[test]
-    fn stop_on_conflict_spawn_failure_timeout_or_signal() -> Result<()> {
-        let ok = || Ok([0; 32]);
-        let missing = || Command::new("/nonexistent/xtest");
-        assert!(dispatch(vec![missing()], ok).is_err());
-        for (script, code) in [("exit 1", 1), ("exit 124", 124), ("kill -TERM $$", 143)] {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", script]);
-            assert_eq!(dispatch(vec![cmd, missing()], ok)?, ExitCode::from(code));
-        }
-        for changed_at in [1, 2, 3] {
-            let count = Cell::new(0);
-            let err = dispatch(vec![Command::new("true"), Command::new("true")], || {
-                let index = count.get();
-                count.set(index + 1);
-                Ok([u8::from(index >= changed_at); 32])
-            })
-            .unwrap_err();
-            assert!(err.to_string().contains("source changed"));
-        }
-        Ok(())
     }
 }

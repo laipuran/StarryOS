@@ -1,15 +1,13 @@
-"""Source and artifact identities shared by host preparation and VM runs."""
+"""Container-side source and artifact identities shared by replay and VM runs."""
 
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import socket
 import stat
 import subprocess
-import sys
 import tempfile
 
 
@@ -133,11 +131,6 @@ def first_line(*command):
         return None
 
 
-def container_id(image):
-    value = first_line("docker", "image", "inspect", "--format", "{{.Id}}", image)
-    return value if value and re.fullmatch("sha256:[0-9a-f]{64}", value) else None
-
-
 def runner_sha256(disk):
     try:
         runner = subprocess.check_output(["mcopy", "-i", f"{disk}@@1048576", "::/runner", "-"],
@@ -194,18 +187,3 @@ def find_hostfwd_port(active_ports: set[int]) -> int:
             for sock in sockets:
                 sock.close()
     raise RuntimeError("No available host-forward port for a LoongArch VM")
-
-
-def prepare_shards(out, image, included):
-    root = Path.cwd()
-    revision = git("rev-parse", "HEAD", cwd=root).decode().strip()
-    tree, patch = snapshot(root, revision, included, out)
-    inputs = save_source(root, out, tree, patch)
-    inputs.update(revision=revision, included=included, parent_run_id=os.getenv("XTEST_PARENT_RUN_ID"),
-                  container=image, container_id=container_id(image))
-    check_source(inputs, root, out, "prepared")
-    (out / "inputs.json").write_text(json.dumps(inputs, indent=2) + "\n")
-
-
-if __name__ == "__main__":
-    prepare_shards(Path(sys.argv[1]), sys.argv[2], sys.argv[3:])
