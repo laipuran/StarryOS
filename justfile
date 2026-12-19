@@ -66,13 +66,45 @@ run arch:
 test arch *filters:
     @sh scripts/test.sh "$@"
 
-# Host: capture a full run, or replay with --runner <libc> <case>...
-test-full arch *args:
-    @python3 -B scripts/regression.py "$@"
+# Host: direct access to the Rust xtest CLI (builds only when changed).
+xtest *args:
+    @cargo +stable run --quiet --manifest-path tools/xtest/Cargo.toml --locked --offline -- "$@"
 
-# Host: run isolated shards in parallel.
+# Host: run the unfiltered workflow through xtest.
+test-full arch *args:
+    @cargo +stable run --quiet --manifest-path tools/xtest/Cargo.toml --locked --offline -- full "$@"
+
+# Host: run isolated shards in parallel through xtest scan/resume.
 test-shards arch="all" jobs="8" *selectors:
-    @bash scripts/test-shards.sh "$@"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    arch=${1:?}
+    jobs=${2:?}
+    shift 2
+    results=${TEST_RESULTS_DIR:-/tmp/opencode/starryos-shards}
+    mkdir -p "$results"
+    results=$(realpath "$results")
+    run=(cargo +stable run --quiet --manifest-path tools/xtest/Cargo.toml --locked --offline --)
+    if [[ -n ${TEST_RESUME_FROM:-} ]]; then
+        if [[ $# -ne 0 ]]; then
+            echo "--resume-from cannot be combined with selectors" >&2
+            exit 2
+        fi
+        if [[ ! -f ${TEST_RESUME_FROM:-} ]]; then
+            echo "Expected an existing results file under $results" >&2
+            exit 2
+        fi
+        resume=$(realpath "$TEST_RESUME_FROM")
+        if [[ $resume != "$results/"* ]]; then
+            echo "Expected an existing results file under $results" >&2
+            exit 2
+        fi
+        exec "${run[@]}" resume "$resume" --arch "$arch" -j "$jobs" --results-dir "$results"
+    fi
+    if [[ $# -eq 0 ]]; then
+        exec "${run[@]}" scan "$arch" -j "$jobs" --results-dir "$results"
+    fi
+    exec "${run[@]}" scan "$arch" -j "$jobs" --results-dir "$results" -- "$@"
 
 [private]
 udp-recv-contract arch libc:

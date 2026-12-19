@@ -5,6 +5,76 @@
 - [本地测试逐项结果](local-test-results.md)：基于公开测试盘的 RISC-V 与 LoongArch 本地用例状态。
 - [离线构建验证](../development/README.md)：验证平台过滤隐藏文件后仍能构建。
 - [回归故障定位](#回归故障定位)：从启动参数、Runner 标记和首个异常定位内核代码。
+- [xtest 工作流规格](xtest.md)：任务隔离、证据判定、历史查询与竞赛清单准入。
+
+## 宿主机 xtest
+
+在仓库根目录构建独立的 Linux 宿主工具。宿主需具备 stable Rust、C 编译器和 `tools/xtest/Cargo.lock` 对应的 Cargo 缓存。SQLite 随宿主依赖构建。执行回归另需固定开发镜像和对应架构的公开盘。
+
+```sh
+cargo +stable build --manifest-path tools/xtest/Cargo.toml --locked --offline
+xtest=tools/xtest/target/debug/xtest
+"$xtest" run all --libc both timerfd_create01 timerfd02
+"$xtest" scan la -j 2 ltp-batch:musl:open10,openat01
+"$xtest" probe rv tests/probes/pipe-atomicity.c
+```
+
+Just 提供同一工具的日常入口，按需触发离线构建；参数原样传给 `xtest`：
+
+```sh
+just xtest run all --libc both timerfd_create01 timerfd02
+just xtest probe rv tests/probes/pipe-atomicity.c
+just xtest contest plan --rev HEAD --case timerfd02
+```
+
+在本轮结束前保持源码不变。同一工作树的独立构建或回归会被拒绝；并行开发使用不同 worktree。`run` 每个组合按请求顺序启动一次客体，`full` 走无过滤流程，前一轮执行失败时停止。`scan` 在一轮任务内复用内核并行分片，`resume <原 results.csv>` 只恢复未启动项。自定义结果根目录时两次传相同 `--results-dir`。以上命令均使用快照；用可重复的 `--input <相对路径>` 纳入未跟踪输入。`probe` 的 `.c` 文件在容器内静态交叉编译，其他文件作为 shell 脚本运行。自定义断言须核对原始输出。
+
+`scan` 和 `resume` 由宿主 Rust 调度器制定请求计划，容器内复用原有清单读取、内核构建和产物校验。不同工作树的实例在 `/tmp/opencode/starryos-xtest-resources` 协调 VM 内存、任务名额和 LA 转发端口，退出或异常终止后由文件锁释放租约；使用 `TEST_CPU_AFFINITY` 的时序实验与普通 VM 互斥。恢复保留原结果目录的全部日志和清单，只把未启动后缀写入新运行目录；普通脚本按原完成状态续排，LTP 已启动未完成项留在原尝试，缺原件或清单冲突时拒绝恢复。结果目录中的 `manifest.json` 记录源码、容器、构建摘要和请求清单，`results.csv` 记录每个分片的覆盖与恢复来源。宿主入口统一为 `xtest` 或 `just xtest`：`just test-full` 直接调用 `xtest full`，`just test-shards` 直接调用 `xtest scan/resume`，任务锁由 Rust 与最小 `scripts/task-lock.sh` 共同维护；旧 `regression.py`、`test-shards.sh` 和探针包装脚本已移除。`scripts/` 中剩余的 Python/Shell 只承担容器、镜像、QEMU、构建及容器内低层准备。
+
+`scan` 和 `resume` 要求 `SNAPSHOT=y`。恢复时保留原目录中的 `manifest.json`、`results.csv` 和分片日志。工具按 `requests` 逐位置核对所选架构的记录，缺行视为状态未知并停止恢复。缺少请求计划或 `recovery_of` 列的旧证据可用 `import` 查询历史。
+
+`run` 和 `full` 启动客体前把执行计划写到 `Campaign:` 目录。用 `"$xtest" campaign <目录>` 从原件重建请求顺序、首次结果和后续尝试。保留整个目录，重复文件名按原始序号区分。定向恢复时给原 `run` 命令追加 `--recover <目录>`，保持源码、参数、补丁与文件顺序一致。只派发未启动位置；已启动无状态以及失败项保留在原尝试中。恢复后的子序列只证明该次实际执行的顺序。`full` 的完整负载需重新运行。
+
+用各次 `Evidence:` 打印的目录导入；`import` 返回运行标识。索引按 Git 公共目录区分，默认位于 `${XDG_STATE_HOME:-$HOME/.local/state}/starryos/xtest/`，可用 `--db <路径>` 指定。`status` 和清单查询复核目标树参与判定的原件，`diff` 复核可比较版本的原件。其他版本的 `stale` 引用来自索引，需要核实历史文件时使用 `report` 或 `history`。先将需要长期保留的目录完整归档，相同内容在新路径重导会更新位置。
+
+```sh
+"$xtest" import <证据目录>...
+"$xtest" report <运行标识>
+"$xtest" history timerfd02 --json
+"$xtest" status --rev HEAD
+"$xtest" diff 5ad66eaa 4c14b46d
+"$xtest" contest candidates --rev HEAD --explain
+"$xtest" contest plan --rev HEAD --case timerfd02
+"$xtest" contest plan --rev HEAD --case timerfd02 --budget budget.json --confirm-budget <sha256>
+"$xtest" contest compare <plan-id> --budget budget.json --confirm-budget <sha256> --output <新证据目录>
+"$xtest" contest verify <plan-id> --budget budget.json --confirm-budget <sha256> --serial-report <证据目录>/contest-report.json
+"$xtest" contest apply <plan-id> --budget budget.json --confirm-budget <sha256> --serial-report <证据目录>/contest-report.json --write
+```
+
+`report` 的 `complete` 只表示执行覆盖；`--json` 给出各类断言的原始行号。查询成功可包含失败项。分片与探针分别提供扫描和诊断证据。旧日志缺来源或环境指纹时，`history` 可查观测值，准入仍要求补证。`contest candidates` 默认只显示候选，`--explain` 同时显示阻止原因。
+
+解析规则升级后，旧索引中的 `reimport_required` 表示需要用 `xtest import <原证据目录>` 重新解析。重导相同原件保留运行身份，更新断言归属与证据检查结果。回放目录须保留与采集摘要一致的 `replay.img`。旧日志缺少 Runner 二进制摘要或已复核的源码摘要时，后续用例启动只能证明执行有进展，清组结果仍为 `cleanup_unknown`。修改 `runner/src/main.rs` 后，须复核清组和失败停止行为，再更新 `tools/xtest/src/ltp.rs` 中的源码摘要。
+
+竞赛清单计划绑定基线提交与有效树、`runner/contest.txt` 原始/目标字节摘要和候选、当前固定容器内容 ID、工具链、RV 和 LA 测试盘摘要，以及确认后的预算；任何一项变化都会生成不同的计划标识。`contest plan` 默认只预览 diff；`plan --json` 给出完整绑定和阻止原因。预算文件是严格字段 JSON：
+
+```json
+{
+  "version": 1,
+  "profile": "contest",
+  "total_time_limit_s": 3600,
+  "ltp_time_limit_s": 1800,
+  "safety_margin_s": 60,
+  "approved_by": "reviewer"
+}
+```
+
+`--confirm-budget` 必须是预算原始文件字节 SHA-256 的 64 位小写十六进制值；缺少确认、摘要不匹配或字段非法时预算标为不可信。未知或未确认预算仍可执行实测，但 `confirmed_budget_margin` 不通过并阻止 `verify` 与写入。余量要求每次基线/目标运行的实测总时间与 LTP 时间都不超过对应上限减去安全余量。
+
+`contest compare` 要求当前工作树干净、HEAD 与计划提交一致且原始清单字节未变。它按 RV 基线、RV 目标、LA 基线、LA 目标串行执行竞赛 profile 对照，每次运行持有跨工作树时序独占租约；目标变体只通过临时补丁替换 `runner/contest.txt`。输出目录保存四轮 Campaign 原件、`manifest.patch` 和 `contest-report.json`。报告逐项给出 `isolated_timing`、`matched_build_inputs`、`snapshot`、`loaded_elf`、`embedded_manifest`、`full_prefix_and_disk_order`、`unique_status`、`strict_additions`、`cleanup`、`existing_coverage_and_assertions`、`following_groups`、`total_and_ltp_time`、`confirmed_budget_margin` 的判定与原始证据位置；新增项须在四组合严格通过，既有项不得退化、丢覆盖或减少断言，lmbench 与 UnixBench 后续组必须按序完成。
+
+`contest verify` 重算计划并复核预算确认和工作树，按报告定位四轮原件，重新执行串行判定。完整通过的串行对照可以补足候选缺测；所选条件下的正反证据冲突和原件冲突仍需人工复核。缺少对照、并发干扰、原件变化或任一检查失败时列出阻止原因并返回 1。`contest apply` 默认只预览，`--write` 在重复全部校验后，以同目录临时文件写入、fsync、原子重命名并同步目录的方式替换 `runner/contest.txt` 为已验证目标字节；计划变更、目标清单或预算变化会使其失效，不执行 Git 操作。
+
+宿主工具测试：`cargo +stable test --manifest-path tools/xtest/Cargo.toml --locked --offline`。`just xtest`、`just test-full` 与 `just test-shards` 直接通过 `cargo +stable run` 调用 `tools/xtest`，不再经过旧的 Python/Shell 宿主机适配包装。
 
 ## 回归证据与交接
 
@@ -63,21 +133,22 @@ RV 和 LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP
 
 | 入口 | 验证范围 |
 |---|---|
-| 宿主机 `just test-full rv` 或 `just test-full la` | 调用固定容器内的无过滤 `sh scripts/test.sh`，自动检查 [Runner](ltp-runner-design.md) 执行完整性 |
+| 宿主机 `just test-full rv` 或 `just test-full la` | 直接调用 `xtest full`，在固定容器执行无过滤流程并检查 [Runner](ltp-runner-design.md) 执行完整性 |
 | 容器内无过滤 `just test rv` 或 `just test la` | 运行完整默认调度，手工核对串口与产物 |
 | `just test` 的 `ltp:` 过滤和 `just test-shards` 的 LTP 分片（含 `ltp-batch:`） | 直接运行选中程序，绕过默认 Runner 的限时和清组流程 |
 
-`just test-full` 每次验证一个架构，使用公开盘快照。`FULL_TIMEOUT` 为默认流程包含构建在内的整轮秒数（默认 86400），可用 `MEM`、`SMP` 指定资源。LA 自动选择空闲转发端口，也可指定 `HOSTFWD_PORT`。运行前确认固定镜像和测试盘已就绪。程序打印[证据目录](#回归证据与交接)，`inputs.json` 列出未跟踪文件；用 `--input <相对路径>` 逐个将未跟踪的构建输入加入 `combined.patch`。
+`just test-full` 每次验证一个架构，使用公开盘快照。`FULL_TIMEOUT` 为默认流程包含构建在内的整轮秒数（默认 86400），可用 `MEM`、`SMP` 指定资源。LA 自动选择空闲转发端口，也可指定 `HOSTFWD_PORT`。运行前确认固定镜像和测试盘已就绪。程序打印 `Campaign:` 证据目录，`inputs.json` 列出未跟踪文件；用 `--input <相对路径>` 逐个将未跟踪的构建输入加入 `combined.patch`。
 
-宿主机自动化直接调用 `python3 -B scripts/regression.py`，参数与 `just test-full` 相同：
+宿主机自动化直接使用 `just xtest` 或构建后的 `xtest` 子命令，不再经过旧参数适配脚本：
 
 ```sh
-just test-full rv --runner musl getpid01 fork01
-just test-full la --guest glibc /path/to/probe.sh
+just xtest run rv --libc musl getpid01 fork01
+just xtest probe la --libc glibc --guest /path/to/probe.sh
+just xtest full rv --patch /path/to/first.patch --patch /path/to/second.patch
 just test-full rv --patch /path/to/first.patch --patch /path/to/second.patch
 ```
 
-`--runner` 在同一客体里按指定顺序为每项创建独立临时目录，链接原盘文件，逐项启动真实 Runner。`--guest` 将脚本放入私有辅助盘副本，客体在选定 libc 目录运行 `/bin/sh`，`$1` 是该目录的绝对路径，脚本应返回 0。两者都在准备好辅助盘后开始计时。`summary.json` 的 `mode` 区分 `runner`、`guest` 和默认的 `full`；定向结果只用于工单验证。
+`run` 在同一客体里按指定顺序为每项创建独立临时目录，链接原盘文件，逐项启动真实 Runner。`probe --guest` 将脚本放入私有辅助盘副本，客体在选定 libc 目录运行 `/bin/sh`，`$1` 是该目录的绝对路径，脚本应返回 0。两者都在准备好辅助盘后开始计时。`summary.json` 的 `mode` 区分 `runner`、`guest` 和默认的 `full`；定向结果只用于工单验证。
 
 `--patch` 在当前仓库旁创建分离工作树，先应用当前差异和指定输入，再依次应用补丁，冲突即停。工作树和证据保留供核对，`inputs.json` 记录补丁顺序、来源和 SHA-256。缺盘时硬链接主工作树的对应盘，要求同一文件系统。组合运行结束后可在该工作树核对 `git diff --binary HEAD` 与 `combined.patch`。
 
@@ -99,18 +170,22 @@ just test la ltp:musl:open10 ltp:glibc:open10
 
 RV 定向运行 `basic_testcode.sh` 时，启动脚本会把 VFAT 检查加入公开测试盘的临时副本，并额外挂载临时 VFAT 盘；原测试盘保持不变。该检查只用于此定向回归，不属于评测 ELF 的启动脚本；本地运行需要 `debugfs`（Dev Container 已提供）。
 
-管道原子性定向回归直接调用 `pipe2`、`write`、`read` 和 `fcntl`，检查并发阻塞短记录、非阻塞空间不足时的 `EAGAIN` 且无部分数据、空间足够时的完整写入、大于 `PIPE_BUF` 时合法的 `EAGAIN` 或经字节核验的短写、读端关闭时的 `EPIPE`，以及一线程阻塞写期间另一线程用 `F_SETPIPE_SZ` 扩容后的恢复写入；还验证占用超出时缩容 `EBUSY`、排空后缩容成功。双写者 barrier 只保证到达启动点，`sched_yield`/`FIONREAD` 记录可见状态但不能证明 writer 已进入内核阻塞态，故不将该 case 当作确定的旧版区分器；稳定红色反馈由非阻塞断言提供。扩容用例也不声称直接观察到 wait-queue 注册。脚本要求快照运行：
+管道原子性和 Unix abstract bind 诊断使用宿主 `xtest probe`：C 源码在容器内静态交叉编译后放入私有 replay 辅助盘，源码归档为证据目录中的 `probe.c`，客体原始输出在 `<arch>.log`。证据摘要校验快照、ELF 直载、`guest_status=[0]`、完整执行及无产物冲突；`--libc both`（或 `all`）分别为 musl、glibc 启动独立 VM 并保留两份证据。
 
 ```sh
 export PATH=/usr/bin:/bin:$PATH MSYS_NO_PATHCONV=1
-just container env MEM=1G SMP=2 SNAPSHOT=y bash scripts/test-pipe-atomicity.sh rv
-just container env HOSTFWD_PORT=15542 MEM=1G SMP=2 SNAPSHOT=y bash scripts/test-pipe-atomicity.sh la
+xtest=tools/xtest/target/debug/xtest
+"$xtest" probe rv tests/probes/pipe-atomicity.c --libc musl
+"$xtest" probe la tests/probes/pipe-atomicity.c --libc musl
+"$xtest" probe rv tests/probes/unix_abstract_bind_regression.c --libc both
+"$xtest" probe la tests/probes/unix_abstract_bind_regression.c --libc both
 ```
 
-测试使用公开盘临时副本；QEMU 直接加载修正加载地址后的 ELF。脚本验证 ELF、无裸内核 `.bin`、`PIPE_ATOMICITY_GUEST_STATUS=0`、`-snapshot`，并按 `run-contest.sh` 的 `printf %q` 规则匹配内核路径。
+管道探针直接调用 `pipe2`、`write`、`read` 和 `fcntl`，检查并发阻塞短记录、非阻塞空间不足时的 `EAGAIN` 且无部分数据、空间足够时的完整写入、大于 `PIPE_BUF` 时合法的 `EAGAIN` 或经字节核验的短写、读端关闭时的 `EPIPE`，以及一线程阻塞写期间另一线程用 `F_SETPIPE_SZ` 扩容后的恢复写入；还验证占用超出时缩容 `EBUSY`、排空后缩容成功。双写者 barrier 只保证到达启动点，`sched_yield`/`FIONREAD` 记录可见状态但不能证明 writer 已进入内核阻塞态，故不将该 case 当作确定的旧版区分器；稳定红色反馈由非阻塞断言提供。扩容用例也不声称直接观察到 wait-queue 注册。Unix abstract bind 探针保留流/数据报最终引用、并发布局、SCM_RIGHTS 压力、`CLONE_FILES` 和 `pidfd_getfd` 等原断言，压力项仍标明精确关闭交错未证明。
 
+`xtest probe` 按仓库内的源码路径识别上述两个内置探针。管道默认 musl、`SMP=2`、`-std=gnu11 -O2 -static -pthread`，核对六项结果及最终通过标记。Unix 默认 `SMP=1`、`-std=c11 -static -O2 -Wall -Wextra -Werror -pthread`，要求两套 libc 均有最终通过标记。任一日志含失败标记、缺少断言或客体状态异常都会使命令失败。每架构的外层时限默认 180 秒，分别由 `PIPE_TEST_TIMEOUT` 和 `UNIX_ABSTRACT_BIND_TIMEOUT` 指定。`--cflag` 可重复以替换默认编译参数，`--input <相对路径>` 可重复以纳入未跟踪源码。
 
-需要并行运行时，使用 `just test-shards`。该命令从测试镜像读取脚本和 LTP 普通文件清单，每个架构只构建一次，再由多个带 `-snapshot` 的 QEMU 实例复用该内核。每个实例只运行一个 libc 的脚本，或同一 libc 下的一批 LTP 文件；批内 LTP 文件按测试脚本顺序执行，批间并行。LA 实例使用不同的宿主机转发端口。默认并发数为 8、每批 32 个 LTP 文件，可传入架构、并发数和可选分片选择器：
+需要并行运行时，使用宿主 `xtest scan/resume`；`just test-shards` 直接调用同一宿主调度。分片从测试镜像读取脚本和 LTP 普通文件清单，每个架构只构建一次，再由多个带 `-snapshot` 的 QEMU 实例复用该内核。每个实例只运行一个 libc 的脚本，或同一 libc 下的一批 LTP 文件；批内 LTP 文件按测试脚本顺序执行，批间并行。LA 实例使用不同的宿主机转发端口。默认并发数为 8、每批 32 个 LTP 文件；`just test-shards` 可传入架构、并发数和可选分片选择器：
 
 ```sh
 just test-shards all 8
@@ -118,7 +193,9 @@ just test-shards rv 4 musl:basic_testcode.sh ltp:musl:open10
 just test-shards la 2 ltp-batch:musl:open10,openat01
 ```
 
-分片结果、串口日志和资源摘要默认保存在 `/tmp/opencode/starryos-shards/`。可通过 `TEST_RESULTS_DIR` 指定其他宿主机目录；`TEST_BATCH_SIZE` 调整 LTP 批大小，`TEST_LTP_TIMEOUT` 和 `TEST_TIMEOUT` 分别调整 LTP 批次和普通脚本的时限，`TEST_MIN_MEM_GIB` 调整宿主可用内存硬下限。默认值分别为每批 32 个 LTP 文件、LTP 批次 5 分钟、普通脚本 30 分钟和 2 GiB。并发参数是活动 VM 上限；调度器按每台 VM 的 `MEM` 配置预留内存，并在硬下限之外只启动当前内存允许的任务，内存回升后继续补充。若实际负载仍使可用内存跌破硬下限，调度器会终止活动任务并记录未运行项。若批次已经输出 `RUN LTP CASE`，调度器会将尚未启动的后缀拆成单项继续排队；已启动但未结束的用例保留在原日志中。若一个用例也未启动，不在同一次运行自动重试，保留原日志以便排查及显式恢复。资源保护或手动中断后，可用原结果文件恢复未完成任务：
+分片结果、串口日志和资源摘要默认保存在 `/tmp/opencode/starryos-shards/`。可通过 `TEST_RESULTS_DIR` 指定其他宿主机目录；`TEST_BATCH_SIZE` 调整 LTP 批大小，`TEST_LTP_TIMEOUT` 和 `TEST_TIMEOUT` 分别调整 LTP 批次和普通脚本的时限，`TEST_MIN_MEM_GIB` 调整宿主可用内存硬下限。默认值分别为每批 32 个 LTP 文件、LTP 批次 5 分钟、普通脚本 30 分钟和 2 GiB。分片时限从容器内实际启动 `run-contest.sh` 前开始计时，不包含容器启动开销。自动、显式和恢复批次还受完整 `starryos.test=` 参数 511 字节限制。`results.csv` 追加 `recovery_of`、`ltp_outcomes`、`ltp_errors`，缺项或标记异常记为 `ltp_mismatch`。
+
+并发参数是活动 VM 上限；调度器按每台 VM 的 `MEM` 配置预留内存，并在硬下限之外只启动当前内存允许的任务，内存回升后继续补充。若实际负载仍使可用内存跌破硬下限，调度器会终止活动任务并记录未运行项。若批次已经输出 `RUN LTP CASE`，调度器会将尚未启动的后缀拆成单项继续排队；已启动但未结束的用例保留在原日志中。若一个用例也未启动，不在同一次运行自动重试，保留原日志以便排查及显式恢复。资源保护或手动中断后，可用原结果文件恢复未完成任务：
 
 ```sh
 TEST_RESUME_FROM=/tmp/opencode/starryos-shards/<run-id>/results.csv just test-shards all 8

@@ -100,7 +100,8 @@ just doctor
 - `scripts/judge-build.sh`：执行隔离、断网的评测构建复核。
 - `scripts/fetch-test-images.sh`、`scripts/vendor.sh`、`scripts/prepare-vendor.sh`：分别下载测试盘、更新依赖源码、恢复 Cargo vendor 校验链接。
 - `sh scripts/test.sh <架构> [过滤器 ...]`：容器内串行构建和执行测试，完整回归和 UDP 回归共用该入口。
-- `python3 -B scripts/regression.py <架构>` 与 `bash scripts/test-shards.sh <架构> <并发数> [选择器...]`：宿主机启动[完整回归与并行分片](../testing/README.md#ltp-验证入口)。
+- `just xtest <子命令...>`（或构建后的 `tools/xtest/target/debug/xtest`）：宿主机统一解析、查询、探针、任务锁和调度入口；`just test-full`、`just test-shards` 分别直接调用 `xtest full` 与 `xtest scan/resume`，对应[回归入口](../testing/README.md#ltp-验证入口)。
+- `scripts/full_run.py`、`scripts/test-shards.py --listing/--build/--finish`、`scripts/run_evidence.py` 与 `scripts/task-lock.sh`：仅保留容器/QEMU 和低层准备职责；旧的宿主 `regression.py`、`test-shards.sh`、probe 包装及 `task_lock.py` 已移除。
 
 `just debug rv|la` 保留原来的低层 GDB/QEMU 调试流程；它加载 Make 子系统生成的调试镜像，不替代 `just run` 的本地交互 shell 或 `just test` 的本地测试启动。该命令会构建 debug 镜像、暂停 QEMU，在同一终端启动 GDB 并连接 `:1234`：
 

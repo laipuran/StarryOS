@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/task-lock.sh"
 
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 image=${1:?usage: scripts/judge-build.sh <contest-image>}
@@ -15,7 +16,8 @@ docker run --rm --pull=never --platform linux/amd64 --network none \
         target_dir="$tmp/target"
         mkdir -p "$source" "$cargo_home"
         tar --exclude="./.*" --exclude="*/.*" \
-            --exclude="./target" --exclude="./runner/target" --exclude="./testdata" \
+            --exclude="./target" --exclude="./runner/target" --exclude="./tools/xtest/target" \
+            --exclude="./testdata" \
             --exclude="./kernel-rv" --exclude="./kernel-la" \
             --exclude="./*.img" --exclude="./*.elf" --exclude="./*.bin" \
             -cf /tmp/starryos-judge-source.tar .

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/task-lock.sh"
 
 arch=${1:?usage: run-contest.sh <rv|la> <kernel-image> <test-image> [snapshot]}
 kernel=${2:?missing kernel image}
@@ -28,11 +29,9 @@ test_selector=${TEST_SHARD:-${TEST_ONLY:-}}
 test_filter=${test_selector#musl:}
 test_filter=${test_filter#glibc:}
 vfat_fixture_dir=
-unix_fixture_dir=
 vfat_disk=
 test_image_for_qemu=$test_image
 qemu_pid=
-guest_status_log=
 
 cleanup_fixtures() {
     local status=$?
@@ -44,9 +43,6 @@ cleanup_fixtures() {
     fi
     if [[ -n "$vfat_fixture_dir" ]]; then
         rm -rf -- "$vfat_fixture_dir"
-    fi
-    if [[ -n "$unix_fixture_dir" ]]; then
-        rm -rf -- "$unix_fixture_dir"
     fi
     exit "$status"
 }
@@ -124,69 +120,6 @@ EOF
         "$vfat_fixture_dir/mount-marker.txt" ::/mount-marker.txt
     echo "Prepared VFAT test disk: $vfat_disk (MBR partition 2)"
 fi
-if [[ "$test_selector" = unix_abstract_bind ]]; then
-    if [[ "${CI_TEST:-n}" = y ]]; then
-        echo "unix_abstract_bind cannot capture guest status with CI_TEST=y" >&2
-        exit 2
-    fi
-    if [[ "$snapshot" != y ]]; then
-        echo "unix_abstract_bind requires SNAPSHOT=y to protect the root disk" >&2
-        exit 2
-    fi
-    if [[ "${RUN_MODE:-}" != test ]]; then
-        echo "unix_abstract_bind is a test-mode regression" >&2
-        exit 2
-    fi
-    if [[ -n "${EXTRA_DISK:-}" ]]; then
-        echo "unix_abstract_bind uses its own temporary fixture disk; unset EXTRA_DISK" >&2
-        exit 2
-    fi
-
-    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-    repo_dir=$(dirname -- "$script_dir")
-    mkdir -p "$repo_dir/target/local-tests"
-    unix_fixture_dir=$(mktemp -d "$repo_dir/target/local-tests/unix-abstract-bind.XXXXXX")
-    trap cleanup_fixtures EXIT
-    trap 'terminate_qemu INT 130' INT
-    trap 'terminate_qemu TERM 143' TERM
-    trap 'terminate_qemu HUP 129' HUP
-
-    for libc in musl glibc; do
-        case "$arch:$libc" in
-            rv:musl) compiler=riscv64-linux-musl-gcc ;;
-            rv:glibc) compiler=riscv64-linux-gnu-gcc ;;
-            la:musl) compiler=loongarch64-linux-musl-gcc ;;
-            la:glibc) compiler=loongarch64-linux-gnu-gcc ;;
-            *) echo "Unsupported unix_abstract_bind architecture/libc: $arch/$libc" >&2; exit 2 ;;
-        esac
-        "$compiler" -std=c11 -static -O2 -Wall -Wextra -Werror -pthread \
-            "$script_dir/unix_abstract_bind_regression.c" \
-            -o "$unix_fixture_dir/unix_abstract_bind_$libc"
-    done
-
-    unix_fixture_disk="$unix_fixture_dir/unix_abstract_bind.img"
-    truncate -s 31M "$unix_fixture_disk"
-    sfdisk "$unix_fixture_disk" <<'EOF'
-label: dos
-unit: sectors
-
-start=2048,size=61440,type=06
-EOF
-    mkfs.vfat -F 16 --offset=2048 -n STARTEST "$unix_fixture_disk" 30720
-    for libc in musl glibc; do
-        mcopy -i "$unix_fixture_disk@@1048576" \
-            "$unix_fixture_dir/unix_abstract_bind_$libc" \
-            "::/unix_abstract_bind_$libc"
-    done
-    if [[ "${UNIX_ABSTRACT_BIND_TEST_FORCE_FAILURE:-0}" = 1 ]]; then
-        printf '%s\n' 'intentional guest failure' >"$unix_fixture_dir/force_guest_failure"
-        mcopy -i "$unix_fixture_disk@@1048576" \
-            "$unix_fixture_dir/force_guest_failure" ::/force_guest_failure
-    fi
-    echo "Prepared temporary abstract socket regression disk: $unix_fixture_disk"
-fi
-
-
 qemu_args=()
 case "$arch" in
     rv)
@@ -198,15 +131,6 @@ case "$arch" in
         if [[ -n "$vfat_disk" ]]; then
             qemu_args+=(
                 -drive "file=$vfat_disk,if=none,format=raw,id=x0"
-                -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
-                -drive "file=$test_image_for_qemu,if=none,format=raw,id=x1"
-                -device virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1
-            )
-            extra_disk_bus=virtio-mmio-bus.2
-            extra_disk_id=x2
-        elif [[ -n "${unix_fixture_dir:-}" ]]; then
-            qemu_args+=(
-                -drive "file=$unix_fixture_disk,if=none,format=raw,id=x0"
                 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
                 -drive "file=$test_image_for_qemu,if=none,format=raw,id=x1"
                 -device virtio-blk-device,drive=x1,bus=virtio-mmio-bus.1
@@ -226,11 +150,7 @@ case "$arch" in
             -device virtio-net-device,netdev=net -netdev user,id=net
             -rtc base=utc
         )
-        if [[ -n "$unix_fixture_dir" ]]; then
-            extra_disk=
-        else
-            extra_disk=${EXTRA_DISK:-disk.img}
-        fi
+        extra_disk=${EXTRA_DISK:-disk.img}
         if [[ -n "$extra_disk" && -f "$extra_disk" ]]; then
             qemu_args+=(
                 -drive "file=$extra_disk,if=none,format=raw,id=$extra_disk_id"
@@ -259,9 +179,6 @@ case "$arch" in
             )
         fi
         extra_disk=${EXTRA_DISK:-disk-la.img}
-        if [[ -n "$unix_fixture_dir" ]]; then
-            extra_disk="$unix_fixture_dir/unix_abstract_bind.img"
-        fi
         if [[ -f "$extra_disk" ]]; then
             qemu_args+=(
                 -drive "file=$extra_disk,if=none,format=raw,id=x1"
@@ -313,17 +230,11 @@ python3 -B scripts/full_run.py "$arch" "$test_image_for_qemu" "$snapshot" "$qemu
 printf 'Launching:'
 printf ' %q' "$qemu" "${qemu_args[@]}"
 printf '\n'
-if [[ -z "$vfat_fixture_dir" && -z "$unix_fixture_dir" ]]; then
+if [[ -z "$vfat_fixture_dir" ]]; then
     exec "$qemu" "${qemu_args[@]}"
 fi
 
-if [[ -n "$unix_fixture_dir" ]]; then
-    guest_status_log="$unix_fixture_dir/qemu.log"
-    timeout --signal=TERM --kill-after=5s 30s "$qemu" "${qemu_args[@]}" \
-        >"$guest_status_log" 2>&1 &
-else
-    "$qemu" "${qemu_args[@]}" &
-fi
+"$qemu" "${qemu_args[@]}" &
 qemu_pid=$!
 if wait "$qemu_pid"; then
     qemu_status=0
@@ -331,20 +242,4 @@ else
     qemu_status=$?
 fi
 qemu_pid=
-if [[ -n "$guest_status_log" ]]; then
-    cat "$guest_status_log"
-    if [[ "$qemu_status" -eq 124 || "$qemu_status" -eq 137 ]]; then
-        echo "unix_abstract_bind QEMU exceeded its 30s time limit" >&2
-        exit 1
-    fi
-    guest_status=$(sed -n 's/.*UNIX_ABSTRACT_BIND_GUEST_STATUS=\([0-9][0-9]*\).*/\1/p' "$guest_status_log" | tail -n 1)
-    if [[ -z "$guest_status" ]]; then
-        echo "Missing abstract socket guest status marker" >&2
-        exit 1
-    fi
-    if [[ "$guest_status" != 0 ]]; then
-        echo "Guest abstract socket regression exited with status $guest_status" >&2
-        exit 1
-    fi
-fi
 exit "$qemu_status"

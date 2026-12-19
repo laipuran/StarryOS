@@ -1,5 +1,6 @@
 """Capture one default guest run and check coverage independently of scoring."""
 
+import hashlib
 import json
 import os
 import re
@@ -11,6 +12,11 @@ import threading
 import time
 from pathlib import Path
 
+
+ROOT = Path(__file__).resolve().parent.parent
+ARCHES = ("rv", "la")
+LIBCS = ("musl", "glibc")
+LTP_DIR = "/ltp/testcases/bin"
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 GROUP = re.compile(r"#### OS COMP TEST GROUP (START|END) ((?:ltp|unixbench)-\w+) ####")
@@ -131,7 +137,7 @@ def coverage(lines, cases, benchmarks):
     }
 
 
-def capture(command, raw, timeline, diagnostics=None):
+def capture(command, raw, timeline, diagnostics=None, env=None):
     launches = []
     started = time.monotonic()
     stop = None
@@ -145,7 +151,7 @@ def capture(command, raw, timeline, diagnostics=None):
         if diagnostics is not None:
             diagnostics.append(message)
 
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env) as proc:
         try:
             for data in proc.stdout:
                 raw.write(data)
@@ -187,13 +193,57 @@ def capture(command, raw, timeline, diagnostics=None):
     return proc.returncode, launches
 
 
+def prepare_probe(out, arch, libc, probe):
+    source = out / probe["file"]
+    if hashlib.sha256(source.read_bytes()).hexdigest() != probe["sha256"]:
+        raise ValueError("archived probe source changed")
+    if source.name == "guest.sh":
+        return []
+    cflags = probe.get("cflags", ["-std=gnu11", "-O2", "-static", "-pthread"])
+    if (
+        not isinstance(cflags, list)
+        or not cflags
+        or any(not isinstance(flag, str) or not flag for flag in cflags)
+    ):
+        raise ValueError("probe cflags must be a non-empty list of strings")
+
+    target = {"rv": "riscv64", "la": "loongarch64"}[arch]
+    abi = {"musl": "musl", "glibc": "gnu"}[libc]
+    compiler = f"{target}-linux-{abi}-gcc"
+    binary = out / "probe"
+    command = [compiler, *cflags, source.name, "-o", binary.name]
+    build = {"arch": arch, "libc": libc, "command": command, "log": "compile.log"}
+    try:
+        build["version"] = subprocess.check_output(
+            [compiler, "--version"], text=True
+        ).strip()
+        with (out / "compile.log").open("wb") as log:
+            result = subprocess.run(
+                command, cwd=out, stdout=log, stderr=subprocess.STDOUT
+            )
+        build["exit"] = result.returncode
+        result.check_returncode()
+        build["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        build["error"] = str(exc)
+        raise
+    finally:
+        (out / "compile.json").write_text(json.dumps(build, indent=2) + "\n")
+
+    (out / "guest.sh").write_text('exec /tmp/runner-disk/probe "$1"\n')
+    return [binary]
+
+
 def prepare_replay(out, arch, replay):
     libc = replay["libc"]
+    script = out / "guest.sh"
+    files = [script]
+    if "probe" in replay:
+        files.extend(prepare_probe(out, arch, libc, replay["probe"]))
     disk = out / "replay.img"
     source = f"target/runner/{arch}/disk.img"
     subprocess.run(["make", source], check=True)
     shutil.copyfile(source, disk)
-    script = out / "guest.sh"
     if replay["cases"]:
         # Each directory contains one case so the runner's sort preserves request order.
         script.write_text(f"""set -e
@@ -209,43 +259,187 @@ for name in {shlex.join(replay["cases"])}; do
 done
 echo '#### OS COMP TEST GROUP END ltp-{libc} ####'
 """)
-    subprocess.run(["mcopy", "-i", f"{disk}@@1048576", script, "::/guest.sh"], check=True)
+    subprocess.run(["mcopy", "-i", f"{disk}@@1048576", *files, "::/"], check=True)
     os.environ.update(EXTRA_DISK=str(disk), TEST_OUTER_TIMEOUT="y")
 
 
-def run_full(arch, revision, container, image, cases):
-    out = Path("/test-results")
+def record_launch(out, args, error):
+    from run_evidence import check_source, first_line, runner_sha256, sha256, write_manifest
+
+    manifest = json.loads((out / "manifest.json").read_text())
+    check_source(manifest, Path.cwd(), out, "after_build")
+    manifest.update(qemu_command=args, launch_check=error or "passed")
+    if not error:
+        elf = args[args.index("-kernel") + 1]
+        disks = [arg[5:].split(",", 1)[0] for arg in args if arg.startswith("file=")]
+        extra = [disk for disk in disks if disk != manifest["image"]]
+        if configured := os.getenv("EXTRA_DISK"):
+            extra = [disk for disk in extra if disk == configured]
+        disk = extra[0] if len(extra) == 1 else None
+        manifest.update(elf=elf, elf_sha256=sha256(elf), extra_disk=disk,
+                        extra_disk_sha256=sha256(disk) if disk else None,
+                        runner_sha256=runner_sha256(disk) if disk else None,
+                        runner_source_sha256=sha256(ROOT / "runner" / "src" / "main.rs"),
+                        qemu_version=first_line(args[0], "--version"))
+        manifest["build_environment"] = {k: os.getenv(k) for k in (
+            "RUN_MODE", "TEST_ONLY", "MEM", "SMP", "MODE", "FEATURES", "APP_FEATURES",
+            "MEMTRACK", "DWARF", "LOG", "LTP_PROFILE", "QEMU_ARGS", "RUSTUP_TOOLCHAIN",
+        )}
+    write_manifest(out, manifest)
+
+
+def finish_manifest(out):
+    from run_evidence import check_source, sha256, write_manifest
+
+    manifest = json.loads((out / "manifest.json").read_text())
+    check_source(manifest, Path.cwd(), out, "end")
+    conflicts = []
+    for key in ("image", "extra_disk", "elf"):
+        if manifest.get(key + "_sha256") and sha256(manifest[key]) != manifest[key + "_sha256"]:
+            conflicts.append(key)
+    manifest["artifact_conflicts"] = conflicts
+    write_manifest(out, manifest)
+    return manifest
+
+
+def contest_profile():
+    return os.environ.get("LTP_PROFILE") == "contest"
+
+
+def contest_manifest_path():
+    return ROOT / "runner" / "contest.txt"
+
+
+def load_contest_cases():
+    path = contest_manifest_path()
+    data = path.read_bytes()
+    if not data or not data.endswith(b"\n") or b"\r" in data:
+        raise ValueError(f"{path}: expected non-empty LF-terminated lines")
+    names = []
+    previous = None
+    for number, raw in enumerate(data[:-1].split(b"\n"), 1):
+        if not raw:
+            raise ValueError(f"{path}:{number}: empty case name")
+        if previous is not None:
+            if raw == previous:
+                raise ValueError(f"{path}:{number}: duplicate case name")
+            if raw < previous:
+                raise ValueError(f"{path}:{number}: not strictly sorted")
+        try:
+            name = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{path}:{number}: invalid UTF-8 case name") from exc
+        names.append(name)
+        previous = raw
+    return names
+
+
+def contest_manifest_sha256():
+    return hashlib.sha256(contest_manifest_path().read_bytes()).hexdigest()
+
+
+def discover_cases(arch):
+    if contest_profile():
+        names = load_contest_cases()
+        return {libc: list(names) for libc in LIBCS}
+    try:
+        from run_evidence import image_files
+    except ImportError:
+        from scripts.run_evidence import image_files
+    image = ROOT / "testdata" / f"sdcard-{arch}.img"
+    return {libc: image_files(image, f"/{libc}{LTP_DIR}") for libc in LIBCS}
+
+
+def run_cli(argv):
+    if len(argv) == 3 and argv[1] == "--plan":
+        arch = argv[2]
+        if arch not in ARCHES:
+            return 2
+        print(json.dumps(discover_cases(arch)), flush=True)
+        return 0
+    if len(argv) == 5 and argv[1] == "--run":
+        _, _, arch, revision, container = argv
+        if arch not in ARCHES:
+            return 2
+        if not os.environ.get("HOSTFWD_PORT"):
+            try:
+                from run_evidence import find_hostfwd_port
+            except ImportError:
+                from scripts.run_evidence import find_hostfwd_port
+            os.environ["HOSTFWD_PORT"] = (
+                str(find_hostfwd_port(set())) if arch == "la" else "5555"
+            )
+        cases = discover_cases(arch)
+        image = Path("testdata") / f"sdcard-{arch}.img"
+        return run_full(arch, revision, container, image, cases)
+    return 2
+
+
+def run_full(arch, revision, container, image, cases, out=Path("/test-results")):
+    from run_evidence import check_source, write_manifest
+
+    out = Path(out)
+    if (out / "manifest.json").exists():
+        raise ValueError("evidence directory already launched")
     timeout = int(os.environ["FULL_TIMEOUT"])
     if timeout <= 0:
         raise ValueError("FULL_TIMEOUT must be positive")
-    command = ["timeout", "-k", "20s", f"{timeout}s", "sh", "scripts/test.sh", arch]
+    profile = "contest" if contest_profile() else "full"
+    command = ["timeout", "-k", "20s", f"{timeout}s"]
+    if (ltp_profile := os.environ.get("LTP_PROFILE")) is not None:
+        command.extend(["env", f"LTP_PROFILE={ltp_profile}"])
+    command.extend(["sh", "scripts/test.sh", arch])
     inputs = json.loads((out / "inputs.json").read_text())
     replay = inputs.get("replay")
     if replay:
         libc, names = replay["libc"], replay["cases"]
         missing = set(names) - set(cases[libc])
-        if missing:
-            raise ValueError(f"Unknown LTP cases: {sorted(missing)}")
         cases = {libc: names} if names else {}
         command.append(f"replay:{libc}")
+    if "planned_expected" in inputs and inputs["planned_expected"] != cases:
+        raise ValueError("execution plan does not match discovered cases")
     manifest = {
+        "run_id": None, "source_tree": None, "image_sha256": None, "container_id": None,
         **inputs,
         "revision": revision, "patch": "combined.patch", "container": container,
         "arch": arch, "image": str(image), "command": command,
-        "environment": {k: os.environ[k] for k in (
-            "MEM", "SMP", "SNAPSHOT", "HOSTFWD_PORT", "RUSTUP_TOOLCHAIN"
+        "mode": "full" if not replay else ("runner" if cases else "guest"),
+        "libcs": [libc] if replay else list(cases),
+        "expected": cases if all(cases.values()) else None,
+        "profile": profile,
+        "contest_manifest_sha256": (
+            contest_manifest_sha256() if profile == "contest" else None
+        ),
+        "timing_exclusive": bool(inputs.get("timing_exclusive", False)),
+        "timeout_seconds": timeout, "elf_sha256": None, "runner_sha256": None,
+        "runner_source_sha256": None, "extra_disk_sha256": None, "qemu_version": None,
+        "launch_check": None,
+        "qemu_command": None, "build_environment": None,
+        "environment": {k: os.environ.get(k) for k in (
+            "MEM", "SMP", "SNAPSHOT", "HOSTFWD_PORT", "RUSTUP_TOOLCHAIN", "LTP_PROFILE"
         )},
     }
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    if replay:
-        prepare_replay(out, arch, replay)
-    benchmarks = {} if replay else {libc: benchmark_names(image, libc) for libc in cases}
-    if not all(cases.values()) or not all(benchmarks.values()):
-        raise ValueError("missing LTP or UnixBench reference data")
+    check_source(manifest, Path.cwd(), out, "before_build")
+    write_manifest(out, manifest)
     log = out / f"{arch}.log"
     stalls = []
-    with log.open("xb") as raw, (out / f"{arch}-timeline.log").open("x") as timeline:
-        status, launches = capture(command, raw, timeline, stalls)
+    try:
+        if replay:
+            if missing:
+                raise ValueError(f"Unknown LTP cases: {sorted(missing)}")
+            prepare_replay(out, arch, replay)
+            check_source(manifest, Path.cwd(), out, "after_runner_build")
+            write_manifest(out, manifest)
+        benchmarks = {} if replay else {libc: benchmark_names(image, libc) for libc in cases}
+        if not all(cases.values()) or not all(benchmarks.values()):
+            raise ValueError("missing LTP or UnixBench reference data")
+        with log.open("xb") as raw, (out / f"{arch}-timeline.log").open("x") as timeline:
+            env = dict(os.environ, FULL_RUN_EVIDENCE=str(out))
+            if (ltp_profile := os.environ.get("LTP_PROFILE")) is not None:
+                env["LTP_PROFILE"] = ltp_profile
+            status, launches = capture(command, raw, timeline, stalls, env)
+    finally:
+        manifest = finish_manifest(out)
     with log.open(errors="replace") as stream:
         summary = coverage(stream, cases, benchmarks)
     if replay:
@@ -257,14 +451,21 @@ def run_full(arch, revision, container, image, cases):
             summary["errors"].append(f"unexpected guest status: {statuses}")
     summary["host_exit"] = status
     summary["stalls"] = stalls
-    summary["mode"] = "full" if not replay else ("runner" if cases else "guest")
+    summary["mode"] = manifest["mode"]
+    if manifest.get("source_conflict"):
+        summary["errors"].append("source conflict")
+    if manifest["artifact_conflicts"]:
+        summary["errors"].append(f"artifact conflict: {manifest['artifact_conflicts']}")
     if status == 124:
         summary["errors"].append("host timeout")
     if len(launches) != 1:
         summary["errors"].append(f"expected one QEMU launch, found {len(launches)}")
     else:
         try:
-            error = check_launch(shlex.split(launches[0])[1:], arch, image)
+            args = shlex.split(launches[0])[1:]
+            error = check_launch(args, arch, image)
+            if not error and args != manifest["qemu_command"]:
+                error = "launch differs from preflight"
         except (ValueError, OSError, subprocess.CalledProcessError) as exc:
             error = f"cannot verify kernel: {exc}"
         if error:
@@ -278,5 +479,10 @@ def run_full(arch, revision, container, image, cases):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("--plan", "--run"):
+        raise SystemExit(run_cli(sys.argv))
     arch, image, snapshot, *args = sys.argv[1:]
-    sys.exit(check_launch(args, arch, image, snapshot == "y"))
+    error = check_launch(args, arch, image, snapshot == "y")
+    if out := os.getenv("FULL_RUN_EVIDENCE"):
+        record_launch(Path(out), args, error)
+    sys.exit(error)
