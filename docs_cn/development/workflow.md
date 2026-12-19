@@ -11,6 +11,7 @@
 | `just doctor` | 只读检查工具链、target、交叉编译器、QEMU 与构建工具，不自动安装。 |
 | `just build` | 编译双架构 release ELF；可用 `just build rv debug` 选择架构和模式。 |
 | `just check` | 检查两个 Rust 工作区的格式、vendor、Python 回归工具单元测试、双架构内核 Clippy 和 Runner 构建。 |
+| `just check-xtest` | 宿主机使用 stable 和本地 Cargo 缓存离线运行 xtest 测试及全目标 Clippy，警告视为错误。 |
 | `just fmt` | 格式化根工作区和独立的 `runner/`。 |
 | `just clean` | 清理构建产物，不删除测试盘。 |
 | `just vendor` | 按锁文件更新本地依赖源码；需要联网。 |
@@ -72,6 +73,8 @@ just judge-build
 ```
 
 `just container` 使用已构建的 `starryos-dev:20260510`，不会自动拉取镜像。`just judge-build` 则在原始固定比赛镜像中断网构建，过滤隐藏文件、测试盘和构建缓存，并在容器临时目录检查两个 ELF 的架构；它不覆盖工作区产物。
+
+固定镜像只提供内核工具链。执行 `just container just check` 或 `just container bash scripts/check.sh` 时，宿主机先比较工作树与 `HEAD`、`origin/oskernel-2026` 的共同祖先。`tools/xtest/` 有差异、存在未忽略的新文件或无法确定基线时，自动执行 `just check-xtest`，通过后再启动容器。检查前先更新远端跟踪分支。直接在容器内执行 `just check` 只覆盖容器部分。
 
 ### 自定义环境
 

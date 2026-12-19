@@ -309,7 +309,9 @@ pub fn parse_classified(
         } else if let Some(c) = assertion {
             let source = c[1].rsplit('/').next().unwrap();
             let owner = source.strip_suffix(".c").unwrap_or(source);
-            let same_case = owner == a.name || a.name.strip_suffix("_64") == Some(owner);
+            let same_case = owner == a.name
+                || a.name.strip_suffix("_64") == Some(owner)
+                || a.name.strip_suffix("_16") == Some(owner);
             if a.exit.is_some() {
                 conflict(
                     a,
@@ -448,6 +450,21 @@ mod tests {
         );
         assert_eq!(a[1].count("TPASS"), 0);
         assert!(a.iter().all(|a| a.outcome() == "conflict"));
+    }
+
+    #[test]
+    fn getegid_16_uses_the_current_case_for_shared_source_assertions() {
+        let (a, errors) = runner(
+            "RUN LTP CASE getegid01\ngetegid01.c:41: TPASS: ok\nFAIL LTP CASE getegid01 : 0\n\
+             RUN LTP CASE getegid01_16\ngetegid01.c:41: TPASS: ok\nFAIL LTP CASE getegid01_16 : 0\n",
+            &["getegid01", "getegid01_16"],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(a.len(), 2);
+        assert!(
+            a.iter()
+                .all(|a| a.count("TPASS") == 1 && a.outcome() == "passing")
+        );
     }
 
     #[test]

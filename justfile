@@ -43,6 +43,11 @@ fmt:
 check:
     bash scripts/check.sh
 
+# Host: test and lint the standalone xtest workspace offline.
+check-xtest:
+    cargo +stable test --manifest-path tools/xtest/Cargo.toml --locked --offline
+    cargo +stable clippy --manifest-path tools/xtest/Cargo.toml --locked --offline --all-targets -- -D warnings
+
 [private]
 fmt-check:
     bash scripts/check.sh --fmt-only

@@ -4,6 +4,15 @@ cd "$(dirname "$0")/.."
 image=starryos-dev:20260510
 if [[ ${1:-} == --print-image ]]; then echo "$image"; exit; fi
 if [[ $# == 0 ]]; then set -- bash; fi
+# xtest uses the host stable toolchain, which the pinned image does not ship.
+if [[ $# == 2 && ( "$1 $2" == "just check" || "$1 $2" == "bash scripts/check.sh" ) ]]; then
+    if ! base=$(git merge-base HEAD origin/oskernel-2026) ||
+        ! git diff --quiet "$base" -- tools/xtest ||
+        ! untracked=$(git ls-files --others --exclude-standard -- tools/xtest) ||
+        [[ -n $untracked ]]; then
+        just check-xtest
+    fi
+fi
 name="starryos-dev-$$-$RANDOM"
 parent_pid=$PPID
 if [[ ${XTEST_CONTAINER_PARENT_PID:-} =~ ^[0-9]+$ ]]; then
