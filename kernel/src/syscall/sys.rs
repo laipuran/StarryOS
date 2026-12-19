@@ -2,7 +2,7 @@ use alloc::vec;
 use core::{ffi::c_char, mem::MaybeUninit};
 
 use axconfig::ARCH;
-use axerrno::{AxError, AxResult};
+use axerrno::{AxError, AxResult, LinuxError};
 use axfs::FS_CONTEXT;
 use axtask::current;
 use linux_raw_sys::{
@@ -60,8 +60,9 @@ pub fn sys_setuid(uid: u32) -> AxResult<isize> {
     } else if [credentials.real_uid, credentials.saved_uid].contains(&uid) {
         credentials.effective_uid = uid;
     } else {
-        return Err(AxError::from(axerrno::LinuxError::EPERM));
+        return Err(AxError::from(LinuxError::EPERM));
     }
+    credentials.fsuid = credentials.effective_uid;
     data.set_credentials(credentials);
     Ok(0)
 }
@@ -81,10 +82,47 @@ pub fn sys_setgid(gid: u32) -> AxResult<isize> {
     } else if [credentials.real_gid, credentials.saved_gid].contains(&gid) {
         credentials.effective_gid = gid;
     } else {
-        return Err(AxError::from(axerrno::LinuxError::EPERM));
+        return Err(AxError::from(LinuxError::EPERM));
     }
+    credentials.fsgid = credentials.effective_gid;
     data.set_credentials(credentials);
     Ok(0)
+}
+
+pub fn sys_setfsuid(uid: u32) -> AxResult<isize> {
+    debug!("sys_setfsuid <= uid: {uid}");
+    let data = current().as_thread().proc_data.clone();
+    let mut credentials = data.credentials();
+    let old_fsuid = credentials.fsuid;
+    if uid != u32::MAX
+        && (credentials.effective_uid == 0
+            || uid == credentials.real_uid
+            || uid == credentials.effective_uid
+            || uid == credentials.saved_uid
+            || uid == old_fsuid)
+    {
+        credentials.fsuid = uid;
+        data.set_credentials(credentials);
+    }
+    Ok(old_fsuid as isize)
+}
+
+pub fn sys_setfsgid(gid: u32) -> AxResult<isize> {
+    debug!("sys_setfsgid <= gid: {gid}");
+    let data = current().as_thread().proc_data.clone();
+    let mut credentials = data.credentials();
+    let old_fsgid = credentials.fsgid;
+    if gid != u32::MAX
+        && (credentials.effective_uid == 0
+            || gid == credentials.real_gid
+            || gid == credentials.effective_gid
+            || gid == credentials.saved_gid
+            || gid == old_fsgid)
+    {
+        credentials.fsgid = gid;
+        data.set_credentials(credentials);
+    }
+    Ok(old_fsgid as isize)
 }
 
 pub fn sys_getgroups(size: i32, list: *mut u32) -> AxResult<isize> {
@@ -157,8 +195,36 @@ pub fn sys_sysinfo(info: *mut sysinfo) -> AxResult<isize> {
     Ok(0)
 }
 
-pub fn sys_syslog(_type: i32, _buf: *mut c_char, _len: usize) -> AxResult<isize> {
-    Ok(0)
+pub fn sys_syslog(kind: i32, buf: *mut c_char, len: isize) -> AxResult<isize> {
+    const SYSLOG_ACTION_READ_ALL: i32 = 3;
+    const SYSLOG_ACTION_SIZE_BUFFER: i32 = 10;
+
+    let unrestricted = kind == SYSLOG_ACTION_READ_ALL || kind == SYSLOG_ACTION_SIZE_BUFFER;
+    if !unrestricted && current().as_thread().proc_data.credentials().effective_uid != 0 {
+        return Err(AxError::from(LinuxError::EPERM));
+    }
+
+    match kind {
+        // CLOSE, OPEN, CLEAR, CONSOLE_OFF, CONSOLE_ON
+        0 | 1 | 5 | 6 | 7 => Ok(0),
+        // READ, READ_ALL, READ_CLEAR (empty log)
+        2..=4 => {
+            if buf.is_null() || len < 0 {
+                return Err(AxError::InvalidInput);
+            }
+            Ok(0)
+        }
+        // CONSOLE_LEVEL
+        8 => {
+            if !(1..=8).contains(&len) {
+                return Err(AxError::InvalidInput);
+            }
+            Ok(0)
+        }
+        // SIZE_UNREAD, SIZE_BUFFER
+        9 | 10 => Ok(0),
+        _ => Err(AxError::InvalidInput),
+    }
 }
 
 bitflags::bitflags! {
