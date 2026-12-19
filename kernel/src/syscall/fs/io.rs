@@ -57,7 +57,7 @@ pub(crate) fn should_fallback_to_qemu() -> bool {
     current().name().starts_with("qemu-")
 }
 
-fn add_dummy_fd(sysno: Sysno, cloexec: bool, non_blocking: bool) -> AxResult<isize> {
+pub(super) fn add_dummy_fd(sysno: Sysno, cloexec: bool, non_blocking: bool) -> AxResult<isize> {
     if should_fallback_to_qemu() {
         // We need to be honest to qemu, since it can automatically fallback to
         // other strategies.
