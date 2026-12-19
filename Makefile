@@ -1,3 +1,14 @@
+# Enter once for the entire goal list, including parallel prerequisites.
+ifndef XTEST_MAKE_ENTRY
+.DEFAULT_GOAL := all
+task_goals := $(or $(MAKECMDGOALS),all)
+.PHONY: $(task_goals) xtest-locked
+$(task_goals): xtest-locked
+xtest-locked:
+	@XTEST_MAKE_ENTRY=1 python3 -B scripts/task_lock.py $(MAKE) --no-print-directory $(task_goals)
+else
+unexport XTEST_MAKE_ENTRY
+
 # Build Options
 export ARCH := riscv64
 export LOG := warn
@@ -158,3 +169,4 @@ vf2:
 	$(MAKE) ARCH=riscv64 APP_FEATURES=vf2 MYPLAT=axplat-riscv64-visionfive2 BUS=mmio build
 
 .PHONY: build run justrun debug disasm clean
+endif

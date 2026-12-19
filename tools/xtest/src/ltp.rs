@@ -1,0 +1,399 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::LazyLock,
+};
+
+use regex::Regex;
+
+use crate::model::Attempt;
+
+static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+static GROUP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^#### OS COMP TEST GROUP (START|END) (\S+) ####$").unwrap());
+static FILTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^#### Running filtered LTP case /(musl|glibc)/([^/\s]+) ####$").unwrap()
+});
+static RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^RUN LTP CASE ([^/\s]+)$").unwrap());
+static STATUS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(FAIL|END) LTP CASE (\S+) : ([0-9]{1,3})$").unwrap());
+static TIMEOUT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"TIMEOUT LTP CASE (\S+): deadline observed(; exit may have raced)?$").unwrap()
+});
+static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([^\s:]+)(?::[0-9]+:\s+|\s+[0-9]+\s+)(TPASS|TFAIL|TBROK|TCONF|TWARN)\s*:")
+        .unwrap()
+});
+
+fn conflict(attempt: &mut Attempt, errors: &mut Vec<String>, message: String) {
+    attempt.cleaned = attempt.cleaned.filter(|ok| !ok);
+    attempt.errors.push(message.clone());
+    errors.push(message);
+}
+
+fn advanced(attempt: &mut Attempt, mode: &str) {
+    if matches!(mode, "runner" | "full")
+        && attempt.exit.is_some()
+        && attempt.errors.is_empty()
+        && attempt.cleaned.is_none()
+    {
+        attempt.cleaned = Some(true);
+    }
+}
+
+pub fn parse(
+    raw: &[u8],
+    arch: &str,
+    log: &str,
+    expected: &BTreeMap<String, Vec<String>>,
+    mode: &str,
+) -> (Vec<Attempt>, Vec<String>) {
+    let mut attempts: Vec<Attempt> = Vec::new();
+    let mut errors = Vec::new();
+    let mut slots = BTreeMap::<_, VecDeque<usize>>::new();
+    for (libc, names) in expected {
+        for (i, name) in names.iter().enumerate() {
+            slots
+                .entry((libc.clone(), name.clone()))
+                .or_default()
+                .push_back(i + 1);
+        }
+    }
+    let text = String::from_utf8_lossy(raw);
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut seen = BTreeSet::new();
+    let mut started = BTreeMap::<String, usize>::new();
+    let mut group = None::<String>;
+    let mut filtered = None::<String>;
+    let mut current = None::<usize>;
+    let mut full_tail = None::<usize>;
+    let mut bad_group = false;
+    let mut summary = false;
+    for (i, raw_line) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let clean = ANSI.replace_all(raw_line, "");
+        let line = clean.trim();
+        let issue = |reason: &str| format!("{log}:{line_no}: {reason}: {line}");
+        if let Some(c) = GROUP.captures(line) {
+            started.clear();
+            let start = &c[1] == "START";
+            let libc = c[2]
+                .strip_prefix("ltp-")
+                .filter(|s| matches!(*s, "musl" | "glibc"));
+            if start && let Some(index) = full_tail.take() {
+                advanced(&mut attempts[index], mode);
+            }
+            if let Some(active) = group.take() {
+                let matched = !start && libc == Some(&active);
+                if !matched {
+                    errors.push(issue("missing or mismatched group end"));
+                }
+                if let Some(index) = current.take() {
+                    let a = &mut attempts[index];
+                    if !matched {
+                        conflict(a, &mut errors, issue("interrupted group"));
+                    } else if mode == "runner" {
+                        advanced(a, mode);
+                    } else if mode == "full" {
+                        full_tail = Some(index);
+                    }
+                }
+            } else if !start && libc.is_some() {
+                errors.push(issue("unmatched group end"));
+            }
+            filtered = None;
+            if start && let Some(libc) = libc {
+                bad_group = !seen.insert(libc.to_owned())
+                    || (mode == "full" && libc == "musl" && seen.contains("glibc"));
+                if bad_group {
+                    errors.push(issue("repeated or out-of-order group"));
+                }
+                group = Some(libc.to_owned());
+            }
+            continue;
+        }
+        if mode == "shards"
+            && let Some(c) = FILTER.captures(line)
+        {
+            started.clear();
+            if group.is_some() {
+                errors.push(issue("interrupted shard"));
+            }
+            group = Some(c[1].to_owned());
+            filtered = Some(c[2].to_owned());
+            current = None;
+            bad_group = false;
+            continue;
+        }
+        if line.starts_with("LTP runner stopped") || line.starts_with("panicked at ") {
+            errors.push(issue("execution stopped"));
+            full_tail = None;
+            current = None;
+            group = None;
+            continue;
+        }
+        if line.starts_with("LTP runner:") {
+            errors.push(issue("runner error"));
+            if let Some(index) = current {
+                attempts[index].cleaned = Some(false);
+            }
+            continue;
+        }
+        if let Some(c) = RUN.captures(line) {
+            let Some(libc) = group.as_deref() else {
+                errors.push(issue("start outside LTP group"));
+                continue;
+            };
+            let name = &c[1];
+            let count = counts.entry(libc.to_owned()).or_default();
+            *count += 1;
+            let slot = slots
+                .get_mut(&(libc.to_owned(), name.to_owned()))
+                .and_then(VecDeque::pop_front);
+            let mut a = Attempt {
+                arch: arch.into(),
+                libc: libc.into(),
+                name: name.into(),
+                log: log.into(),
+                ordinal: slot.unwrap_or_else(|| expected.get(libc).map_or(0, Vec::len) + *count),
+                start: Some(line_no),
+                ..Default::default()
+            };
+            if let Some(index) = current {
+                let prev = &mut attempts[index];
+                if prev.exit.is_none() {
+                    conflict(prev, &mut errors, issue("overlapping start"));
+                    conflict(&mut a, &mut errors, issue("ambiguous assertion owner"));
+                } else {
+                    advanced(prev, mode);
+                }
+            }
+            if bad_group
+                || (!expected.is_empty() && slot != Some(*count))
+                || filtered.as_deref().is_some_and(|n| n != name)
+            {
+                conflict(&mut a, &mut errors, issue("unexpected start or order"));
+            }
+            current = Some(attempts.len());
+            started.insert(name.to_owned(), attempts.len());
+            attempts.push(a);
+            summary = false;
+            continue;
+        }
+        let marker = ["RUN", "FAIL", "END", "TIMEOUT"].iter().any(|action| {
+            line.strip_prefix(action)
+                .is_some_and(|rest| rest.starts_with(" LTP CASE "))
+        });
+        let timeout = TIMEOUT.captures(line);
+        let assertion = ASSERTION.captures(line);
+        let Some(index) = current else {
+            if marker || timeout.is_some() || (assertion.is_some() && group.is_some()) {
+                errors.push(issue("unmatched LTP output"));
+            }
+            continue;
+        };
+        let a = &mut attempts[index];
+        if let Some(c) = STATUS.captures(line) {
+            let action = if mode == "shards" { "END" } else { "FAIL" };
+            if &c[1] == action
+                && c[2] == a.name
+                && a.exit.is_none()
+                && let Ok(code) = c[3].parse::<u8>()
+            {
+                a.exit = Some(code.into());
+                a.end = Some(line_no);
+                if filtered.take().is_some() {
+                    group = None;
+                    current = None;
+                }
+            } else {
+                if let Some(&owner) = started.get(&c[2])
+                    && owner != index
+                {
+                    conflict(&mut attempts[owner], &mut errors, issue("late status"));
+                }
+                conflict(
+                    &mut attempts[index],
+                    &mut errors,
+                    issue("duplicate or invalid status"),
+                );
+            }
+        } else if let Some(c) = timeout {
+            if mode == "shards" || c[1] != a.name || a.exit.is_some() || a.timeout {
+                conflict(a, &mut errors, issue("unmatched or repeated timeout"));
+            } else {
+                a.timeout = true;
+                errors.push(issue("deadline"));
+            }
+        } else if marker {
+            conflict(a, &mut errors, issue("malformed marker"));
+        } else if line == "Summary:" {
+            summary = true;
+        } else if let Some(c) = assertion {
+            let source = c[1].rsplit('/').next().unwrap();
+            let owner = source.strip_suffix(".c").unwrap_or(source);
+            if a.exit.is_some() {
+                conflict(a, &mut errors, issue("assertion after status"));
+            } else if let Some(&previous) = started.get(owner)
+                && previous != index
+            {
+                conflict(a, &mut errors, issue("ambiguous assertion owner"));
+                conflict(
+                    &mut attempts[previous],
+                    &mut errors,
+                    issue("possible late assertion"),
+                );
+            } else if summary {
+                conflict(a, &mut errors, issue("assertion after summary"));
+            } else if a.errors.is_empty() {
+                a.assertions.entry(c[2].into()).or_default().push(line_no);
+            } else {
+                errors.push(issue("unattributed assertion"));
+            }
+        }
+    }
+    if let Some(libc) = group {
+        errors.push(format!("{log}: missing end of ltp-{libc}"));
+    }
+    for a in &attempts {
+        if a.exit.is_none() {
+            errors.push(format!(
+                "{log}:{}: missing status for {}",
+                a.start.unwrap(),
+                a.name
+            ));
+        }
+    }
+    for ((libc, name), positions) in slots {
+        for ordinal in positions {
+            attempts.push(Attempt {
+                arch: arch.into(),
+                libc: libc.clone(),
+                name: name.clone(),
+                log: log.into(),
+                ordinal,
+                ..Default::default()
+            });
+        }
+    }
+    attempts.sort_by_key(|a| (a.libc == "glibc", a.ordinal));
+    (attempts, errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runner(body: &str, names: &[&str]) -> (Vec<Attempt>, Vec<String>) {
+        let log = format!(
+            "#### OS COMP TEST GROUP START ltp-musl ####\r\n{body}#### OS COMP TEST GROUP END \
+             ltp-musl ####\r\n"
+        );
+        let expected =
+            BTreeMap::from([("musl".into(), names.iter().map(|s| s.to_string()).collect())]);
+        parse(log.as_bytes(), "rv", "rv.log", &expected, "runner")
+    }
+
+    #[test]
+    fn assertions_are_records_not_keywords() {
+        let (a, errors) = runner(
+            "RUN LTP CASE Wait_64.sh\r\nwaitpid01.c:85: \x1b[1;33mTCONF: \x1b[0mskipping\r\nWait \
+             1  TPASS  : message mentions TFAIL: and TPASS\r\nplain text TBROK: \
+             message\r\nwaitpid01.c:85: TCONF: skipping\r\nSummary:\r\nTPASS: 1\r\nFAIL LTP CASE \
+             Wait_64.sh : 0\r\n",
+            &["Wait_64.sh"],
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(a[0].assertions["TCONF"], [3, 6]);
+        assert_eq!(a[0].assertions["TPASS"], [4]);
+        assert_eq!(a[0].assertions.len(), 2);
+        assert_eq!((a[0].start, a[0].end), (Some(2), Some(9)));
+        assert_eq!(a[0].outcome(), "partial_skip");
+    }
+
+    #[test]
+    fn repeats_deadline_and_unstarted_suffix() {
+        let (a, _) = runner(
+            "RUN LTP CASE x\nTIMEOUT LTP CASE x: deadline observed; exit may have raced\nFAIL LTP \
+             CASE x : 0\nRUN LTP CASE x\nFAIL LTP CASE x : 0\nRUN LTP CASE y\nLTP runner: y: \
+             leader not reaped\n",
+            &["x", "x", "y", "x"],
+        );
+        assert_eq!(
+            a.iter().map(Attempt::outcome).collect::<Vec<_>>(),
+            ["timeout", "no_assertions", "incomplete", "not_run"]
+        );
+        assert_eq!(a[2].cleaned, Some(false));
+        assert_eq!(a[3].ordinal, 4);
+    }
+
+    #[test]
+    fn ambiguous_boundaries_block_passing() {
+        for body in [
+            "RUN LTP CASE y\nRUN LTP CASE x\nx.c:1: TPASS: ok\nFAIL LTP CASE x : 0\n",
+            "RUN LTP CASE x\nx.c:1: TPASS: ok\nFAIL LTP CASE x : 0\nFAIL LTP CASE x : 0\n",
+            "RUN LTP CASE x\nx.c:1: TPASS: ok\nFAIL LTP CASE y : 0\n",
+            "RUN LTP CASE y\nFAIL LTP CASE y : 0\nRUN LTP CASE x\nx.c:1: TPASS: ok\nFAIL LTP CASE \
+             x : 0\n",
+        ] {
+            let (a, errors) = runner(body, &["x", "y"]);
+            assert!(!errors.is_empty());
+            assert_eq!(a[0].outcome(), "conflict");
+        }
+    }
+
+    #[test]
+    fn late_output_is_not_evidence_for_next_case() {
+        let (a, _) = runner(
+            "RUN LTP CASE x\nx.c:9: TPASS: ok\nFAIL LTP CASE x : 0\nRUN LTP CASE y\nx.c:10: \
+             TPASS: late\nFAIL LTP CASE y : 0\n",
+            &["x", "y"],
+        );
+        assert_eq!(a[1].count("TPASS"), 0);
+        assert!(a.iter().all(|a| a.outcome() == "conflict"));
+    }
+
+    #[test]
+    fn full_end_alone_does_not_prove_cleanup() {
+        let log = b"#### OS COMP TEST GROUP START ltp-musl ####\nRUN LTP CASE x\nx.c:1: TPASS: ok\nFAIL LTP CASE x : 0\n#### OS COMP TEST GROUP END ltp-musl ####\n";
+        let (a, _) = parse(log, "rv", "rv.log", &BTreeMap::new(), "full");
+        assert_eq!(a[0].outcome(), "cleanup_unknown");
+    }
+
+    #[test]
+    fn shard_forms_have_no_runner_cleanup() {
+        for log in [
+            "#### Running filtered LTP case /glibc/y ####\nRUN LTP CASE y\ny.c:3: TPASS: ok\nEND \
+             LTP CASE y : 0\n",
+            "#### OS COMP TEST GROUP START ltp-glibc ####\nRUN LTP CASE y\ny.c:3: TPASS: ok\nEND \
+             LTP CASE y : 0\n#### OS COMP TEST GROUP END ltp-glibc ####\n",
+        ] {
+            let (a, errors) = parse(log.as_bytes(), "la", "la.log", &BTreeMap::new(), "shards");
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(a[0].libc, "glibc");
+            assert_eq!(a[0].outcome(), "cleanup_unknown");
+        }
+    }
+
+    #[test]
+    fn interrupted_full_keeps_both_libcs_and_unfinished_attempt() {
+        let expected = BTreeMap::from([
+            (
+                "musl".into(),
+                vec!["a".into(), "shm_test".into(), "z".into()],
+            ),
+            ("glibc".into(), vec!["a".into()]),
+        ]);
+        let log = b"#### OS COMP TEST GROUP START ltp-musl ####\n\
+                    RUN LTP CASE a\na.c:9: TPASS: ok\nFAIL LTP CASE a : 0\n\
+                    RUN LTP CASE shm_test\nContinue? (y/n) TIMEOUT LTP CASE shm_test: deadline observed\n\
+                    panicked at src/main.rs:9\n";
+        let (a, errors) = parse(log, "rv", "rv.log", &expected, "full");
+        assert_eq!(
+            a.iter().map(Attempt::outcome).collect::<Vec<_>>(),
+            ["passing", "incomplete", "not_run", "not_run"]
+        );
+        assert!(a[1].timeout);
+        assert_eq!(a[3].libc, "glibc");
+        assert!(errors.iter().any(|e| e.contains("rv.log:7:")));
+    }
+}

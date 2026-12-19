@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+. "$(dirname "$0")/task-lock.sh"
 
 case "$1" in
     rv) target=riscv64gc-unknown-linux-musl; cc=riscv64-linux-musl-cc ;;

@@ -26,6 +26,9 @@ interrupt() {
 trap 'interrupt 143' TERM
 trap 'interrupt 130' INT
 trap 'interrupt 129' HUP
+if [[ -n ${XTEST_TASK:-} ]]; then
+    set -- python3 -B scripts/task_lock.py "$@"
+fi
 set -- "$image" "$@"
 if [[ -t 0 && -t 1 ]]; then set -- -it "$@"; fi
 mounts=()
@@ -33,7 +36,7 @@ if [[ -n ${CONTAINER_TEST_RESULTS_DIR:-} ]]; then
     mounts+=(--mount "type=bind,source=$CONTAINER_TEST_RESULTS_DIR,target=/test-results")
 fi
 docker run --name "$name" --rm --pull=never --platform linux/amd64 \
-    --network=host "${mounts[@]}" --env PWD=/workspace/starryos \
+    --network=host "${mounts[@]}" --env PWD=/workspace/starryos --env XTEST_TASK \
     --mount "type=bind,source=$PWD,target=/workspace/starryos" \
     --workdir /workspace/starryos "$@" <&0 &
 docker_pid=$!

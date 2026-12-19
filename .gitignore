@@ -6,6 +6,7 @@
 **/target/
 !/vendor/cc-*/src/target/
 /.axconfig.*
+/.axconfig-*.toml
 *.img
 /kernel-rv
 /kernel-la
@@ -15,3 +16,5 @@
 /mnt
 *.swp
 *.swo
+__pycache__/
+*.py[cod]

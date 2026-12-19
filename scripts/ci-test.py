@@ -8,6 +8,10 @@ import subprocess
 import sys
 import threading
 
+from task_lock import lock_task
+
+lock_task()
+
 parser = argparse.ArgumentParser()
 parser.add_argument("arch")
 

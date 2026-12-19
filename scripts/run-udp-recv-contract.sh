@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+. "$(dirname "$0")/task-lock.sh"
 
 arch=${1:?usage: run-udp-recv-contract.sh <la|rv> <musl|glibc>}
 libc=${2:?usage: run-udp-recv-contract.sh <la|rv> <musl|glibc>}
