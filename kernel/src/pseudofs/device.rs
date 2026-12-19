@@ -36,6 +36,11 @@ pub trait DeviceOps: Send + Sync {
         Err(VfsError::NotATty)
     }
 
+    /// Returns the byte size of the device, or zero when it has no size.
+    fn size(&self) -> VfsResult<u64> {
+        Ok(0)
+    }
+
     /// Casts the device operations to a dynamic type.
     fn as_any(&self) -> &dyn Any;
 
@@ -109,7 +114,7 @@ impl NodeOps for Device {
     }
 
     fn len(&self) -> VfsResult<u64> {
-        Ok(0)
+        self.ops.size()
     }
 
     fn flags(&self) -> NodeFlags {

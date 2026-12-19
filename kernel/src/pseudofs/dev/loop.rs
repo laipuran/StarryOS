@@ -80,6 +80,10 @@ impl DeviceOps for LoopDevice {
             .write_at(buf, offset)
     }
 
+    fn size(&self) -> VfsResult<u64> {
+        self.clone_file()?.location().len()
+    }
+
     fn ioctl(&self, cmd: u32, arg: usize) -> VfsResult<usize> {
         match cmd {
             LOOP_SET_FD => {
