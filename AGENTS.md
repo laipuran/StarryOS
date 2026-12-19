@@ -6,11 +6,11 @@
 - `docs_cn/testing/local-test-results.md` 只记录本地集成评测结果。参照 `contest-results.md`，仅用表格列出评测信息、结果汇总和按架构、libc 区分的样例明细。禁止写入定向回归、单项复测、临时实验、诊断与修复过程或逐次运行历史；不得用定向结果补齐或覆盖集成结果。
 - 本地验证按实际用例结果区分通过、失败、未运行和未完成，标明未验证范围。退出码和组结束标记不足以判定通过。
 - `docs_cn/testing/results.md` 只留仍影响开发的问题：结论、关键证据、复现条件、影响、下一步和未验证范围。验证修复后移除对应问题及失效线索。
-- 工单统一在 [laipuran/StarryOS Issues](https://github.com/laipuran/StarryOS/issues) 跟踪，调查结论、修复进度和定向验证证据写入对应 Issue 的评论。`.tickets/` 仅作历史归档。PR 正文汇总本次变更的验证结果及未验证范围。派发诊断、交接任务或保存原始日志时按[回归证据与交接](docs_cn/testing/README.md#回归证据与交接)执行。
+- 工单统一在 [laipuran/StarryOS Issues](https://github.com/laipuran/StarryOS/issues) 跟踪。评论只写影响协作者判断或行动的新结论、修复与验证证据、需要协作解除的项目阻塞。个人环境、工具配置、派工和临时执行问题只在对话中处理。`.tickets/` 仅作历史归档。PR 正文汇总本次变更的验证结果及未验证范围。派发诊断、交接任务或保存原始日志时按[回归证据与交接](docs_cn/testing/README.md#回归证据与交接)执行。
 
 ## GitHub Issue 状态
 
-用 Assignees 表示负责人，Labels 标注优先级和方向，GitHub 原生 Status 表示整票进度。认领不等于开工。阶段变化时同步 Status 并回读确认；阻塞时保留当前阶段，在评论中说明原因和解除条件。
+用 Assignees 表示负责人，Labels 标注优先级和方向，GitHub 原生 Status 表示整票进度。认领不等于开工，两者仅更新相应字段。阶段变化时同步 Status 并回读确认；阻塞时保留当前阶段。
 
 - `Draft`：信息待补。需求已确认但尚未安排时用 `Backlog`；目标和验收条件明确、待实施时用 `Todo`。
 - `In progress`：已开始调查、复现或修复。部分修复用 `Refs #编号` 关联 PR，合入后仍有工作则保持此状态并列出剩余项。
