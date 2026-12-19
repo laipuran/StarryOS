@@ -21,7 +21,7 @@ use starry_vm::{VmMutPtr, VmPtr};
 use self::terminal::{
     Terminal, WindowSize,
     ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite},
-    termios::{Termios, Termios2},
+    termios::{Termio, Termios, Termios2},
 };
 pub use self::{
     ntty::{N_TTY, NTtyDriver},
@@ -102,6 +102,10 @@ impl<R: TtyRead, W: TtyWrite> DeviceOps for Tty<R, W> {
             TCGETS => {
                 (arg as *mut Termios).vm_write(*self.terminal.termios.lock().as_ref().deref())?;
             }
+            TCGETA => {
+                let termio = self.terminal.termios.lock().to_termio();
+                (arg as *mut Termio).vm_write(termio)?;
+            }
             TCGETS2 => {
                 (arg as *mut Termios2).vm_write(*self.terminal.termios.lock().as_ref())?;
             }
@@ -113,6 +117,18 @@ impl<R: TtyRead, W: TtyWrite> DeviceOps for Tty<R, W> {
                     self.ldisc.lock().drain_input();
                 }
             }
+            TCSETA | TCSETAW | TCSETAF => {
+                let termio = (arg as *const Termio).vm_read()?;
+                let mut termios = *self.terminal.termios.lock().as_ref();
+                termios.apply_termio(termio);
+                *self.terminal.termios.lock() = Arc::new(termios);
+                if cmd == TCSETAF {
+                    self.ldisc.lock().drain_input();
+                }
+            }
+            // Like Linux ttys without a break_ctl op, break requests are
+            // accepted without driving hardware; output is written synchronously.
+            TCSBRK | TCSBRKP => {}
             TCSETS2 | TCSETSF2 | TCSETSW2 => {
                 // TODO: drain output?
                 *self.terminal.termios.lock() = Arc::new((arg as *const Termios2).vm_read()?);
