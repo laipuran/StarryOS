@@ -318,6 +318,13 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         crate::syscall::acct::account_exit(&thr.proc_data);
         crate::syscall::clear_proc_sem(process.pid());
         let children = process.children();
+        if !process.is_init() {
+            super::record_zombie_signal_info(
+                process.pid(),
+                thr.proc_data.credentials(),
+                process.group().session().sid(),
+            );
+        }
         let (parent, adopted_zombie) = process.exit();
         for child in children {
             for tid in child.threads() {
@@ -357,7 +364,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             .lock()
             .clear_proc_shm(process.pid());
     }
-    thr.exit_event.wake();
 
     if group_exit && !process.is_group_exited() {
         process.group_exit();
@@ -366,5 +372,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
             let _ = send_signal_to_thread(None, tid, Some(sig.clone()));
         }
     }
+    // Publish exit before waking pidfd pollers so the wake cannot be lost.
     thr.set_exit();
+    thr.exit_event.wake();
 }
