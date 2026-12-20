@@ -1,17 +1,19 @@
 use std::{
-    env,
+    collections::BTreeSet,
+    env, fs,
     io::{self, Write as _},
     num::NonZeroU32,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use clap::{Args, Subcommand, ValueEnum};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     campaign::Campaign,
+    import,
     lifecycle::{self, InvocationSpec, ProbeOptions, RunSpec},
     output::{self, ExitClass, ExitStatus},
     presentation,
@@ -208,6 +210,34 @@ pub enum Action {
         #[command(flatten)]
         shards: Shards,
     },
+    /// 从单个 runner attempt 证据目录提取原请求并在当前工作树重放
+    #[command(
+        about = "从单个 runner attempt 证据目录提取原请求并在当前工作树重放",
+        long_about = "只读取原 runner attempt 目录的归档原件，校验架构、libc、有序用例（含重复）与原件记录一致后，在当前工作树按标准 run 调度重新执行并生成新证据。不执行归档命令或脚本，不复用旧源码或补丁；可用可重复 `--input` 显式纳入当前树未跟踪输入，不读取旧补丁；Campaign 根目录、非 runner 证据、原件缺失或冲突时拒绝。默认结果写到 `/tmp/opencode` 或 `--results-dir <DIR>` 下，`--quiet`/`--verbose`/`--no-import`/`--db` 语义与 `run` 相同。",
+        after_help = "示例：\n  just xtest replay /tmp/opencode/campaign-<id>/<run-id>\n  just xtest --json replay /tmp/opencode/campaign-<id>/<run-id> | jq -r '.data.attempts[] | [.arch, .libc, .path] | @tsv'\n\n完整参数、退出码与 JSON 字段见 docs_cn/testing/README.md。"
+    )]
+    Replay {
+        /// 单个 runner attempt 证据目录（只读原件；不接受 Campaign 根目录）。
+        directory: PathBuf,
+        /// 整轮执行调用的宿主时限（秒），覆盖 FULL_TIMEOUT；默认 86400。
+        #[arg(long)]
+        timeout: Option<NonZeroU32>,
+        /// 自定义结果根目录，默认 /tmp/opencode。
+        #[arg(long)]
+        results_dir: Option<PathBuf>,
+        /// 可重复；把未跟踪的构建输入纳入快照与 combined.patch（相对仓库路径）。
+        #[arg(long)]
+        input: Vec<PathBuf>,
+        /// 将容器构建与 QEMU 的过程输出实时写到 stderr。
+        #[arg(long)]
+        verbose: bool,
+        /// 抑制默认 stderr 进度；保留最终 stdout 摘要与失败/错误 stderr 诊断。
+        #[arg(long)]
+        quiet: bool,
+        /// 跳过执行完成后的自动索引导入。
+        #[arg(long)]
+        no_import: bool,
+    },
 }
 
 fn runtime_elapsed_text(elapsed: std::time::Duration) -> String {
@@ -402,6 +432,207 @@ fn import_options(db: Option<PathBuf>, no_import: bool) -> Result<lifecycle::Imp
     }
 }
 
+fn replay_request(directory: &Path) -> Result<(String, String, Vec<String>)> {
+    let canonical = directory.canonicalize().map_err(|error| {
+        anyhow!(
+            "replay rejected: cannot read attempt directory {}: {error}",
+            directory.display()
+        )
+    })?;
+    ensure!(
+        canonical.is_dir(),
+        "replay rejected: not an attempt evidence directory: {}",
+        canonical.display()
+    );
+    ensure!(
+        !canonical.join("campaign.json").is_file(),
+        "replay rejected: expected a single runner attempt directory, not a Campaign root: {}",
+        canonical.display()
+    );
+    let run = import::load(&canonical)
+        .map_err(|error| anyhow!("replay rejected: invalid attempt evidence: {error:#}"))?;
+    ensure!(
+        run.mode == "runner",
+        "replay rejected: only runner attempt directories are supported; evidence mode is `{}`",
+        if run.mode.is_empty() {
+            "unknown"
+        } else {
+            run.mode.as_str()
+        }
+    );
+    ensure!(
+        run.manifest.get("mode").and_then(Value::as_str) == Some("runner"),
+        "replay rejected: manifest mode is not `runner`"
+    );
+    let diagnostics: BTreeSet<&str> = run.test_diagnostics.iter().map(String::as_str).collect();
+    let blocking: Vec<&str> = run
+        .errors
+        .iter()
+        .map(String::as_str)
+        .filter(|message| !diagnostics.contains(message))
+        .collect();
+    ensure!(
+        blocking.is_empty(),
+        "replay rejected: original evidence has errors: {}",
+        blocking.join("; ")
+    );
+    let attempt_errors: Vec<&str> = run
+        .attempts
+        .iter()
+        .flat_map(|attempt| attempt.errors.iter().map(String::as_str))
+        .collect();
+    ensure!(
+        attempt_errors.is_empty(),
+        "replay rejected: original evidence has conflicting attempts: {}",
+        attempt_errors.join("; ")
+    );
+    let arch = run.manifest["arch"]
+        .as_str()
+        .filter(|arch| matches!(*arch, "rv" | "la"))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            anyhow!(
+                "replay rejected: manifest arch is missing or unsupported: {}",
+                run.manifest["arch"]
+            )
+        })?;
+    let replay = run
+        .manifest
+        .get("replay")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| anyhow!("replay rejected: manifest is missing the runner replay request"))?;
+    let inputs_path = canonical.join("inputs.json");
+    let inputs_bytes = fs::read(&inputs_path).map_err(|error| {
+        anyhow!(
+            "replay rejected: missing or unreadable inputs.json {}: {error}",
+            inputs_path.display()
+        )
+    })?;
+    let inputs: Value = serde_json::from_slice(&inputs_bytes)
+        .map_err(|error| anyhow!("replay rejected: invalid inputs.json: {error}"))?;
+    let inputs_object = inputs
+        .as_object()
+        .ok_or_else(|| anyhow!("replay rejected: inputs.json is not an object"))?;
+    let inputs_arch = inputs_object
+        .get("arch")
+        .and_then(Value::as_str)
+        .filter(|arch| matches!(*arch, "rv" | "la"))
+        .ok_or_else(|| anyhow!("replay rejected: inputs.json arch is missing or unsupported"))?;
+    ensure!(
+        inputs_arch == arch.as_str(),
+        "replay rejected: inputs.json arch `{inputs_arch}` does not match manifest arch `{arch}`"
+    );
+    let inputs_replay = inputs_object
+        .get("replay")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| anyhow!("replay rejected: inputs.json is missing the replay request"))?;
+    ensure!(
+        inputs_replay == replay,
+        "replay rejected: inputs.json replay request does not match manifest replay request"
+    );
+    let libc = replay
+        .get("libc")
+        .and_then(Value::as_str)
+        .filter(|libc| matches!(*libc, "musl" | "glibc"))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            anyhow!(
+                "replay rejected: replay libc is missing or unsupported: {}",
+                replay.get("libc").unwrap_or(&Value::Null)
+            )
+        })?;
+    let cases_value = replay
+        .get("cases")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("replay rejected: replay cases are missing or not an array"))?;
+    ensure!(
+        !cases_value.is_empty(),
+        "replay rejected: replay cases are empty"
+    );
+    let mut cases = Vec::with_capacity(cases_value.len());
+    for (index, value) in cases_value.iter().enumerate() {
+        let name = value.as_str().ok_or_else(|| {
+            anyhow!(
+                "replay rejected: replay case #{} is not a string",
+                index + 1
+            )
+        })?;
+        let name = filename(name).map_err(|error| anyhow!("replay rejected: {error}"))?;
+        cases.push(name);
+    }
+    let expected = run
+        .manifest
+        .get("expected")
+        .and_then(Value::as_object)
+        .ok_or_else(|| anyhow!("replay rejected: manifest expected list is missing or invalid"))?;
+    ensure!(
+        expected.len() == 1 && expected.contains_key(libc.as_str()),
+        "replay rejected: manifest expected list does not match replay libc `{libc}`"
+    );
+    let expected_cases = expected
+        .get(libc.as_str())
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            anyhow!("replay rejected: manifest expected list for `{libc}` is not an array")
+        })?;
+    let expected_cases: Vec<&str> = expected_cases
+        .iter()
+        .map(|value| value.as_str())
+        .collect::<Option<_>>()
+        .ok_or_else(|| {
+            anyhow!("replay rejected: manifest expected list contains a non-string case")
+        })?;
+    let requested: Vec<&str> = cases.iter().map(String::as_str).collect();
+    ensure!(
+        expected_cases == requested,
+        "replay rejected: manifest expected list does not match replay request order or repetitions"
+    );
+    ensure!(
+        run.attempts.len() == cases.len(),
+        "replay rejected: original attempt count {} does not match requested {} cases",
+        run.attempts.len(),
+        cases.len()
+    );
+    for (index, (attempt, name)) in run.attempts.iter().zip(&cases).enumerate() {
+        ensure!(
+            attempt.ordinal == index + 1
+                && attempt.arch.as_str() == arch.as_str()
+                && attempt.libc.as_str() == libc.as_str()
+                && attempt.name.as_str() == name.as_str(),
+            "replay rejected: original attempt #{} does not match requested case `{name}`",
+            index + 1
+        );
+    }
+    Ok((arch, libc, cases))
+}
+
+fn execute_run_spec(
+    root: &Path,
+    spec: &RunSpec,
+    recover: Option<&Path>,
+    results_dir: &Path,
+    quiet: bool,
+    json: bool,
+    import: lifecycle::ImportOptions,
+) -> Result<ExitCode> {
+    let result = lifecycle::execute(
+        root,
+        spec,
+        recover,
+        env::var("XTEST_PARENT_RUN_ID").ok(),
+        lifecycle::ExecuteOptions {
+            results_dir,
+            quiet,
+            json,
+            import,
+        },
+    )?;
+    if json {
+        output::emit(&result.json_data())?;
+    }
+    Ok(result.exit_code())
+}
+
 pub fn execute(action: Action, db: Option<PathBuf>, json: bool) -> Result<ExitCode> {
     let root = env::current_dir()?;
     ensure!(
@@ -425,24 +656,17 @@ pub fn execute(action: Action, db: Option<PathBuf>, json: bool) -> Result<ExitCo
         } => {
             let results_dir = regression.results_root();
             let quiet = regression.quiet;
-            let spec = regression.spec("runner", libc, cases);
             let import = import_options(db, regression.no_import)?;
-            let result = lifecycle::execute(
+            let spec = regression.spec("runner", libc, cases);
+            execute_run_spec(
                 &root,
                 &spec,
                 recover.as_deref(),
-                env::var("XTEST_PARENT_RUN_ID").ok(),
-                lifecycle::ExecuteOptions {
-                    results_dir: &results_dir,
-                    quiet,
-                    json,
-                    import,
-                },
-            )?;
-            if json {
-                output::emit(&result.json_data())?;
-            }
-            Ok(result.exit_code())
+                &results_dir,
+                quiet,
+                json,
+                import,
+            )
         }
         Action::Full { regression } => {
             let results_dir = regression.results_root();
@@ -478,6 +702,34 @@ pub fn execute(action: Action, db: Option<PathBuf>, json: bool) -> Result<ExitCo
         Action::Resume { csv, arch, shards } => {
             let plan = shards.plan(arch, vec![], Some(csv))?;
             plan.execute_with_json(&root, json)
+        }
+        Action::Replay {
+            directory,
+            timeout,
+            results_dir,
+            input,
+            verbose,
+            quiet,
+            no_import,
+        } => {
+            let (arch, libc, cases) = replay_request(&directory)?;
+            let spec = RunSpec {
+                mode: "runner".into(),
+                invocations: vec![InvocationSpec {
+                    arch,
+                    libc: Some(libc),
+                    cases,
+                }],
+                inputs: input,
+                patches: Vec::new(),
+                timeout: timeout.map(|value| value.get()),
+                profile: None,
+                timing_exclusive: false,
+                verbose,
+            };
+            let results_dir = results_dir.unwrap_or_else(|| "/tmp/opencode".into());
+            let import = import_options(db, no_import)?;
+            execute_run_spec(&root, &spec, None, &results_dir, quiet, json, import)
         }
         Action::Probe {
             arch,

@@ -3,14 +3,15 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::Write,
+    io::{self, Read, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{PermissionsExt, symlink},
+        fs::{MetadataExt, PermissionsExt, symlink},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -22,6 +23,7 @@ use crate::campaign::ExecutionPlan;
 use super::{
     InvocationSpec, PrepareOptions, Prepared, RunSpec,
     runtime::{container_id, container_image, resources, status_code, toolchain},
+    timing::{TimingEvent, TimingPhase, Timings},
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -127,9 +129,37 @@ pub(super) fn git_path(root: &Path, name: &str) -> Result<PathBuf> {
     })
 }
 
+const HASH_BUFFER_BYTES: usize = 1024 * 1024;
+const LARGE_HASH_FILE_BYTES: u64 = 1024 * 1024;
+
+fn stream_hash<R: Read>(
+    mut reader: R,
+    size_hint: Option<u64>,
+    hash: &mut Sha256,
+) -> io::Result<u64> {
+    if !size_hint.is_some_and(|size| size >= LARGE_HASH_FILE_BYTES) {
+        return io::copy(&mut reader, hash);
+    }
+    let mut buffer = vec![0u8; HASH_BUFFER_BYTES];
+    let mut total = 0u64;
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        hash.update(&buffer[..count]);
+        total += count as u64;
+    }
+    Ok(total)
+}
+
 pub(crate) fn file_hash(path: &Path) -> Result<[u8; 32]> {
+    let file = File::open(path)?;
+    let size = file.metadata().ok().map(|metadata| metadata.len());
     let mut hash = Sha256::new();
-    std::io::copy(&mut File::open(path)?, &mut hash)?;
+    stream_hash(file, size, &mut hash)?;
     Ok(hash.finalize().into())
 }
 
@@ -164,11 +194,121 @@ pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn sha256_file(path: &Path) -> Option<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DiskIdentity {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl DiskIdentity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mode: metadata.mode(),
+            len: metadata.len(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DiskBaseline {
+    pub(super) identity: DiskIdentity,
+    pub(super) digest: String,
+    pub(super) bytes: u64,
+}
+
+fn disk_identity(path: &Path) -> Result<DiskIdentity> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("cannot inspect test image {}", path.display()))?;
+    ensure!(
+        metadata.file_type().is_file(),
+        "test image is not a regular file: {}",
+        path.display()
+    );
+    Ok(DiskIdentity::from_metadata(&metadata))
+}
+
+fn hash_disk_stable(path: &Path) -> Result<(DiskIdentity, String, u64)> {
+    let before = disk_identity(path)?;
+    let mut file =
+        File::open(path).with_context(|| format!("cannot open test image {}", path.display()))?;
+    let opened_metadata = file.metadata()?;
+    ensure!(
+        opened_metadata.is_file(),
+        "test image is not a regular file: {}",
+        path.display()
+    );
+    let opened = DiskIdentity::from_metadata(&opened_metadata);
+    ensure!(
+        opened == before,
+        "test image changed while opening: {}",
+        path.display()
+    );
     let mut hash = Sha256::new();
-    let mut file = File::open(path).ok()?;
-    std::io::copy(&mut file, &mut hash).ok()?;
-    Some(format!("{:x}", hash.finalize()))
+    let bytes = stream_hash(&mut file, Some(before.len), &mut hash)
+        .with_context(|| format!("cannot read test image {}", path.display()))?;
+    let after_metadata = file.metadata()?;
+    let after_file = DiskIdentity::from_metadata(&after_metadata);
+    let after_path = disk_identity(path)?;
+    ensure!(
+        after_file == before && after_path == before && bytes == before.len,
+        "test image changed while hashing: {}",
+        path.display()
+    );
+    Ok((before, format!("{:x}", hash.finalize()), bytes))
+}
+
+#[derive(Default)]
+pub(super) struct DiskDigestCache {
+    baselines: BTreeMap<String, DiskBaseline>,
+}
+
+impl DiskDigestCache {
+    pub(super) fn baseline(
+        &mut self,
+        arch: &str,
+        path: &Path,
+        timings: &mut Timings,
+    ) -> Result<DiskBaseline> {
+        let started = Instant::now();
+        if let Some(existing) = self.baselines.get(arch) {
+            let identity = disk_identity(path)
+                .map_err(|error| error.context("prepared test image changed"))?;
+            ensure!(
+                identity == existing.identity,
+                "prepared test image changed: {} differs from the prepared {arch} baseline",
+                path.display()
+            );
+            timings.push(
+                TimingEvent::new(TimingPhase::DiskDigest, started.elapsed()).disk(
+                    "prepare",
+                    arch,
+                    existing.bytes,
+                    true,
+                ),
+            );
+            return Ok(existing.clone());
+        }
+        let (identity, digest, bytes) = hash_disk_stable(path)?;
+        timings.push(
+            TimingEvent::new(TimingPhase::DiskDigest, started.elapsed())
+                .disk("prepare", arch, bytes, false),
+        );
+        let baseline = DiskBaseline {
+            identity,
+            digest,
+            bytes,
+        };
+        self.baselines.insert(arch.to_owned(), baseline.clone());
+        Ok(baseline)
+    }
 }
 
 pub(crate) fn uuid_hex() -> Result<String> {
@@ -353,13 +493,26 @@ pub(crate) fn prepare_scan(root: &Path, out: &Path, included: &[PathBuf]) -> Res
     Ok(inputs)
 }
 
+#[derive(Default)]
+pub(super) struct RunContext {
+    pub(super) disks: DiskDigestCache,
+    pub(super) timings: Timings,
+}
+
+pub(super) struct PreparedInvocation {
+    pub(super) work_root: PathBuf,
+    pub(super) inputs: Value,
+    pub(super) baseline: DiskBaseline,
+}
+
 pub(super) fn prepare_invocation(
     root: &Path,
     spec: &RunSpec,
     invocation: &InvocationSpec,
     out: &Path,
     options: PrepareOptions<'_>,
-) -> Result<(PathBuf, Value)> {
+    context: &mut RunContext,
+) -> Result<PreparedInvocation> {
     let PrepareOptions {
         parent_run_id,
         quiet,
@@ -518,12 +671,19 @@ pub(super) fn prepare_invocation(
     } else if let Some(libc) = &invocation.libc {
         inputs["replay"] = json!({"libc": libc, "cases": invocation.cases});
     }
-    inputs["image_sha256"] = sha256_file(&disk).map_or(Value::Null, Value::String);
+    let disks = &mut context.disks;
+    let timings = &mut context.timings;
+    let baseline = disks.baseline(invocation.arch.as_str(), &disk, timings)?;
+    inputs["image_sha256"] = Value::String(baseline.digest.clone());
     fs::write(out.join("inputs.json"), serde_json::to_vec_pretty(&inputs)?)?;
     if let Some(cleanup) = worktree_cleanup.as_mut() {
         cleanup.disarm();
     }
-    Ok((work_root, inputs))
+    Ok(PreparedInvocation {
+        work_root,
+        inputs,
+        baseline,
+    })
 }
 
 fn full_plan_command(spec: &RunSpec, root: &Path, arch: &str) -> Command {
@@ -542,6 +702,7 @@ pub(super) fn identify(
     out: &Path,
     work_root: &Path,
     mut inputs: Value,
+    baseline: DiskBaseline,
 ) -> Result<Prepared> {
     let image = container_image(work_root)?;
     let identity = container_id(&image);
@@ -577,6 +738,9 @@ pub(super) fn identify(
     object.insert("planned_expected".into(), json!(expected));
     object.insert("resources".into(), json!(resource));
     fs::write(out.join("inputs.json"), serde_json::to_vec_pretty(&inputs)?)?;
+    let disk = work_root
+        .join("testdata")
+        .join(format!("sdcard-{}.img", invocation.arch));
     Ok(Prepared {
         out: out.to_path_buf(),
         root: work_root.to_path_buf(),
@@ -585,6 +749,8 @@ pub(super) fn identify(
         image,
         toolchain,
         resources: resource,
+        disk,
+        disk_baseline: baseline,
     })
 }
 
@@ -699,10 +865,40 @@ pub(super) fn move_dir(source: &Path, target: &Path) -> Result<()> {
     }
 }
 
+fn verify_disk_image(
+    path: &Path,
+    baseline: &DiskBaseline,
+    expected: &str,
+    arch: &str,
+    timings: &mut Timings,
+) -> Result<()> {
+    let started = Instant::now();
+    ensure!(
+        baseline.digest == expected,
+        "prepared test image changed: baseline digest mismatch for {arch}"
+    );
+    let (identity, digest, bytes) =
+        hash_disk_stable(path).map_err(|error| error.context("prepared test image changed"))?;
+    timings.push(
+        TimingEvent::new(TimingPhase::DiskDigest, started.elapsed())
+            .disk("launch", arch, bytes, false),
+    );
+    ensure!(
+        digest == expected && digest == baseline.digest,
+        "prepared test image changed: content digest differs for {arch}"
+    );
+    ensure!(
+        identity == baseline.identity,
+        "prepared test image changed: file identity or metadata differs for {arch}"
+    );
+    Ok(())
+}
+
 pub(super) fn verify_launch_inputs(
     prepared: &Prepared,
     plan: &ExecutionPlan,
     index: usize,
+    timings: &mut Timings,
 ) -> Result<()> {
     let invocation = &plan.invocations[index];
     ensure!(
@@ -713,14 +909,13 @@ pub(super) fn verify_launch_inputs(
         container_id(&prepared.image).as_deref() == Some(invocation.container_id.as_str()),
         "prepared container changed"
     );
-    let disk = prepared
-        .root
-        .join("testdata")
-        .join(format!("sdcard-{}.img", invocation.arch));
-    ensure!(
-        sha256_file(&disk).as_deref() == Some(invocation.image_sha256.as_str()),
-        "prepared test image changed"
-    );
+    verify_disk_image(
+        &prepared.disk,
+        &prepared.disk_baseline,
+        invocation.image_sha256.as_str(),
+        invocation.arch.as_str(),
+        timings,
+    )?;
     ensure!(
         prepared.resources == invocation.resources,
         "prepared resources changed"

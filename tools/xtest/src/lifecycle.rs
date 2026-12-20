@@ -2,6 +2,7 @@ mod execution;
 mod probe_execution;
 mod runtime;
 mod source;
+mod timing;
 
 #[cfg(test)]
 mod tests;
@@ -95,4 +96,6 @@ struct Prepared {
     image: String,
     toolchain: String,
     resources: BTreeMap<String, String>,
+    disk: PathBuf,
+    disk_baseline: source::DiskBaseline,
 }

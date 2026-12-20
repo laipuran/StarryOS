@@ -18,11 +18,13 @@ use xtest::{
     store::{Store, default_db},
 };
 
+mod verify;
+
 #[derive(Parser)]
 #[command(
     about = "StarryOS 回归、探针与竞赛清单工作流",
     long_about = "StarryOS 宿主 Rust CLI：在固定容器和公开盘快照中执行 run/full/scan/resume/probe，并把证据导入/查询到本地索引。日常入口是仓库根目录的 `just xtest ...`；直接构建的二进制参数相同，自动打印的查询命令以 `xtest` 开头。",
-    after_help = "示例：\n  just xtest run all --libc both ppoll01 epoll_create02\n  just xtest report <运行 ID>\n  just xtest --json run rv --libc musl ppoll01 | jq -r '.data.attempts[].cases[] | [.name, .outcome] | @tsv'\n  just xtest probe rv tests/probes/pipe-atomicity.c\n  just xtest scan rv --results-dir /tmp/opencode/shards ltp-batch:musl:open10,openat01\n\n日常最短闭环、参数语义、退出码、exit_class 与 JSON 字段见 docs_cn/testing/README.md。"
+    after_help = "示例：\n  just xtest run all --libc both ppoll01 epoll_create02\n  just xtest report <运行 ID>\n  just xtest verify /tmp/opencode/campaign-<id>/<run-id>\n  just xtest replay /tmp/opencode/campaign-<id>/<run-id>\n  just xtest --json run rv --libc musl ppoll01 | jq -r '.data.attempts[].cases[] | [.name, .outcome] | @tsv'\n  just xtest probe rv tests/probes/pipe-atomicity.c\n  just xtest scan rv --results-dir /tmp/opencode/shards ltp-batch:musl:open10,openat01\n\n日常最短闭环、参数语义、退出码、exit_class 与 JSON 字段见 docs_cn/testing/README.md。"
 )]
 struct Cli {
     /// 使用指定 SQLite 索引路径（默认按 Git 公共目录存放在 XDG 状态目录）；run/full 自动导入、查询命令与打印的 report 命令需保持一致。
@@ -55,6 +57,14 @@ enum Action {
     Report {
         /// 运行 ID、已导入的 Campaign 根目录或单个 attempt 证据目录。
         id: String,
+    },
+    /// 只读校验单个 attempt 或 Campaign 目录的归档证据
+    #[command(
+        after_help = "示例：\n  just xtest verify /tmp/opencode/campaign-<id>\n  just xtest verify /tmp/opencode/campaign-<id>/<run-id>\n  just xtest --json verify /tmp/opencode/campaign-<id> | jq -r '.data | [.verdict, .exit_code] | @tsv'\n\n只读取归档原件，不打开或创建数据库；仅校验归档证据与清单记录摘要，不重新校验现存 ELF、测试盘、Runner 二进制或 QEMU 环境。判定 pass 退出 0，fail 退出 2，conflict/incomplete 及无效输入退出 1。完整说明见 docs_cn/testing/README.md。"
+    )]
+    Verify {
+        /// 单个 attempt 证据目录或 Campaign 根目录。
+        directory: PathBuf,
     },
     /// 查询完整文件名的历次尝试
     #[command(
@@ -194,6 +204,7 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
                     | xtest::schedule::Action::Full { .. }
                     | xtest::schedule::Action::Scan { .. }
                     | xtest::schedule::Action::Resume { .. }
+                    | xtest::schedule::Action::Replay { .. }
                     | xtest::schedule::Action::Probe { .. }
             );
         let error_mode = match &action {
@@ -201,6 +212,7 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
             xtest::schedule::Action::Full { .. } => Some("full"),
             xtest::schedule::Action::Scan { .. } => Some("scan"),
             xtest::schedule::Action::Resume { .. } => Some("resume"),
+            xtest::schedule::Action::Replay { .. } => Some("replay"),
             xtest::schedule::Action::Probe { .. } => Some("probe"),
             _ => None,
         };
@@ -257,6 +269,17 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
             }
         };
     }
+    if let Action::Verify { directory } = cli.command {
+        let result = verify::verify(&directory);
+        if cli.json {
+            emit(&result.data())?;
+        } else {
+            let mut out = io::stdout().lock();
+            write!(out, "{}", result.human())?;
+            out.flush()?;
+        }
+        return Ok(result.exit_code());
+    }
     // A single attempt evidence directory is reported straight from the
     // archived originals; dispatch before opening (or even resolving) a Store
     // so the database is neither required nor created.
@@ -292,6 +315,7 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
     let mut db = Store::open(&db_path).await?;
     let value = match cli.command {
         Action::Execute(_) => unreachable!(),
+        Action::Verify { .. } => unreachable!(),
         Action::Import { directories } => {
             let mut results = vec![];
             let mut failed = false;

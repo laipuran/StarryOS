@@ -28,9 +28,11 @@ use super::{
         status_code,
     },
     source::{
-        WorktreeCleanup, check_source, identify, identity, move_dir, preflight_runner_cases,
-        prepare_invocation, remove_prepared_worktrees, uuid_hex, verify_launch_inputs,
+        RunContext, WorktreeCleanup, check_source, identify, identity, move_dir,
+        preflight_runner_cases, prepare_invocation, remove_prepared_worktrees, uuid_hex,
+        verify_launch_inputs,
     },
+    timing::{TIMING_FILE, TimingEvent, TimingPhase},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -351,6 +353,8 @@ pub(super) fn execute_in_mode(
     };
     let _lease = File::open(&dir)?;
     _lease.try_lock().context("campaign is busy")?;
+    let mut context = RunContext::default();
+    let preflight_started = Instant::now();
     let existing = if recover.is_some() {
         let campaign = Campaign::open(&dir)?;
         let coverage = campaign.rebuild(&dir)?;
@@ -366,11 +370,19 @@ pub(super) fn execute_in_mode(
     signals::reset();
     signals::install();
     let initial = identity(root, &spec.patches)?;
+    context.timings.push(
+        TimingEvent::new(TimingPhase::Preflight, preflight_started.elapsed()).stage("initial"),
+    );
     let stage_name = stage
         .file_name()
         .context("stage has no name")?
         .to_string_lossy()
         .into_owned();
+    let timing_file = if recover.is_some() {
+        format!("timings-{stage_name}.json")
+    } else {
+        TIMING_FILE.to_owned()
+    };
     let mut prepared = Vec::new();
     let preparation = (|| -> Result<Option<ExecutionResult>> {
         for (index, invocation) in spec.invocations.iter().enumerate() {
@@ -387,7 +399,8 @@ pub(super) fn execute_in_mode(
                 }));
             }
             let out = stage.join(format!("{stage_name}-{index}"));
-            let (work_root, inputs) = prepare_invocation(
+            let prepare_started = Instant::now();
+            let prepared_invocation = prepare_invocation(
                 root,
                 spec,
                 invocation,
@@ -398,7 +411,10 @@ pub(super) fn execute_in_mode(
                     worktree_to_stdout: false,
                     probe: None,
                 },
+                &mut context,
             )?;
+            let work_root = prepared_invocation.work_root;
+            let inputs = prepared_invocation.inputs;
             let mut worktree_guard =
                 inputs
                     .get("worktree")
@@ -411,7 +427,14 @@ pub(super) fn execute_in_mode(
                 identity(root, &spec.patches)? == initial,
                 "source changed during preparation"
             );
-            let invocation_prepared = identify(spec, invocation, &out, &work_root, inputs)?;
+            let invocation_prepared = identify(
+                spec,
+                invocation,
+                &out,
+                &work_root,
+                inputs,
+                prepared_invocation.baseline,
+            )?;
             ensure!(
                 identity(root, &spec.patches)? == initial,
                 "source changed during preparation"
@@ -420,9 +443,22 @@ pub(super) fn execute_in_mode(
             if let Some(guard) = worktree_guard.as_mut() {
                 guard.disarm();
             }
+            context.timings.push(
+                TimingEvent::new(TimingPhase::Prepare, prepare_started.elapsed()).target(
+                    index,
+                    invocation.arch.as_str(),
+                    invocation.libc.as_deref(),
+                ),
+            );
         }
         if spec.mode == "runner" {
-            preflight_runner_cases(spec, &prepared)?;
+            let preflight_started = Instant::now();
+            let preflight = preflight_runner_cases(spec, &prepared);
+            context.timings.push(
+                TimingEvent::new(TimingPhase::Preflight, preflight_started.elapsed())
+                    .stage("runner_cases"),
+            );
+            preflight?;
             ensure!(
                 identity(root, &spec.patches)? == initial,
                 "source changed during preparation"
@@ -452,6 +488,7 @@ pub(super) fn execute_in_mode(
             return Err(error);
         }
     }
+    let timings = &mut context.timings;
     let values: Vec<Value> = prepared
         .iter()
         .map(|item| item.inputs.clone().context("missing prepared inputs"))
@@ -507,7 +544,14 @@ pub(super) fn execute_in_mode(
         );
         assignment.run_id = id.clone();
         campaign.validate_assignment(&assignment)?;
-        verify_launch_inputs(&prepared[index], &plan, index)?;
+        let pre_launch_started = Instant::now();
+        let verification = verify_launch_inputs(&prepared[index], &plan, index, timings);
+        timings.push(
+            TimingEvent::new(TimingPhase::PreLaunch, pre_launch_started.elapsed())
+                .target(index, invocation.arch.as_str(), invocation.libc.as_deref())
+                .group(group_number),
+        );
+        verification?;
         let item = &prepared[index];
         ensure!(
             !matches!(
@@ -598,7 +642,7 @@ pub(super) fn execute_in_mode(
                 mode = spec.mode
             ),
         );
-        match run_logged(
+        let execution = run_logged(
             command,
             &process_log,
             false,
@@ -606,9 +650,16 @@ pub(super) fn execute_in_mode(
             None,
             heartbeat,
             |command| lease.spawn(command),
-        ) {
+        );
+        let execution_elapsed = started.elapsed();
+        timings.push(
+            TimingEvent::new(TimingPhase::Execute, execution_elapsed)
+                .target(index, invocation.arch.as_str(), invocation.libc.as_deref())
+                .group(group_number),
+        );
+        match execution {
             Ok(status) => {
-                let elapsed = started.elapsed();
+                let elapsed = execution_elapsed;
                 let signal = signals::received();
                 if emit_progress {
                     let code = status_code(status);
@@ -652,7 +703,7 @@ pub(super) fn execute_in_mode(
                 if emit_progress {
                     eprintln!(
                         "[{label}] 第 {group_number}/{total_groups} 组：启动或执行失败（耗时 {}）",
-                        elapsed_text(started.elapsed())
+                        elapsed_text(execution_elapsed)
                     );
                 }
                 let message = format!("{error:#}");
@@ -933,6 +984,15 @@ pub(super) fn execute_in_mode(
         .collect();
     if recover.is_some() && !stage_existed {
         let _ = fs::remove_dir_all(&stage);
+    }
+    if let Ok(path) = timings.write(
+        &dir,
+        &timing_file,
+        &spec.mode,
+        &campaign.id,
+        &campaign.plan_id,
+    ) {
+        timings.emit(&path);
     }
     Ok(ExecutionResult {
         campaign: dir.clone(),

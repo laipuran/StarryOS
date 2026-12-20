@@ -20,7 +20,7 @@ use super::{
         Heartbeat, PROCESS_LOG, container_id, container_image, interrupted, resources, run_logged,
         signals, status_code, toolchain,
     },
-    source::{identity, prepare_invocation, uuid_hex},
+    source::{RunContext, identity, prepare_invocation, uuid_hex},
 };
 
 #[derive(Clone, Debug)]
@@ -247,7 +247,8 @@ pub(crate) fn execute_probe(
     let outcome = (|| -> Result<()> {
         let pool = host_pool()?;
         pool.check_timing_conflict()?;
-        let (work_root, mut inputs) = prepare_invocation(
+        let mut context = RunContext::default();
+        let prepared = prepare_invocation(
             root,
             &spec,
             &spec.invocations[0],
@@ -258,7 +259,10 @@ pub(crate) fn execute_probe(
                 worktree_to_stdout: false,
                 probe: Some(options),
             },
+            &mut context,
         )?;
+        let work_root = prepared.work_root;
+        let mut inputs = prepared.inputs;
         result.run_id = inputs
             .get("run_id")
             .and_then(Value::as_str)
