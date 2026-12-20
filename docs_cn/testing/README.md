@@ -209,7 +209,7 @@ just xtest --json probe rv tests/probes/pipe-atomicity.c |
 | RV | `0x80200000` | `0x80200000` |
 | LA | `0x200040` | `0x200000` |
 
-进入 LTP 后，按 [Runner](../../runner/src/main.rs) 的输出顺序核对同一 libc、同一用例。`RUN LTP CASE` 表示开始尝试启动；`TIMEOUT LTP CASE` 表示观察到限时；`FAIL LTP CASE <名称> : <状态>` 记录组长的实际退出状态，状态可以为 0。取得状态后仍需确认进程组清理完成。判断断言结果时查看原始 `TPASS`、`TFAIL`、`TBROK` 和跳过记录。
+进入 LTP 后，按 [Runner](../../runner/src/main.rs) 的输出顺序核对同一 libc、同一用例。`RUN LTP CASE` 表示开始尝试启动；`TIMEOUT LTP CASE` 表示观察到限时；`FAIL LTP CASE <名称> : <状态>` 记录组长的实际退出状态，状态可以为 0。Runner 在回收组长并确认同一会话清组后才发布状态行；若清组或监控出错，已取得的真实状态仍输出一次，随后停止后续测试；未回收组长时不输出伪造状态。判断断言结果时查看原始 `TPASS`、`TFAIL`、`TBROK` 和跳过记录。
 
 | 首个异常或现象 | 从哪里查 | 需要区分的情况 |
 |---|---|---|
@@ -240,7 +240,7 @@ just test la
 
 RV 和 LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP，再运行 lmbench，最后运行 UnixBench，避免 lmbench 自动标定耗尽后续测试时间。若 LTP 监控异常导致停组，lmbench 和 UnixBench 也不会启动。定向过滤和分片不受此顺序影响。`make all` 默认使用[竞赛清单](ltp-runner-design.md#竞赛清单)，`make all LTP_PROFILE=full` 和本地 `just test-full` 使用全量路径。
 
-默认测试从只读辅助盘启动 [Rust Runner](ltp-runner-design.md)，每项限时 30 秒。`TIMEOUT LTP CASE` 记录到期事件；若此时组长已经退出，`exit may have raced` 表示无法判断退出和到期的先后，取得真实退出状态并确认清组后继续。`FAIL LTP CASE` 沿用原脚本的状态格式，内部断言需结合原始输出判读。监控出错、状态或清组无法确认时停止后续测试。
+默认测试从只读辅助盘启动 [Rust Runner](ltp-runner-design.md)，每项限时 30 秒。`TIMEOUT LTP CASE` 记录到期事件；若此时组长已经退出，`exit may have raced` 表示无法判断退出和到期的先后，取得真实退出状态并确认清组后才发布 `FAIL LTP CASE` 并继续。`FAIL LTP CASE` 沿用原脚本的状态格式，内部断言需结合原始输出判读。监控出错、状态或清组无法确认时停止后续测试；已取得的真实状态仍如实输出一次。
 
 ### LTP 验证入口
 

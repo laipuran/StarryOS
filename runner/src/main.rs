@@ -46,12 +46,29 @@ fn supervise(pid: libc::pid_t, name: &str, deadline: Instant) -> io::Result<()> 
             return Ok(());
         }
         if due {
-            println!("TIMEOUT LTP CASE {name}: deadline observed");
-            signal_group(pid, libc::SIGTERM)?;
-            thread::sleep(GRACE);
-            return Ok(());
+            return handle_deadline(pid, name);
         }
         thread::sleep(POLL);
+    }
+}
+
+fn handle_deadline(pid: libc::pid_t, name: &str) -> io::Result<()> {
+    println!("TIMEOUT LTP CASE {name}: deadline observed");
+    match signal_group(pid, libc::SIGTERM) {
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+            if exited(pid)? {
+                // The leader exited after the deadline check but before TERM
+                // could be delivered. finish() still reaps it and cleans the
+                // session.
+                return Ok(());
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+        Ok(()) => {
+            thread::sleep(GRACE);
+            Ok(())
+        }
     }
 }
 
@@ -95,34 +112,7 @@ fn clean_session(sid: libc::pid_t) -> io::Result<bool> {
     Ok(empty)
 }
 
-fn finish(pid: libc::pid_t, name: &str) -> io::Result<()> {
-    let kill = signal_group(pid, libc::SIGKILL);
-    // If the leader is still handling TERM, do not depend on it to finish
-    // killing workers in other groups before we can reap it.
-    if !exited(pid)? {
-        clean_session(pid)?;
-    }
-    let deadline = Instant::now() + REAP_LIMIT;
-    loop {
-        let due = Instant::now() >= deadline;
-        let mut raw = 0;
-        let waited = unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) };
-        if waited < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if waited == pid {
-            let status = ExitStatus::from_raw(raw);
-            let code = status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap());
-            println!("FAIL LTP CASE {name} : {code}");
-            break;
-        }
-        if due {
-            return Err(io::Error::other("leader not reaped"));
-        }
-        thread::sleep(POLL);
-    }
+fn drain_group(pid: libc::pid_t, kill: io::Result<()>) -> io::Result<()> {
     if let Err(error) = kill {
         if error.raw_os_error() != Some(libc::ESRCH) {
             return Err(error);
@@ -155,6 +145,40 @@ fn finish(pid: libc::pid_t, name: &str) -> io::Result<()> {
         }
         thread::sleep(POLL);
     }
+}
+
+fn finish(pid: libc::pid_t, name: &str) -> io::Result<()> {
+    let kill = signal_group(pid, libc::SIGKILL);
+    // If the leader is still handling TERM, do not depend on it to finish
+    // killing workers in other groups before we can reap it.
+    if !exited(pid)? {
+        clean_session(pid)?;
+    }
+    let deadline = Instant::now() + REAP_LIMIT;
+    let status = loop {
+        let due = Instant::now() >= deadline;
+        let mut raw = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) };
+        if waited < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if waited == pid {
+            break ExitStatus::from_raw(raw);
+        }
+        if due {
+            return Err(io::Error::other("leader not reaped"));
+        }
+        thread::sleep(POLL);
+    };
+    let cleanup = drain_group(pid, kill);
+    // Publish the reaped leader status only after the case's group and session
+    // are clean. On cleanup error still report the real status once before
+    // propagating the error so the suite stops and later output is not dropped.
+    let code = status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap());
+    println!("FAIL LTP CASE {name} : {code}");
+    cleanup
 }
 
 fn run(path: &Path, name: &str) -> io::Result<()> {
@@ -238,5 +262,57 @@ fn main() -> ExitCode {
             eprintln!("LTP runner: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_term_esrch_with_exited_leader_is_race() {
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe { libc::_exit(0) };
+        }
+        assert!(pid > 0, "fork failed: {}", io::Error::last_os_error());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !exited(pid).unwrap() {
+            assert!(Instant::now() < deadline, "child did not exit");
+            thread::sleep(POLL);
+        }
+        // The child does not own process group pid, so TERM returns ESRCH.
+        let handled = handle_deadline(pid, "race");
+        let cleaned = finish(pid, "race");
+        assert!(handled.is_ok(), "{handled:?}");
+        assert!(cleaned.is_ok(), "{cleaned:?}");
+        let mut raw = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) }, -1);
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
+    fn deadline_term_esrch_with_live_leader_is_error() {
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe {
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        assert!(pid > 0, "fork failed: {}", io::Error::last_os_error());
+        // The child is alive and does not own process group pid, so TERM is ESRCH.
+        let result = handle_deadline(pid, "alive");
+        let alive = exited(pid);
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let mut raw = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut raw, 0) }, pid);
+        let error = result.expect_err("ESRCH without exit must not be swallowed");
+        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+        assert!(!alive.unwrap());
     }
 }
