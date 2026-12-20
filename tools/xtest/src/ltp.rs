@@ -46,12 +46,17 @@ fn advanced(attempt: &mut Attempt, mode: &str) {
     }
 }
 
-// 已审阅的 runner/src/main.rs 内容摘要，对应 Runner 在报告状态后回收组长并扫描
-// /proc 确认同一会话没有剩余成员的清组协议。该值由 scripts/full_run.py 的
-// record_launch 写入 manifest.runner_source_sha256。修改 Runner 后必须先复核清组
-// 与失败停止行为，再更新此常量；未知、缺失或畸形证据均不支持推断清组。
-const REVIEWED_RUNNER_SOURCE_SHA256: &str =
-    "8ce238a3585e5b4bc5a5d31b219ae69a510b571f66914707fca57bfda7cf00b3";
+// 已审阅的 runner/src/main.rs 内容摘要，由 scripts/full_run.py 的 record_launch
+// 写入 manifest.runner_source_sha256。当前摘要对应回收组长并扫描 /proc 确认
+// 同一会话清组后才发布状态，仅在确认组长已退出时容忍到期 TERM 的 ESRCH 竞态，
+// 且清组出错仍发布已取得状态一次并停止后项的 Runner；旧摘要保留用于已审阅历史
+// 证据的重导与查询。修改 Runner 后必须先复核清组与失败停止行为，再更新此列表；
+// 未知、缺失或畸形证据均不支持推断清组。
+const REVIEWED_RUNNER_SOURCE_SHA256: &[&str] = &[
+    "5859ba4124878bbb0360bcfb136cf930d790878a0080eee8c4f9c1e0198f91ff",
+    // 旧版：先发布状态后清组，仅用于已审阅历史证据。
+    "8ce238a3585e5b4bc5a5d31b219ae69a510b571f66914707fca57bfda7cf00b3",
+];
 
 pub fn session_cleanup_supported(manifest: &serde_json::Value) -> bool {
     let hex64 = |value: Option<&serde_json::Value>| {
@@ -63,7 +68,7 @@ pub fn session_cleanup_supported(manifest: &serde_json::Value) -> bool {
         && manifest
             .get("runner_source_sha256")
             .and_then(serde_json::Value::as_str)
-            == Some(REVIEWED_RUNNER_SOURCE_SHA256)
+            .is_some_and(|s| REVIEWED_RUNNER_SOURCE_SHA256.contains(&s))
 }
 
 pub fn parse(
@@ -380,6 +385,7 @@ pub fn parse_classified(
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use sha2::{Digest, Sha256};
 
     use super::*;
 
@@ -580,22 +586,44 @@ mod tests {
     #[test]
     fn session_cleanup_requires_valid_artifact_and_reviewed_source() {
         let runner = "a".repeat(64);
-        let source = "8ce238a3585e5b4bc5a5d31b219ae69a510b571f66914707fca57bfda7cf00b3";
-        assert!(session_cleanup_supported(&json!({
-            "runner_sha256": runner,
-            "runner_source_sha256": source,
-        })));
-        for manifest in [
-            json!({"runner_source_sha256": source}),
-            json!({"runner_sha256": null, "runner_source_sha256": source}),
-            json!({"runner_sha256": runner, "runner_source_sha256": null}),
-            json!({"runner_sha256": runner}),
-            json!({"runner_sha256": runner, "runner_source_sha256": "0".repeat(64)}),
-            json!({"runner_sha256": "a".repeat(63), "runner_source_sha256": source}),
-            json!({"runner_sha256": "g".repeat(64), "runner_source_sha256": source}),
-        ] {
-            assert!(!session_cleanup_supported(&manifest), "{manifest}");
+        let current = format!(
+            "{:x}",
+            Sha256::digest(include_bytes!("../../../runner/src/main.rs"))
+        );
+        let historical = "8ce238a3585e5b4bc5a5d31b219ae69a510b571f66914707fca57bfda7cf00b3";
+        for source in [current.as_str(), historical] {
+            assert!(session_cleanup_supported(&json!({
+                "runner_sha256": runner,
+                "runner_source_sha256": source,
+            })));
+            for manifest in [
+                json!({"runner_source_sha256": source}),
+                json!({"runner_sha256": null, "runner_source_sha256": source}),
+                json!({"runner_sha256": runner, "runner_source_sha256": null}),
+                json!({"runner_sha256": runner}),
+                json!({"runner_sha256": runner, "runner_source_sha256": "0".repeat(64)}),
+                json!({"runner_sha256": "a".repeat(63), "runner_source_sha256": source}),
+                json!({"runner_sha256": "g".repeat(64), "runner_source_sha256": source}),
+            ] {
+                assert!(!session_cleanup_supported(&manifest), "{manifest}");
+            }
         }
+    }
+
+    #[test]
+    fn assertions_after_status_remain_conflicts() {
+        let (a, errors) = runner(
+            "RUN LTP CASE x\nx.c:1: TPASS: ok\nFAIL LTP CASE x : 137\nx.c:2: TFAIL: late\n",
+            &["x"],
+        );
+        assert_eq!(a[0].exit, Some(137));
+        assert_eq!(a[0].count("TPASS"), 1);
+        assert_eq!(a[0].count("TFAIL"), 0);
+        assert_eq!(a[0].outcome(), "conflict");
+        assert!(
+            errors.iter().any(|e| e.contains("assertion after status")),
+            "{errors:?}"
+        );
     }
 
     #[test]
