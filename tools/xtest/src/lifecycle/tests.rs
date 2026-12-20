@@ -20,7 +20,11 @@ use super::*;
 use super::{
     execution::{ExecutionModeOptions, execute_in_mode},
     runtime::PROCESS_LOG,
-    source::{git_path, prepare_invocation, save_source, sha256_hex, snapshot},
+    source::{
+        DiskDigestCache, RunContext, git_path, prepare_invocation, save_source, sha256_hex,
+        snapshot,
+    },
+    timing::Timings,
 };
 
 const FAKE_CONTAINER: &str = r#"#!/usr/bin/env bash
@@ -69,6 +73,24 @@ if len(sys.argv) == 3 and sys.argv[1] == "--plan":
     if os.environ.get("FAKE_MUTATE_IMAGE"):
         with open(Path("testdata", f"sdcard-{arch}.img"), "ab") as stream:
             stream.write(b"changed")
+    if os.environ.get("FAKE_REWRITE_IMAGE"):
+        image = Path("testdata", f"sdcard-{arch}.img")
+        data = bytearray(image.read_bytes())
+        if data:
+            data[0] ^= 0xFF
+        else:
+            data.append(1)
+        stat = image.stat()
+        image.write_bytes(bytes(data))
+        os.utime(image, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    if os.environ.get("FAKE_REPLACE_IMAGE"):
+        image = Path("testdata", f"sdcard-{arch}.img")
+        data = image.read_bytes()
+        stat = image.stat()
+        replacement = image.with_name(image.name + ".replacement")
+        replacement.write_bytes(data)
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        os.replace(replacement, image)
     print(json.dumps(plan), flush=True)
     raise SystemExit(0)
 
@@ -340,6 +362,9 @@ impl Fixture {
             .env_remove("FAKE_PLAN_FAIL")
             .env_remove("FAKE_PLAN_INVALID")
             .env_remove("FAKE_MUTATE_IMAGE")
+            .env_remove("FAKE_REWRITE_IMAGE")
+            .env_remove("FAKE_REPLACE_IMAGE")
+            .env_remove("XTEST_TIMING")
             .env_remove("LTP_PROFILE")
             .env_remove("HELPER_QUIET")
             .env_remove("HELPER_INTERNAL_QUIET")
@@ -967,6 +992,7 @@ fn cancellation_after_started_position_recovers_only_unstarted_suffix() {
     assert_eq!(first_inputs["source_checks"]["prepared"], "verified");
 
     let recover_stage = fixture.tmp.path().join("campaign-cancel-recover");
+    let original_timings = fs::read(stage.join("timings.json")).unwrap();
     let output = fixture.run(&spec, &recover_stage, Some(&stage));
     assert_eq!(
         output.status.code(),
@@ -978,6 +1004,17 @@ fn cancellation_after_started_position_recovers_only_unstarted_suffix() {
         !recover_stage.exists(),
         "successful recovery left empty staging directory"
     );
+    assert_eq!(
+        fs::read(stage.join("timings.json")).unwrap(),
+        original_timings
+    );
+    let recovery_timings: Vec<_> = fs::read_dir(&stage)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("timings-") && name.ends_with(".json"))
+        .collect();
+    assert_eq!(recovery_timings.len(), 1, "{recovery_timings:?}");
     let calls = fixture.calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["cases"], json!(["A.32", "A.32", "B.64"]));
@@ -1028,6 +1065,230 @@ fn changed_prepared_image_stops_before_launch_or_attempt() {
     assert!(fixture.calls().is_empty());
     let campaign = Campaign::open(&stage).unwrap();
     assert!(campaign.rebuild(&stage).unwrap().assignments.is_empty());
+}
+
+#[test]
+fn preparation_reuses_same_arch_disk_baseline_but_relaunches_hash_fully() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec("runner", "rv", Some("musl"), &["A.32"]);
+    spec.invocations.push(InvocationSpec {
+        arch: "rv".into(),
+        libc: Some("glibc".into()),
+        cases: vec!["B.64".into()],
+    });
+    let stage = fixture.tmp.path().join("campaign-prepare-baseline");
+    let output = fixture.run(&spec, &stage, None);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fixture.calls().len(), 2);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("分阶段计时"), "{stderr}");
+    let timings: Value =
+        serde_json::from_slice(&fs::read(stage.join("timings.json")).unwrap()).unwrap();
+    assert_eq!(timings["version"], json!(1));
+    assert_eq!(timings["mode"], json!("runner"));
+    for phase in [
+        "preflight",
+        "prepare",
+        "disk_digest",
+        "pre_launch",
+        "execute",
+    ] {
+        assert!(
+            timings["phases"][phase]["seconds"].is_number(),
+            "missing phase {phase}: {timings}"
+        );
+    }
+    assert_eq!(timings["phases"]["preflight"]["count"], json!(2));
+    assert_eq!(timings["phases"]["prepare"]["count"], json!(2));
+    assert_eq!(timings["phases"]["pre_launch"]["count"], json!(2));
+    assert_eq!(timings["phases"]["execute"]["count"], json!(2));
+    let events = timings["events"].as_array().unwrap();
+    let prepare_disk: Vec<_> = events
+        .iter()
+        .filter(|event| event["phase"] == "disk_digest" && event["stage"] == "prepare")
+        .collect();
+    assert_eq!(prepare_disk.len(), 2, "{timings}");
+    assert_eq!(
+        prepare_disk
+            .iter()
+            .filter(|event| event["cached"] == json!(false))
+            .count(),
+        1
+    );
+    assert_eq!(
+        prepare_disk
+            .iter()
+            .filter(|event| event["cached"] == json!(true))
+            .count(),
+        1
+    );
+    let launch_disk: Vec<_> = events
+        .iter()
+        .filter(|event| event["phase"] == "disk_digest" && event["stage"] == "launch")
+        .collect();
+    assert_eq!(launch_disk.len(), 2, "{timings}");
+    assert!(
+        launch_disk
+            .iter()
+            .all(|event| event["cached"] == json!(false))
+    );
+    assert_eq!(timings["phases"]["disk_digest"]["full_hashes"], json!(3));
+    assert_eq!(timings["phases"]["disk_digest"]["cache_hits"], json!(1));
+}
+
+#[test]
+fn launch_rehash_detects_same_size_rewrite_with_preserved_mtime() {
+    let fixture = Fixture::new();
+    let spec = fixture.spec("full", "rv", None, &[]);
+    let stage = fixture.tmp.path().join("campaign-rewrite-image");
+    let output = fixture
+        .command(&spec, &stage, None)
+        .env("FAKE_REWRITE_IMAGE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(98));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("prepared test image changed"), "{stderr}");
+    assert!(stderr.contains("content digest differs"), "{stderr}");
+    assert!(fixture.calls().is_empty());
+}
+
+#[test]
+fn launch_rejects_image_replaced_with_identical_content() {
+    let fixture = Fixture::new();
+    let spec = fixture.spec("full", "rv", None, &[]);
+    let stage = fixture.tmp.path().join("campaign-replace-image");
+    let output = fixture
+        .command(&spec, &stage, None)
+        .env("FAKE_REPLACE_IMAGE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(98));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("prepared test image changed"), "{stderr}");
+    assert!(
+        stderr.contains("file identity or metadata differs"),
+        "{stderr}"
+    );
+    assert!(fixture.calls().is_empty());
+}
+
+#[test]
+fn timing_view_is_opt_in_and_keeps_default_output_unchanged() {
+    let fixture = Fixture::new();
+    let spec = fixture.spec("full", "rv", None, &[]);
+    let stage = fixture.tmp.path().join("campaign-timing-view");
+    let output = fixture
+        .command(&spec, &stage, None)
+        .env("XTEST_TIMING", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stdout.contains("分阶段计时"), "{stdout}");
+    assert!(stderr.contains("分阶段计时："), "{stderr}");
+    assert!(
+        stderr.contains(&stage.join("timings.json").display().to_string()),
+        "{stderr}"
+    );
+    for label in ["预检", "准备", "盘摘要", "启动前", "执行"] {
+        assert!(stderr.contains(label), "missing `{label}`: {stderr}");
+    }
+    let timings: Value =
+        serde_json::from_slice(&fs::read(stage.join("timings.json")).unwrap()).unwrap();
+    assert_eq!(timings["phases"]["preflight"]["count"], json!(1));
+    assert_eq!(timings["phases"]["prepare"]["count"], json!(1));
+    assert_eq!(timings["phases"]["disk_digest"]["full_hashes"], json!(2));
+    assert_eq!(timings["phases"]["disk_digest"]["cache_hits"], json!(0));
+    assert_eq!(timings["phases"]["pre_launch"]["count"], json!(1));
+    assert_eq!(timings["phases"]["execute"]["count"], json!(1));
+}
+
+#[test]
+fn disk_baseline_cache_reuses_within_run_and_resets_between_runs() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("disk.img");
+    fs::write(&path, b"same image bytes")?;
+    let mut timings = Timings::default();
+    let mut cache = DiskDigestCache::default();
+    let first = cache.baseline("rv", &path, &mut timings)?;
+    assert_eq!(first.digest, sha256_hex(b"same image bytes"));
+    let reused = cache.baseline("rv", &path, &mut timings)?;
+    assert_eq!(reused, first);
+    let rendered = timings.render(Path::new("timings.json"));
+    assert!(
+        rendered.contains("完整哈希 1 次，缓存命中 1 次"),
+        "{rendered}"
+    );
+
+    let replacement = dir.path().join("replacement.img");
+    fs::write(&replacement, b"same image bytes")?;
+    fs::rename(&replacement, &path)?;
+    let error = cache.baseline("rv", &path, &mut timings).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("prepared test image changed"),
+        "{error:#}"
+    );
+
+    let mut fresh_cache = DiskDigestCache::default();
+    let mut fresh_timings = Timings::default();
+    let fresh = fresh_cache.baseline("rv", &path, &mut fresh_timings)?;
+    assert_eq!(fresh.digest, sha256_hex(b"same image bytes"));
+    let rendered = fresh_timings.render(Path::new("timings.json"));
+    assert!(
+        rendered.contains("完整哈希 1 次，缓存命中 0 次"),
+        "{rendered}"
+    );
+
+    fs::write(&path, b"same image bytes changed")?;
+    let error = fresh_cache
+        .baseline("rv", &path, &mut fresh_timings)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("prepared test image changed"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn timing_write_uses_create_new_and_preserves_existing_targets() -> Result<()> {
+    let dir = tempdir()?;
+    let target = dir.path().join("target");
+    fs::write(&target, b"keep")?;
+    let link = dir.path().join("timings.json");
+    std::os::unix::fs::symlink(&target, &link)?;
+    let timings = Timings::default();
+    assert!(
+        timings
+            .write(dir.path(), "timings.json", "full", "campaign", "plan")
+            .is_err()
+    );
+    assert_eq!(fs::read(&target)?, b"keep");
+    assert!(link.symlink_metadata()?.file_type().is_symlink());
+
+    let path = timings.write(dir.path(), "timings-1.json", "full", "campaign", "plan")?;
+    let content = fs::read(&path)?;
+    let value: Value = serde_json::from_slice(&content)?;
+    assert_eq!(value["version"], json!(1));
+    assert!(
+        timings
+            .write(dir.path(), "timings-1.json", "full", "campaign", "plan")
+            .is_err()
+    );
+    assert_eq!(fs::read(&path)?, content);
+    Ok(())
 }
 
 #[test]
@@ -1679,6 +1940,7 @@ fn probe_preparation_archives_source_guest_and_cflags() -> Result<()> {
         guest: false,
         cflags: vec!["-std=c11".into(), "-Werror".into()],
     };
+    let mut context = RunContext::default();
     prepare_invocation(
         &fixture.repo,
         &spec,
@@ -1690,6 +1952,7 @@ fn probe_preparation_archives_source_guest_and_cflags() -> Result<()> {
             worktree_to_stdout: false,
             probe: Some(&options),
         },
+        &mut context,
     )?;
     let inputs: Value = serde_json::from_slice(&fs::read(c_out.join("inputs.json"))?)?;
     let archived = &inputs["replay"]["probe"];
@@ -1708,6 +1971,7 @@ fn probe_preparation_archives_source_guest_and_cflags() -> Result<()> {
         guest: true,
         cflags: vec![],
     };
+    let mut guest_context = RunContext::default();
     prepare_invocation(
         &fixture.repo,
         &spec,
@@ -1719,6 +1983,7 @@ fn probe_preparation_archives_source_guest_and_cflags() -> Result<()> {
             worktree_to_stdout: false,
             probe: Some(&guest),
         },
+        &mut guest_context,
     )?;
     let guest_inputs: Value = serde_json::from_slice(&fs::read(guest_out.join("inputs.json"))?)?;
     assert_eq!(guest_inputs["replay"], json!({"libc": "musl", "cases": []}));
@@ -1740,7 +2005,8 @@ fn prepared_inputs_record_profile_and_timing_exclusive() {
     spec.profile = Some("contest".into());
     spec.timing_exclusive = true;
     let out = fixture.tmp.path().join("prepared-inputs");
-    let (_work_root, _) = prepare_invocation(
+    let mut context = RunContext::default();
+    prepare_invocation(
         &fixture.repo,
         &spec,
         &spec.invocations[0],
@@ -1751,6 +2017,7 @@ fn prepared_inputs_record_profile_and_timing_exclusive() {
             worktree_to_stdout: false,
             probe: None,
         },
+        &mut context,
     )
     .unwrap();
     let inputs: Value =

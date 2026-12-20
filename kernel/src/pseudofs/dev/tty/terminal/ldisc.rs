@@ -207,12 +207,25 @@ enum Processor<R, W> {
     None(SimpleReader<R>, Arc<PollSet>),
 }
 
+struct TaskStop {
+    stop: Arc<AtomicBool>,
+    poll_tx: Arc<PollSet>,
+}
+
+impl Drop for TaskStop {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.poll_tx.wake();
+    }
+}
+
 pub struct LineDiscipline<R, W> {
     terminal: Arc<Terminal>,
     buf_rx: CachingCons<ReadBuf>,
     poll_tx: Arc<PollSet>,
     clear_line_buf: Arc<AtomicBool>,
     processor: Processor<R, W>,
+    _task_stop: Option<TaskStop>,
 }
 
 struct WaitPollable<'a>(Option<&'a Arc<PollSet>>);
@@ -251,21 +264,34 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         };
 
         let poll_tx = Arc::new(PollSet::new());
+        let mut task_stop = None;
         let processor = match config.process_mode {
             ProcessMode::Manual => Processor::Manual(reader),
             ProcessMode::External(register) => {
                 let poll_rx = Arc::new(PollSet::new());
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_task = stop.clone();
                 axtask::spawn_with_name(
                     {
                         let poll_rx = poll_rx.clone();
                         let poll_tx = poll_tx.clone();
                         move || {
                             block_on(poll_fn(|cx| {
+                                if stop_task.load(Ordering::Acquire) {
+                                    return Poll::Ready(());
+                                }
                                 while reader.poll() {
                                     poll_rx.wake();
                                 }
                                 poll_tx.register(cx.waker());
                                 register(cx.waker().clone());
+                                // TaskStop stores the flag before waking
+                                // poll_tx. Re-check after registering so a stop
+                                // either becomes visible here or its wake sees
+                                // this waker.
+                                if stop_task.load(Ordering::Acquire) {
+                                    return Poll::Ready(());
+                                }
                                 while reader.poll() {
                                     poll_rx.wake();
                                 }
@@ -275,6 +301,10 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                     },
                     "tty-reader".into(),
                 );
+                task_stop = Some(TaskStop {
+                    stop,
+                    poll_tx: poll_tx.clone(),
+                });
                 Processor::External(poll_rx)
             }
             ProcessMode::None(poll_rx) => {
@@ -295,6 +325,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             poll_tx,
             clear_line_buf,
             processor,
+            _task_stop: task_stop,
         }
     }
 

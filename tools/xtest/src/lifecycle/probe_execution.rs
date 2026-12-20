@@ -20,7 +20,7 @@ use super::{
         Heartbeat, PROCESS_LOG, container_id, container_image, interrupted, resources, run_logged,
         signals, status_code, toolchain,
     },
-    source::{identity, prepare_invocation, uuid_hex},
+    source::{RunContext, identity, prepare_invocation, uuid_hex},
 };
 
 #[derive(Clone, Debug)]
@@ -245,7 +245,10 @@ pub(crate) fn execute_probe(
     let mut should_verify = false;
     let mut host_status_code: Option<u8> = None;
     let outcome = (|| -> Result<()> {
-        let (work_root, mut inputs) = prepare_invocation(
+        let pool = host_pool()?;
+        pool.check_timing_conflict()?;
+        let mut context = RunContext::default();
+        let prepared = prepare_invocation(
             root,
             &spec,
             &spec.invocations[0],
@@ -256,7 +259,10 @@ pub(crate) fn execute_probe(
                 worktree_to_stdout: false,
                 probe: Some(options),
             },
+            &mut context,
         )?;
+        let work_root = prepared.work_root;
+        let mut inputs = prepared.inputs;
         result.run_id = inputs
             .get("run_id")
             .and_then(Value::as_str)
@@ -304,7 +310,7 @@ pub(crate) fn execute_probe(
             ("la", value) => PortRequest::Fixed(value.parse().context("invalid HOSTFWD_PORT")?),
             _ => PortRequest::Disabled,
         };
-        let lease = host_pool()?.try_acquire_vm(VmRequest::normal(memory, port))?;
+        let lease = pool.try_acquire_vm(VmRequest::normal(memory, port))?;
         let mut command = Command::new("bash");
         command
             .current_dir(&work_root)

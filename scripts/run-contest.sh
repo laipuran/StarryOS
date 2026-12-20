@@ -114,7 +114,9 @@ unit: sectors
 start=2048,size=2048,type=83
 start=4096,size=61440,type=06
 EOF
-    mkfs.vfat -F 16 --offset=4096 -n STARTEST "$vfat_disk" 30720
+    # Match the contest runner disk's FAT16 BPB (reserved_sectors=1).
+    # Without disabling structure alignment, mkfs.fat overrides -R 1 to 4.
+    mkfs.vfat -F 16 -a -R 1 --offset=4096 -n STARTEST "$vfat_disk" 30720
     printf '%s\n' 'StarryOS VFAT mount verification' > "$vfat_fixture_dir/mount-marker.txt"
     mcopy -i "$vfat_disk@@2097152" \
         "$vfat_fixture_dir/mount-marker.txt" ::/mount-marker.txt

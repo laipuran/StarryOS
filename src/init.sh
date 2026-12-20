@@ -13,6 +13,10 @@ prepare_libc() {
 	fi
 
 	"$libc_busybox" --install -s "$prepared_libc"
+	# basic_testcode.sh invokes this helper directly, but the image ships it as 0644.
+	if [ -f "$prepared_libc/basic/run-all.sh" ]; then
+		"$libc_busybox" chmod u+x "$prepared_libc/basic/run-all.sh"
+	fi
 	if [ "$prepared_libc" = /musl ]; then
 		case "$test_arch" in
 			riscv64) musl_loaders='ld-musl-riscv64.so.1 ld-musl-riscv64-sf.so.1' ;;

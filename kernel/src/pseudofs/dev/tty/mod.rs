@@ -5,7 +5,12 @@ mod pty;
 mod terminal;
 
 use alloc::sync::{Arc, Weak};
-use core::{any::Any, ops::Deref, sync::atomic::Ordering, task::Context};
+use core::{
+    any::Any,
+    ops::Deref,
+    sync::atomic::{AtomicU32, Ordering},
+    task::Context,
+};
 
 use axerrno::{AxError, AxResult};
 use axfs_ng_vfs::NodeFlags;
@@ -29,7 +34,12 @@ pub use self::{
     pts::PtsDir,
     pty::PtyDriver,
 };
-use crate::{pseudofs::DeviceOps, task::AsThread};
+use crate::{
+    pseudofs::{Device, DeviceOps},
+    task::AsThread,
+};
+
+const NO_PTS_SLOT: u32 = u32::MAX;
 
 /// Tty device
 pub struct Tty<R, W> {
@@ -38,6 +48,8 @@ pub struct Tty<R, W> {
     ldisc: Mutex<LineDiscipline<R, W>>,
     writer: W,
     is_ptm: bool,
+    pty_slave: Mutex<Option<Arc<Device>>>,
+    pts_slot: AtomicU32,
 }
 
 impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
@@ -51,7 +63,18 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
             ldisc,
             writer,
             is_ptm,
+            pty_slave: Mutex::new(None),
+            pts_slot: AtomicU32::new(NO_PTS_SLOT),
         })
+    }
+}
+
+impl<R, W> Drop for Tty<R, W> {
+    fn drop(&mut self) {
+        let slot = self.pts_slot.load(Ordering::Acquire);
+        if slot != NO_PTS_SLOT {
+            pts::remove_slave(slot);
+        }
     }
 }
 
@@ -72,6 +95,14 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
 
     pub fn pty_number(&self) -> u32 {
         self.terminal.pty_number.load(Ordering::Acquire)
+    }
+
+    pub fn set_pty_slave(&self, slave: Arc<Device>) {
+        *self.pty_slave.lock() = Some(slave);
+    }
+
+    pub fn set_pts_slot(&self, pty_number: u32) {
+        self.pts_slot.store(pty_number, Ordering::Release);
     }
 }
 

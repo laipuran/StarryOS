@@ -18,3 +18,7 @@ tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+# Disk image hashing dominates xtest preparation; keep sha2 optimized in dev builds.
+[profile.dev.package.sha2]
+opt-level = 3

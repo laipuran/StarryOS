@@ -3617,6 +3617,64 @@ fn simulated_runs_use_private_resource_pool_and_respect_explicit_pool() {
 }
 
 #[test]
+fn probe_timing_exclusive_conflict_fails_before_preparing_evidence() {
+    let harness = Harness::new();
+    let blocked = harness._tmp.path().join("blocked-probe-resources");
+    let pool = ResourcePool::open(&blocked, ResourceConfig::new(1, 64).unwrap()).unwrap();
+    let _lease = pool
+        .try_acquire_vm(VmRequest::timing_exclusive(1024, PortRequest::Disabled))
+        .unwrap();
+    let calls = harness._tmp.path().join("probe-conflict-calls.jsonl");
+    let calls_arg = calls.display().to_string();
+
+    let output = harness.xtest(
+        &["--json", "probe", "rv", "probe.c"],
+        &[
+            ("XTEST_RESOURCE_DIR", blocked.to_str().unwrap()),
+            ("FAKE_CALL_LOG", calls_arg.as_str()),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout={}\nstderr={}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let document = json_document(&output);
+    let data = &document["data"];
+    assert_eq!(data["mode"], json!("probe"));
+    assert_eq!(data["exit_code"], json!(1));
+    assert_eq!(data["exit_class"], json!("infrastructure_failure"));
+    let target = &data["targets"][0];
+    assert_eq!(target["arch"], json!("rv"));
+    assert_eq!(target["libc"], json!("musl"));
+    assert_eq!(target["exit_code"], json!(1));
+    assert_eq!(target["exit_class"], json!("infrastructure_failure"));
+    assert!(
+        target["errors"]
+            .as_array()
+            .is_some_and(|errors| errors.iter().any(|error| {
+                error.as_str().is_some_and(|text| {
+                    text.contains("a timing experiment holds exclusive VM admission")
+                })
+            })),
+        "{target}"
+    );
+    let evidence = Path::new(target["evidence"].as_str().expect("probe evidence path"));
+    assert!(
+        !evidence.exists(),
+        "admission conflict must fail before evidence preparation: {}",
+        evidence.display()
+    );
+    assert!(
+        !calls.exists(),
+        "admission conflict must not launch the probe: {}",
+        calls.display()
+    );
+}
+
+#[test]
 fn full_does_not_call_runner_preflight() {
     let harness = Harness::new();
     let calls = harness._tmp.path().join("full-no-preflight-calls.jsonl");

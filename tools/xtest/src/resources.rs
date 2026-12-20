@@ -385,6 +385,32 @@ impl ResourcePool {
         self.config
     }
 
+    fn try_lock_timing(&self) -> Result<Option<File>, ResourceError> {
+        let timing = open_lock_file(&self.timing_path)?;
+        if !try_flock_exclusive(&timing)
+            .map_err(|error| path_error("cannot lock timing admission", &self.timing_path, error))?
+        {
+            return Ok(None);
+        }
+        Ok(Some(timing))
+    }
+
+    /// Cheap advisory check for an active timing-exclusive experiment.
+    ///
+    /// Takes the admission gate only long enough to probe the timing lock, without
+    /// reserving memory, a job slot or a port. This never replaces
+    /// [`Self::try_acquire_vm`]: a timing experiment can start after this returns,
+    /// so callers must still acquire a lease before launch.
+    pub fn check_timing_conflict(&self) -> Result<(), ResourceError> {
+        let gate = open_lock_file(&self.gate_path)?;
+        gate.lock()
+            .map_err(|error| path_error("cannot lock admission gate", &self.gate_path, error))?;
+        match self.try_lock_timing()? {
+            Some(_) => Ok(()),
+            None => Err(Unavailable::TimingExperimentActive.into()),
+        }
+    }
+
     /// Attempt to admit one VM. Never waits for capacity, job slots, ports or timing
     /// exclusivity; retryable contention is reported as [`ResourceError::Unavailable`].
     ///
@@ -397,12 +423,10 @@ impl ResourcePool {
         gate.lock()
             .map_err(|error| path_error("cannot lock admission gate", &self.gate_path, error))?;
 
-        let timing = open_lock_file(&self.timing_path)?;
-        if !try_flock_exclusive(&timing)
-            .map_err(|error| path_error("cannot lock timing admission", &self.timing_path, error))?
-        {
-            return Err(Unavailable::TimingExperimentActive.into());
-        }
+        let timing = match self.try_lock_timing()? {
+            Some(timing) => timing,
+            None => return Err(Unavailable::TimingExperimentActive.into()),
+        };
         let (active, reserved) = self.scan_active_vms()?;
         if request.mode == VmMode::TimingExclusive && active > 0 {
             return Err(Unavailable::NormalTaskActive.into());
@@ -942,6 +966,38 @@ mod tests {
         drop(timing_lease);
 
         pool.try_acquire_vm(normal).unwrap();
+    }
+
+    #[test]
+    fn timing_conflict_check_is_advisory_and_does_not_reserve_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = make_pool(dir.path(), 2 * GIB, 1, 4 * GIB);
+        let normal = VmRequest::normal(GIB, PortRequest::Disabled);
+        let timing = VmRequest::timing_exclusive(GIB, PortRequest::Disabled);
+
+        // A normal lease does not count as timing-exclusive contention.
+        let normal_lease = pool.try_acquire_vm(normal.clone()).unwrap();
+        pool.check_timing_conflict().unwrap();
+        drop(normal_lease);
+
+        let timing_lease = pool.try_acquire_vm(timing.clone()).unwrap();
+        assert_eq!(
+            unavailable(pool.check_timing_conflict().unwrap_err()),
+            Unavailable::TimingExperimentActive
+        );
+        // The check neither consumes nor releases the active experiment's locks.
+        assert_eq!(
+            unavailable(pool.try_acquire_vm(normal.clone()).unwrap_err()),
+            Unavailable::TimingExperimentActive
+        );
+        assert_eq!(
+            unavailable(pool.try_acquire_vm(timing.clone()).unwrap_err()),
+            Unavailable::TimingExperimentActive
+        );
+        drop(timing_lease);
+        pool.check_timing_conflict().unwrap();
+        pool.try_acquire_vm(normal).unwrap();
+        pool.check_timing_conflict().unwrap();
     }
 
     #[test]
