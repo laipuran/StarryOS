@@ -1,5 +1,8 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::task::Context;
+use core::{
+    sync::atomic::{AtomicUsize, Ordering},
+    task::Context,
+};
 
 use async_channel::TryRecvError;
 use async_trait::async_trait;
@@ -20,30 +23,89 @@ struct Packet {
     data: Vec<u8>,
     cmsg: Vec<CMsgData>,
     sender: UnixSocketAddr,
+    cost: usize,
 }
 
+// Linux accounts each queued datagram with skb overhead against the socket
+// send buffer (278 one-byte datagrams with the default 212992-byte budget).
+const DGRAM_OVERHEAD: usize = 768;
+const DGRAM_BUF_SIZE: usize = 212_992;
+
+fn try_reserve(queued: &AtomicUsize, cost: usize) -> bool {
+    let mut current = queued.load(Ordering::Relaxed);
+    loop {
+        if current + cost > DGRAM_BUF_SIZE {
+            return false;
+        }
+        match queued.compare_exchange_weak(
+            current,
+            current + cost,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn release(queued: &AtomicUsize, cost: usize) {
+    queued.fetch_sub(cost, Ordering::AcqRel);
+}
+
+struct RecvQueue {
+    rx: async_channel::Receiver<Packet>,
+    poll: Arc<PollSet>,
+    queued: Arc<AtomicUsize>,
+}
+
+#[derive(Clone)]
 struct Channel {
     data_tx: async_channel::Sender<Packet>,
     poll_update: Arc<PollSet>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Channel {
+    fn has_space(&self) -> bool {
+        self.queued.load(Ordering::Relaxed) + DGRAM_OVERHEAD <= DGRAM_BUF_SIZE
+    }
 }
 
 pub struct Bind {
     data_tx: async_channel::Sender<Packet>,
     poll_update: Arc<PollSet>,
+    queued: Arc<AtomicUsize>,
 }
 impl Bind {
     fn connect(&self) -> Channel {
-        let tx = self.data_tx.clone();
         Channel {
-            data_tx: tx,
+            data_tx: self.data_tx.clone(),
             poll_update: self.poll_update.clone(),
+            queued: self.queued.clone(),
+        }
+    }
+}
+
+struct QueueWaiter<'a> {
+    poll: &'a PollSet,
+}
+
+impl Pollable for QueueWaiter<'_> {
+    fn poll(&self) -> IoEvents {
+        IoEvents::OUT
+    }
+
+    fn register(&self, context: &mut Context<'_>, events: IoEvents) {
+        if events.contains(IoEvents::OUT) {
+            self.poll.register(context.waker());
         }
     }
 }
 
 /// Datagram transport for Unix domain sockets.
 pub struct DgramTransport {
-    data_rx: Mutex<Option<(async_channel::Receiver<Packet>, Arc<PollSet>)>>,
+    data_rx: Mutex<Option<RecvQueue>>,
     connected: RwLock<Option<Channel>>,
     local_addr: RwLock<UnixSocketAddr>,
     poll_state: Arc<PollSet>,
@@ -63,11 +125,7 @@ impl DgramTransport {
         }
     }
 
-    fn new_connected(
-        data_rx: (async_channel::Receiver<Packet>, Arc<PollSet>),
-        connected: Channel,
-        pid: u32,
-    ) -> Self {
+    fn new_connected(data_rx: RecvQueue, connected: Channel, pid: u32) -> Self {
         DgramTransport {
             data_rx: Mutex::new(Some(data_rx)),
             connected: RwLock::new(Some(connected)),
@@ -84,19 +142,31 @@ impl DgramTransport {
         let (tx2, rx2) = async_channel::unbounded();
         let poll1 = Arc::new(PollSet::new());
         let poll2 = Arc::new(PollSet::new());
+        let queued1 = Arc::new(AtomicUsize::new(0));
+        let queued2 = Arc::new(AtomicUsize::new(0));
         let transport1 = DgramTransport::new_connected(
-            (rx1, poll1.clone()),
+            RecvQueue {
+                rx: rx1,
+                poll: poll1.clone(),
+                queued: queued1.clone(),
+            },
             Channel {
                 data_tx: tx2,
                 poll_update: poll2.clone(),
+                queued: queued2.clone(),
             },
             pid,
         );
         let transport2 = DgramTransport::new_connected(
-            (rx2, poll2.clone()),
+            RecvQueue {
+                rx: rx2,
+                poll: poll2.clone(),
+                queued: queued2,
+            },
             Channel {
                 data_tx: tx1,
-                poll_update: poll1.clone(),
+                poll_update: poll1,
+                queued: queued1,
             },
             pid,
         );
@@ -152,11 +222,17 @@ impl TransportOps for DgramTransport {
         }
         let (tx, rx) = async_channel::unbounded();
         let poll_update = Arc::new(PollSet::new());
+        let queued = Arc::new(AtomicUsize::new(0));
         *slot = Some(Bind {
             data_tx: tx,
             poll_update: poll_update.clone(),
+            queued: queued.clone(),
         });
-        *guard = Some((rx, poll_update));
+        *guard = Some(RecvQueue {
+            rx,
+            poll: poll_update,
+            queued,
+        });
         self.local_addr.write().clone_from(local_addr);
         self.poll_state.wake();
         Ok(())
@@ -186,49 +262,64 @@ impl TransportOps for DgramTransport {
         let mut message = Vec::new();
         src.read_to_end(&mut message)?;
         let len = message.len();
-        let packet = Packet {
+        let cost = len.saturating_add(DGRAM_OVERHEAD);
+        if cost > DGRAM_BUF_SIZE {
+            return Err(AxError::NoMemory);
+        }
+        let mut packet = Some(Packet {
             data: message,
             cmsg: options.cmsg,
             sender: self.local_addr.read().clone(),
-        };
+            cost,
+        });
 
-        let connected = self.connected.read();
-        if let Some(addr) = options.to {
+        let channel = if let Some(addr) = options.to {
             let addr = addr.into_unix()?;
             with_slot(&addr, |slot| {
-                let channel = {
-                    let bind = slot.dgram.lock();
-                    bind.as_ref()
-                        .map(|bind| (bind.data_tx.clone(), bind.poll_update.clone()))
-                };
-                let Some((data_tx, poll_update)) = channel else {
-                    return Err(AxError::NotConnected);
-                };
-                data_tx
-                    .try_send(packet)
-                    .map_err(|_| AxError::BrokenPipe)?;
-                poll_update.wake();
-                Ok(())
-            })?;
-        } else if let Some(chan) = connected.as_ref() {
-            chan.data_tx
-                .try_send(packet)
-                .map_err(|_| AxError::BrokenPipe)?;
-            chan.poll_update.wake();
+                let bind = slot.dgram.lock();
+                bind.as_ref()
+                    .map(Bind::connect)
+                    .ok_or(AxError::NotConnected)
+            })?
+        } else if let Some(chan) = self.connected.read().as_ref() {
+            chan.clone()
         } else {
             return Err(AxError::NotConnected);
-        }
-        Ok(len)
+        };
+
+        let waiter = QueueWaiter {
+            poll: &channel.poll_update,
+        };
+        self.general.send_poller(&waiter, || {
+            if channel.data_tx.is_closed() {
+                return Err(AxError::BrokenPipe);
+            }
+            if !try_reserve(&channel.queued, cost) {
+                return Err(AxError::WouldBlock);
+            }
+            let packet = packet.take().expect("packet taken after enqueue");
+            if channel.data_tx.try_send(packet).is_err() {
+                release(&channel.queued, cost);
+                return Err(AxError::BrokenPipe);
+            }
+            channel.poll_update.wake();
+            Ok(len)
+        })
     }
 
     fn recv(&self, mut dst: impl Write, mut options: RecvOptions) -> AxResult<usize> {
         self.general.recv_poller(self, move || {
             let mut guard = self.data_rx.lock();
-            let Some((rx, _)) = guard.as_mut() else {
+            let Some(recv) = guard.as_mut() else {
                 return Err(AxError::NotConnected);
             };
 
-            let Packet { data, cmsg, sender } = match rx.try_recv() {
+            let Packet {
+                data,
+                cmsg,
+                sender,
+                cost,
+            } = match recv.rx.try_recv() {
                 Ok(packet) => packet,
                 Err(TryRecvError::Empty) => {
                     return Err(AxError::WouldBlock);
@@ -237,6 +328,8 @@ impl TransportOps for DgramTransport {
                     return Ok(0);
                 }
             };
+            release(&recv.queued, cost);
+            recv.poll.wake();
             let count = dst.write(&data)?;
             if count < data.len() {
                 warn!("UDP message truncated: {} -> {} bytes", data.len(), count);
@@ -263,19 +356,30 @@ impl TransportOps for DgramTransport {
 
 impl Pollable for DgramTransport {
     fn poll(&self) -> IoEvents {
-        let mut events = IoEvents::OUT;
-        if let Some((rx, _)) = self.data_rx.lock().as_ref() {
-            events.set(IoEvents::IN, !rx.is_empty());
+        let mut events = IoEvents::empty();
+        if let Some(recv) = self.data_rx.lock().as_ref() {
+            events.set(IoEvents::IN, !recv.rx.is_empty());
+        }
+        if let Some(chan) = self.connected.read().as_ref() {
+            events.set(IoEvents::OUT, chan.has_space());
+        } else {
+            events.set(IoEvents::OUT, true);
         }
         events
     }
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
-        if let Some((_, poll)) = self.data_rx.lock().as_ref()
+        if let Some(recv) = self.data_rx.lock().as_ref()
             && events.contains(IoEvents::IN)
         {
-            poll.register(context.waker());
+            recv.poll.register(context.waker());
         }
+        if events.contains(IoEvents::OUT)
+            && let Some(chan) = self.connected.read().as_ref()
+        {
+            chan.poll_update.register(context.waker());
+        }
+        self.poll_state.register(context.waker());
     }
 }
 
@@ -283,6 +387,9 @@ impl Drop for DgramTransport {
     fn drop(&mut self) {
         if let Some(chan) = self.connected.write().take() {
             chan.poll_update.wake();
+        }
+        if let Some(recv) = self.data_rx.lock().take() {
+            recv.poll.wake();
         }
         let local_addr = self.local_addr.read().clone();
         super::release_abstract_dgram(&local_addr);
