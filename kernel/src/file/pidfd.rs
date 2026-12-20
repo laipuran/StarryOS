@@ -85,15 +85,17 @@ impl FileLike for PidFd {
 
 impl Pollable for PidFd {
     fn poll(&self) -> IoEvents {
-        let mut events = IoEvents::empty();
-        events.set(
-            IoEvents::IN,
-            self.proc_data.strong_count() > 0
+        // Exit marks the process zombie before waking exit_event, while its
+        // task may still retain ProcessData until garbage collection.
+        let alive = self.proc_data.upgrade().is_some_and(|data| {
+            !data.proc.is_zombie()
                 && self
                     .thread_exit
                     .as_ref()
-                    .is_none_or(|it| !it.load(Ordering::Acquire)),
-        );
+                    .is_none_or(|it| !it.load(Ordering::Acquire))
+        });
+        let mut events = IoEvents::empty();
+        events.set(IoEvents::IN, !alive);
         events
     }
 

@@ -1,18 +1,44 @@
-use alloc::sync::Arc;
+use alloc::{collections::BTreeMap, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use axerrno::{AxError, AxResult};
 use axhal::uspace::UserContext;
 use axtask::{TaskInner, current};
 use linux_raw_sys::general::CAP_KILL;
+use spin::RwLock;
 use starry_process::Pid;
 use starry_signal::{
     DefaultSignalAction, SignalDisposition, SignalInfo, SignalOSAction, SignalSet, Signo,
 };
 
 use super::{
-    AsThread, ProcessData, Thread, do_exit, get_process_data, get_process_group, get_task,
+    AsThread, CredentialIds, ProcessData, Thread, do_exit, get_process_data, get_process_group,
+    get_task,
 };
+
+#[derive(Clone, Copy)]
+struct ZombieSignalInfo {
+    credentials: CredentialIds,
+    session_id: Pid,
+}
+
+static ZOMBIE_SIGNAL_TABLE: RwLock<BTreeMap<Pid, ZombieSignalInfo>> = RwLock::new(BTreeMap::new());
+
+/// Retains the signal-permission identity of an exited process until it is reaped.
+pub fn record_zombie_signal_info(pid: Pid, credentials: CredentialIds, session_id: Pid) {
+    ZOMBIE_SIGNAL_TABLE.write().insert(
+        pid,
+        ZombieSignalInfo {
+            credentials,
+            session_id,
+        },
+    );
+}
+
+/// Drops the retained zombie identity once the process is reaped.
+pub fn clear_zombie_signal_info(pid: Pid) {
+    ZOMBIE_SIGNAL_TABLE.write().remove(&pid);
+}
 
 pub fn check_signals(
     thr: &Thread,
@@ -130,18 +156,14 @@ pub(super) fn send_signal_thread_inner(task: &TaskInner, thr: &Thread, sig: Sign
     }
 }
 
-fn check_user_signal_permission(
-    target: &Arc<ProcessData>,
+fn check_user_signal_permission_creds(
+    target_creds: CredentialIds,
+    target_session: Pid,
     sig: Option<&SignalInfo>,
 ) -> AxResult<()> {
     let curr = current();
     let caller = &curr.as_thread().proc_data;
-    if Arc::ptr_eq(caller, target) {
-        return Ok(());
-    }
-
     let caller_creds = caller.credentials();
-    let target_creds = target.credentials();
     if caller_creds.real_uid == target_creds.real_uid
         || caller_creds.real_uid == target_creds.saved_uid
         || caller_creds.effective_uid == target_creds.real_uid
@@ -152,7 +174,7 @@ fn check_user_signal_permission(
 
     if let Some(sig) = sig
         && sig.signo() == Signo::SIGCONT
-        && caller.proc.group().session().sid() == target.proc.group().session().sid()
+        && caller.proc.group().session().sid() == target_session
     {
         return Ok(());
     }
@@ -163,6 +185,22 @@ fn check_user_signal_permission(
     }
 
     Err(AxError::OperationNotPermitted)
+}
+
+fn check_user_signal_permission(
+    target: &Arc<ProcessData>,
+    sig: Option<&SignalInfo>,
+) -> AxResult<()> {
+    let curr = current();
+    let caller = &curr.as_thread().proc_data;
+    if Arc::ptr_eq(caller, target) {
+        return Ok(());
+    }
+    check_user_signal_permission_creds(
+        target.credentials(),
+        target.proc.group().session().sid(),
+        sig,
+    )
 }
 
 /// Sends a signal to a thread.
@@ -222,7 +260,25 @@ fn send_signal_to_process_with_policy(
     sig: Option<SignalInfo>,
     protect_init: bool,
 ) -> AxResult<()> {
-    let proc_data = get_process_data(pid)?;
+    let proc_data = match get_process_data(pid) {
+        Ok(data) if !data.proc.is_reaped() => data,
+        Ok(_) => return Err(AxError::NoSuchProcess),
+        Err(error) => {
+            // ProcessData is released when the last task exits, but the PID
+            // stays valid until the zombie is reaped by wait.
+            let Some(info) = ZOMBIE_SIGNAL_TABLE.read().get(&pid).copied() else {
+                return Err(error);
+            };
+            if protect_init {
+                check_user_signal_permission_creds(
+                    info.credentials,
+                    info.session_id,
+                    sig.as_ref(),
+                )?;
+            }
+            return Ok(());
+        }
+    };
 
     if protect_init {
         check_user_signal_permission(&proc_data, sig.as_ref())?;

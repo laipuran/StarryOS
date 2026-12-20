@@ -15,7 +15,7 @@ use linux_raw_sys::general::{
 use starry_process::{Pid, Process};
 use starry_vm::{VmMutPtr, VmPtr};
 
-use crate::task::{AsThread, release_pid};
+use crate::task::{AsThread, clear_zombie_signal_info, release_pid};
 
 bitflags! {
     #[derive(Debug)]
@@ -130,6 +130,7 @@ pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isiz
         if let Some(child) = children.iter().find(|child| child.is_zombie()) {
             let child_pid = child.pid();
             if !options.contains(WaitOptions::WNOWAIT) {
+                clear_zombie_signal_info(child_pid);
                 child.free();
                 release_pid(child_pid);
             }
@@ -237,6 +238,7 @@ pub fn sys_waitid(
             let child_pid = child.pid();
             write_info(child_pid, code, status)?;
             if !options.contains(WaitOptions::WNOWAIT) {
+                clear_zombie_signal_info(child_pid);
                 child.free();
                 release_pid(child_pid);
             }
