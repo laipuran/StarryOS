@@ -1,4 +1,10 @@
-use alloc::{borrow::Cow, boxed::Box, string::ToString, sync::Arc, vec::Vec};
+use alloc::{
+    borrow::Cow,
+    boxed::Box,
+    string::ToString,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::sync::atomic::Ordering;
 
 use axerrno::{AxError, AxResult};
@@ -8,26 +14,40 @@ use kspin::SpinNoIrq;
 
 use crate::pseudofs::{Device, NodeOpsMux, SimpleDirOps, SimpleFs, dev::tty::pty::PtyDriver};
 
-static PTS_TABLE: SpinNoIrq<FlattenObjects<Arc<Device>, 16>> =
+static PTS_TABLE: SpinNoIrq<FlattenObjects<Weak<Device>, 16>> =
     SpinNoIrq::new(FlattenObjects::new());
 
-pub fn add_slave(fs: Arc<SimpleFs>, pty: Arc<PtyDriver>) -> AxResult<u32> {
+pub fn add_slave(fs: Arc<SimpleFs>, pty: Arc<PtyDriver>) -> AxResult<(Arc<Device>, u32)> {
     let terminal = pty.terminal.clone();
-    let mut table = PTS_TABLE.lock();
-    let pty_number = table
-        .add(Device::new(
-            fs,
-            NodeType::CharacterDevice,
-            DeviceId::default(),
-            pty,
-        ))
-        .map_err(|_| AxError::TooManyOpenFiles)? as u32;
+    let device = Device::new(
+        fs,
+        NodeType::CharacterDevice,
+        DeviceId::default(),
+        pty.clone(),
+    );
+    // Reserve the slot first, but publish the device only after its number,
+    // device ID and cleanup token are initialized. Lookups see NotFound until
+    // then instead of a half-initialized slave device.
+    let pty_number = {
+        let mut table = PTS_TABLE.lock();
+        table
+            .add(Weak::new())
+            .map_err(|_| AxError::TooManyOpenFiles)? as u32
+    };
     terminal.pty_number.store(pty_number, Ordering::Release);
-    table
-        .get(pty_number as usize)
-        .unwrap()
-        .set_device_id(DeviceId::new(136, pty_number));
-    Ok(pty_number)
+    device.set_device_id(DeviceId::new(136, pty_number));
+    pty.set_pts_slot(pty_number);
+    {
+        let mut table = PTS_TABLE.lock();
+        *table
+            .get_mut(pty_number as usize)
+            .expect("reserved pts slot") = Arc::downgrade(&device);
+    }
+    Ok((device, pty_number))
+}
+
+pub(super) fn remove_slave(pty_number: u32) {
+    PTS_TABLE.lock().remove(pty_number as usize);
 }
 
 /// /dev/pts directory
@@ -45,7 +65,15 @@ impl SimpleDirOps for PtsDir {
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
         let id = name.parse::<usize>().map_err(|_| AxError::InvalidData)?;
-        let pty = PTS_TABLE.lock().get(id).ok_or(AxError::NotFound)?.clone();
+        let pty = PTS_TABLE
+            .lock()
+            .get(id)
+            .and_then(Weak::upgrade)
+            .ok_or(AxError::NotFound)?;
         Ok(NodeOpsMux::File(pty))
+    }
+
+    fn is_cacheable(&self) -> bool {
+        false
     }
 }

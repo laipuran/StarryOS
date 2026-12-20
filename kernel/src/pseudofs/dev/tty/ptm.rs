@@ -10,8 +10,8 @@ pub struct Ptmx(pub Arc<SimpleFs>);
 impl Ptmx {
     pub fn create_pty(&self) -> AxResult<(Arc<Device>, u32)> {
         let (master, slave) = super::pty::create_pty_pair();
-        super::pts::add_slave(self.0.clone(), slave)?;
-        let pty_number = master.pty_number();
+        let (slave_device, pty_number) = super::pts::add_slave(self.0.clone(), slave)?;
+        master.set_pty_slave(slave_device);
         let device = Device::new(
             self.0.clone(),
             NodeType::CharacterDevice,
