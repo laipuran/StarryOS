@@ -282,16 +282,15 @@ impl<Hal: SystemHal> InodeRef<Hal> {
                 self.write_bytes(fblock * block_size as u64, &EMPTY[..block_size as usize])?;
             }
 
-            // Clear the last block extended part
-            let old_last_block = (cur_len / block_size as u64) as u32;
-            let old_block_start = (cur_len - (old_last_block as u64 * block_size as u64)) as usize;
-            let fblock = self.init_inode_fblock(old_last_block)?;
-            assert!(fblock != 0, "fblock should not be zero");
-            let length = block_size as usize - old_block_start;
-            self.write_bytes(
-                fblock * block_size as u64 + old_block_start as u64,
-                &EMPTY[..length],
-            )?;
+            // Newly allocated blocks are already zeroed. Only an existing
+            // partial block can expose old bytes between the two EOFs.
+            let tail = cur_len % block_size as u64;
+            if tail != 0 {
+                let fblock = self.init_inode_fblock(old_blocks - 1)?;
+                assert!(fblock != 0, "fblock should not be zero");
+                let length = (len - cur_len).min(block_size as u64 - tail);
+                self.write_bytes(fblock * block_size as u64 + tail, &EMPTY[..length as usize])?;
+            }
 
             unsafe {
                 ext4_inode_set_size(self.inner.inode, len);
