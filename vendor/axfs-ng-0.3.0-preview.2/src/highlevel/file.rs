@@ -4,7 +4,6 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    num::NonZeroUsize,
     ops::Range,
     sync::atomic::{AtomicU8, Ordering},
     task::Context,
@@ -321,6 +320,9 @@ impl Default for OpenOptions {
 }
 
 const PAGE_SIZE: usize = 4096;
+const BASE_CACHE_PAGES: usize = 64;
+const MAX_CACHE_PAGES: usize = 4 * 1024 * 1024 / PAGE_SIZE;
+const CACHE_GROWTH_LIMIT: usize = 16 * 1024 * 1024;
 // Tmpfs data has no backing store. Leave room for faults during process and mount cleanup.
 const TMPFS_RESERVE_PAGES: usize = 8 * 1024 * 1024 / PAGE_SIZE;
 
@@ -389,13 +391,6 @@ struct CachedFileShared {
 impl CachedFileShared {
     pub fn new() -> Self {
         Self {
-            page_cache: Mutex::new(LruCache::new(NonZeroUsize::new(64).unwrap())),
-            evict_listeners: Mutex::new(LinkedList::default()),
-        }
-    }
-
-    pub fn new_unbounded() -> Self {
-        Self {
             page_cache: Mutex::new(LruCache::unbounded()),
             evict_listeners: Mutex::new(LinkedList::default()),
         }
@@ -446,13 +441,11 @@ impl CachedFile {
         let shared = if let Some(shared) = guard.get::<FileUserData>().and_then(|it| it.get()) {
             shared
         } else {
-            let (shared, user_data) = if in_memory {
-                let shared = Arc::new(CachedFileShared::new_unbounded());
-                (shared.clone(), FileUserData::Strong(shared))
+            let shared = Arc::new(CachedFileShared::new());
+            let user_data = if in_memory {
+                FileUserData::Strong(shared.clone())
             } else {
-                let shared = Arc::new(CachedFileShared::new());
-                let user_data = FileUserData::Weak(Arc::downgrade(&shared));
-                (shared, user_data)
+                FileUserData::Weak(Arc::downgrade(&shared))
             };
             guard.insert(user_data);
             shared
@@ -537,7 +530,14 @@ impl CachedFile {
             return Ok((cache.get_mut(&pn).unwrap(), None));
         }
         let mut evicted = None;
-        if cache.len() == cache.cap().get() {
+        // Grow active files on demand. Keep the original eviction policy under
+        // memory pressure and avoid reserving a large hash table for every open.
+        if !self.in_memory
+            && cache.len() >= BASE_CACHE_PAGES
+            && (cache.len() >= MAX_CACHE_PAGES
+                || global_allocator().usages().get(UsageKind::PageCache) >= CACHE_GROWTH_LIMIT
+                || global_allocator().available_pages() < CACHE_GROWTH_LIMIT / PAGE_SIZE)
+        {
             // Cache is full, remove the least recently used page
             if let Some((pn, mut page)) = cache.pop_lru() {
                 self.evict_cache(file, pn, &mut page)?;
@@ -550,7 +550,8 @@ impl CachedFile {
         if self.in_memory {
             page.data().fill(0);
         } else {
-            file.read_at(page.data(), pn as u64 * PAGE_SIZE as u64)?;
+            let n = file.read_at(page.data(), pn as u64 * PAGE_SIZE as u64)?;
+            page.data()[n..].fill(0);
         }
         cache.put(pn, page);
         Ok((cache.get_mut(&pn).unwrap(), evicted))
@@ -651,9 +652,9 @@ impl CachedFile {
         self.with_pages(
             offset..end,
             |file| {
-                if end > file.len()? {
-                    file.set_len(end)?;
-                }
+                // A sparse write can expose the cached tail of a truncated file.
+                let mut cache = self.shared.page_cache.lock();
+                self.extend_len_locked(file, &mut cache, file.len()?, end)?;
                 Ok(0)
             },
             |written, page, range| {
@@ -870,17 +871,11 @@ impl CachedFile {
         let file = self.inner.entry().as_file()?;
         let mut guard = self.shared.page_cache.lock();
         let old_len = file.len()?;
-        file.set_len(len)?;
-
-        let old_last_page = (old_len / PAGE_SIZE as u64) as u32;
         if old_len < len {
-            if let Some(page) = guard.get_mut(&old_last_page) {
-                let page_start = old_last_page as u64 * PAGE_SIZE as u64;
-                let old_page_offset = (old_len - page_start) as usize;
-                let new_page_offset = (len - page_start).min(PAGE_SIZE as u64) as usize;
-                page.data()[old_page_offset..new_page_offset].fill(0);
-            }
-        } else if old_len > len {
+            return self.extend_len_locked(file, &mut guard, old_len, len);
+        }
+        file.set_len(len)?;
+        if old_len > len {
             // For truncating, we need to remove all pages that are beyond the
             // new length
             // TODO(mivik): can this be more efficient?
