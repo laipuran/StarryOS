@@ -74,6 +74,20 @@ just xtest import <Campaign 根目录>       # 重导/补导入并打印运行 I
 - `1` / `cancelled`：收到取消/中断信号；保留既有进程退出码契约 `1`。
 - `1` / `infrastructure_failure`：执行不完整、宿主子进程失败、源树冲突、缺 manifest/证据无法解析、`run` 预检失败、自动导入失败或其他基础设施错误。
 
+### 复核原件与重跑
+
+```sh
+just xtest verify "$campaign"
+just xtest --json verify "$attempt"
+just xtest replay "$attempt" --quiet
+just xtest diff "$before" "$after"
+```
+
+- `verify` 直接读取 `run` / `full` 的单个证据目录或 Campaign 根目录，无需导入数据库。核对覆盖、断言、清组、源码与产物冲突、快照和启动记录，报告首个异常。`--json` 查看 `data.verdict`、`data.first_anomaly`、`data.attempts`。退出 0 表示全部通过，2 表示有未通过项，1 表示证据冲突、不完整或输入无效。`report` 成功只表示查询成功。
+- 验证的是**归档时的记录**及保留的原件，不会重读当前公开盘或检查此刻的 ELF。需要验证现存文件时按[回归故障定位](#回归故障定位)操作。`contest verify` 是竞赛清单准入检查，两者不能替代。
+- `replay` 只接受单个 `run` 的 Runner 证据目录。核对原请求后，在**当前工作树**按原架构、libc、用例顺序（含重复项）新建一次运行。当前树有未跟踪的构建输入时逐个传 `--input <相对路径>`。它不执行归档命令、脚本或补丁，也不恢复旧资源配置；需要同条件对照时另核对版本、补丁、盘、内存和核数。要续跑原 Campaign 未启动的部分，使用 `run --recover`。
+- 用 `diff` 对照两个 Git 版本的可比观测；相同版本的不同补丁按各自证据目录核验。
+
 ### 命令与参数
 
 - `run <arch> <case>...`：`arch` 为 `rv`/`la`/`all`，`--libc musl|glibc|all`（`both` 为 `all` 的别名，默认 `all`；所有接受 `--libc` 的命令相同）。每个架构/libc 组合按请求顺序启动一次独立客体，重复文件名保留并按序号区分；启动客体前在准备好的容器环境（含 `--patch`/`--input` 语义）中按架构复用 `scripts/full_run.py --plan <arch>` 发现公开盘 LTP 清单，检查请求架构/libc 的全部用例是否存在。缺失时在创建/启动 QEMU 前一次性列出全部缺失名称及 arch/libc 并退出 1，不生成 Campaign 执行证据；发现命令失败或返回非法 JSON 同样按基础设施错误退出 1（`--json` 时错误仍在 stderr 和 `data.errors`）。只有 `run` 做该 LTP 文件名预检；`full`/`scan`/`resume`/`probe` 不做此预检。`--recover <Campaign 根目录>` 给原 `run` 命令追加即可复用原请求与计划，只派发未启动位置，需保持源码、参数、补丁与文件顺序一致；已启动无状态以及失败项保留在原尝试中，恢复后的子序列只证明该次实际执行的顺序。`full` 不支持 `--recover`，完整负载需重新运行。
@@ -84,6 +98,11 @@ just xtest import <Campaign 根目录>       # 重导/补导入并打印运行 I
 - 共用约束：所有执行类命令使用公开盘快照（`scan`/`resume` 和内置探针要求 `SNAPSHOT=y`，`run`/`full`/其他探针强制容器使用快照）；在本轮结束前保持源码不变，同一工作树的独立构建或回归会被拒绝，并行开发使用不同 worktree。`--input` 只纳入未跟踪输入，`--patch` 只在隔离工作树生效；当前不支持自动创建或修改 Git 提交/远端工单。
 
 ### 进度、结果目录与索引
+
+**准备慢时**，用 `XTEST_TIMING=1 just xtest run rv --libc both open10` 在 stderr 查看阶段耗时。`run` 和 `full` 正常收尾时会尝试在 Campaign 根目录保存 `timings.json`，恢复执行另存 `timings-<本轮标识>.json`。计时不参与证据判定；中途退出可能没有计时文件。
+
+- `phases` 汇总预检 `preflight`、准备 `prepare`、启动前核对 `pre_launch` 和容器执行 `execute`，`events` 可区分各组。容器执行还包括构建和证据采集，不是纯客体耗时。
+- `disk_digest` 是准备和启动前核对中的读盘时间，不要重复相加。`full_hashes`、`cache_hits`、`hashed_bytes` 分别是完整读盘次数、准备阶段复用次数、实际哈希字节数。同轮同架构的两个 libc 可复用初始盘摘要；每次启动前仍独立重算，恢复或新运行重新建立基线。
 
 所有执行命令默认不把构建、容器、QEMU 或其他子进程的原始 stdout/stderr 刷到终端，原始内容保留在证据日志与过程日志中（`run`/`full` 每个 attempt 的 `process.log`，`scan`/`resume` 证据目录的 `process.log`，`probe` 每个目标的 `process.log`）。`run`/`full` 默认在每组实际启动前后向 stderr 输出简洁进度，包含 `[arch libc]`（`full` 为 `[arch full]`）、第几组/总组数、选用例数、执行完成状态/退出码和耗时；`scan`/`resume` 默认在 stderr 输出清单、构建、开始分片、分片完成和收尾进度，最终 stdout 摘要给出覆盖与失败分片详情。`probe` 默认在 stderr 输出目标开始/结束进度、在 stdout 输出每个目标的自然语言摘要。长任务等待（`run`/`full` 子进程、`scan`/`resume` 调度/构建/收尾、`probe` 客体执行）在 stderr 周期性输出带 `已耗时` 和当前阶段/任务信息的自然语言心跳，默认每 30 秒一次；测试或需要缩短间隔时可设置 `XTEST_HEARTBEAT_INTERVAL_SECS`（正数秒，可为小数），该变量只改变心跳频率，不改变超时、取消、资源租约、任务锁或原始日志。`--verbose` 把容器、构建、子进程与客体原始输出实时写到 stderr（同时仍写入过程日志）；`--quiet` 抑制默认进度与心跳，只保留最终结果摘要和失败/错误所需诊断。`--quiet` 与 `--verbose` 可以同时使用，此时省略进度与心跳但仍输出原始过程日志；内部 quiet 调用同样不输出进度与心跳。`--json` 模式下 stdout 只保留一个 JSON 文档，进度、心跳、`证据目录：` 等人类诊断、错误与 `--verbose` 过程日志都写 stderr。`--no-import` 与进度/详细输出互不影响。
 
