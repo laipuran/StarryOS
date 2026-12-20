@@ -15,17 +15,71 @@ use axtask::current;
 use kernel_elf_parser::{
     AuxEntry, ELFHeaders, ELFHeadersBuilder, ELFParser, app_stack_region_with_execfn,
 };
-use linux_raw_sys::general::X_OK;
+use linux_raw_sys::general::{RLIMIT_STACK, X_OK};
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use ouroboros::self_referencing;
 use uluru::LRUCache;
 
 use crate::{
-    config::{USER_SPACE_BASE, USER_SPACE_SIZE},
+    config::{USER_SPACE_BASE, USER_SPACE_SIZE, USER_STACK_SIZE},
     mm::aspace::{AddrSpace, Backend},
     syscall::check_access_mode,
     task::AsThread,
 };
+
+/// Linux limits a single argv/envp string to 32 pages, including its NUL.
+const MAX_EXEC_ARG_STRLEN: usize = 32 * PAGE_SIZE_4K;
+/// Linux keeps at least this many bytes of argv/envp strings available as ARG_MAX.
+const MIN_EXEC_ARG_STACK: usize = 32 * PAGE_SIZE_4K;
+
+/// Maximum bytes of argv/envp strings allowed by the process stack rlimit.
+pub fn exec_arg_stack_limit(rlimit_stack: u64) -> usize {
+    let stack_limit = (USER_STACK_SIZE / 4 * 3).min(USER_STACK_SIZE.saturating_sub(4096));
+    let rlimit_limit = usize::try_from(rlimit_stack / 4).unwrap_or(usize::MAX);
+    stack_limit.min(rlimit_limit).max(MIN_EXEC_ARG_STACK)
+}
+
+/// Validate argv/envp before loading an ELF image or clearing the address space.
+pub fn check_exec_arg_limits(
+    args: &[String],
+    envs: &[String],
+    execfn: &str,
+    rlimit_stack: u64,
+) -> AxResult<()> {
+    let limit = exec_arg_stack_limit(rlimit_stack);
+    let ptr_count = args
+        .len()
+        .max(1)
+        .checked_add(envs.len())
+        .ok_or(AxError::ArgumentListTooLong)?;
+    let ptr_bytes = ptr_count
+        .checked_mul(core::mem::size_of::<usize>())
+        .ok_or(AxError::ArgumentListTooLong)?;
+    if ptr_bytes >= limit {
+        return Err(AxError::ArgumentListTooLong);
+    }
+
+    let mut string_bytes = execfn
+        .len()
+        .checked_add(1)
+        .ok_or(AxError::ArgumentListTooLong)?;
+    for string in args.iter().chain(envs.iter()) {
+        let len = string
+            .len()
+            .checked_add(1)
+            .ok_or(AxError::ArgumentListTooLong)?;
+        if len > MAX_EXEC_ARG_STRLEN {
+            return Err(AxError::ArgumentListTooLong);
+        }
+        string_bytes = string_bytes
+            .checked_add(len)
+            .ok_or(AxError::ArgumentListTooLong)?;
+    }
+    if string_bytes > limit - ptr_bytes {
+        return Err(AxError::ArgumentListTooLong);
+    }
+    Ok(())
+}
 
 /// Creates a new empty user address space.
 pub fn new_user_aspace_empty() -> AxResult<AddrSpace> {
@@ -323,6 +377,13 @@ fn load_user_app_with_execfn(
     execfn: &str,
     check_exec: bool,
 ) -> AxResult<(VirtAddr, VirtAddr)> {
+    let rlimit_stack = current()
+        .try_as_thread()
+        .map_or(USER_STACK_SIZE as u64, |thread| {
+            thread.proc_data.rlim.read()[RLIMIT_STACK].current
+        });
+    check_exec_arg_limits(args, envs, execfn, rlimit_stack)?;
+
     let path = path
         .or_else(|| args.first().map(String::as_str))
         .ok_or(AxError::InvalidInput)?;

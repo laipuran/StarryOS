@@ -1,17 +1,46 @@
-use alloc::{string::ToString, sync::Arc, vec::Vec};
+use alloc::{
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
 use core::ffi::c_char;
 
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
 use axhal::uspace::UserContext;
 use axtask::current;
+use linux_raw_sys::general::RLIMIT_STACK;
 use starry_vm::vm_load_until_nul;
 
 use crate::{
     config::USER_HEAP_BASE,
-    mm::{load_user_app, vm_load_string},
+    mm::{exec_arg_stack_limit, load_user_app, vm_load_string},
     task::AsThread,
 };
+
+fn load_exec_strings<T>(
+    ptrs: Vec<T>,
+    load: impl Fn(T) -> AxResult<String>,
+    budget: &mut usize,
+    limit: usize,
+) -> AxResult<Vec<String>> {
+    let mut strings = Vec::with_capacity(ptrs.len());
+    for ptr in ptrs {
+        let string = load(ptr)?;
+        let len = string
+            .len()
+            .checked_add(1)
+            .ok_or(AxError::ArgumentListTooLong)?;
+        *budget = budget
+            .checked_add(len)
+            .ok_or(AxError::ArgumentListTooLong)?;
+        if *budget > limit {
+            return Err(AxError::ArgumentListTooLong);
+        }
+        strings.push(string);
+    }
+    Ok(strings)
+}
 
 pub fn sys_execve(
     uctx: &mut UserContext,
@@ -19,16 +48,26 @@ pub fn sys_execve(
     argv: *const *const c_char,
     envp: *const *const c_char,
 ) -> AxResult<isize> {
+    let rlimit_stack = current()
+        .try_as_thread()
+        .map_or(crate::config::USER_STACK_SIZE as u64, |thread| {
+            thread.proc_data.rlim.read()[RLIMIT_STACK].current
+        });
+    let arg_limit = exec_arg_stack_limit(rlimit_stack);
+    let mut budget = 0usize;
+
     let path = vm_load_string(path)?;
 
     let mut args = if argv.is_null() {
         // Handle NULL argv (treat as empty array)
         Vec::new()
     } else {
-        vm_load_until_nul(argv)?
-            .into_iter()
-            .map(vm_load_string)
-            .collect::<Result<Vec<_>, _>>()?
+        load_exec_strings(
+            vm_load_until_nul(argv)?,
+            vm_load_string,
+            &mut budget,
+            arg_limit,
+        )?
     };
     if args.is_empty() {
         // Linux adds a single empty string when argv has no entries.
@@ -39,10 +78,12 @@ pub fn sys_execve(
         // Handle NULL envp (treat as empty array)
         Vec::new()
     } else {
-        vm_load_until_nul(envp)?
-            .into_iter()
-            .map(vm_load_string)
-            .collect::<Result<Vec<_>, _>>()?
+        load_exec_strings(
+            vm_load_until_nul(envp)?,
+            vm_load_string,
+            &mut budget,
+            arg_limit,
+        )?
     };
 
     debug!("sys_execve <= path: {path:?}, args: {args:?}, envs: {envs:?}");

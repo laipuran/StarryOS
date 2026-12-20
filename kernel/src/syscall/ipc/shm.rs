@@ -392,13 +392,10 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
 
+    // Mode bits submitted to shmget only control IPC permissions; a successful
+    // shmat maps the segment readable and writable unless SHM_RDONLY is used.
     let mut mapping_flags = MappingFlags::from_name("USER").unwrap();
-    if shmflg & 0o400 != 0 {
-        mapping_flags.insert(MappingFlags::READ);
-    }
-    if shmflg & 0o200 != 0 {
-        mapping_flags.insert(MappingFlags::WRITE);
-    }
+    mapping_flags.insert(MappingFlags::READ | MappingFlags::WRITE);
     if shmflg & 0o100 != 0 {
         mapping_flags.insert(MappingFlags::EXECUTE);
     }
