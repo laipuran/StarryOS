@@ -23,8 +23,14 @@ if [ "$2" = --build-only ]; then exit 0; fi
 
 image=$(mktemp "$out/disk.XXXXXX")
 trap 'rm -f "$image"' EXIT
-truncate -s 17M "$image"
-printf 'label: dos\nstart=2048,size=32768,type=06\n' | sfdisk --quiet "$image"
+# Keep the runner at 1 MiB. Basic mounts the second partition read-write.
+truncate -s 33M "$image"
+sfdisk --quiet "$image" <<'EOF'
+label: dos
+start=2048,size=32768,type=06
+start=34816,size=32768,type=06
+EOF
 mkfs.vfat -F 16 --offset=2048 -n STARRY "$image" 16384
+mkfs.vfat -F 16 -a -R 1 --offset=34816 -n DATA "$image" 16384
 mcopy -i "$image@@1048576" "$out/$target/release/ltp-runner" ::/runner
 mv "$image" "$2"
