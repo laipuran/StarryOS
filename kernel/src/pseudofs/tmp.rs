@@ -11,7 +11,8 @@ use core::{
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileNodeOps, Filesystem,
     FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    PageCharge, Reference, StatFs, VfsError, VfsResult, WeakDirEntry, XATTR_CREATE, XATTR_REPLACE,
+    NodeUserData, PageCharge, Reference, StatFs, TypeMap, VfsError, VfsResult, WeakDirEntry,
+    XATTR_CREATE, XATTR_REPLACE,
 };
 use axpoll::{IoEvents, Pollable};
 use axsync::Mutex;
@@ -181,6 +182,7 @@ struct Inode {
     metadata: Mutex<Metadata>,
     content: NodeContent,
     xattrs: Mutex<HashMap<String, Vec<u8>>>,
+    user_data: NodeUserData,
 }
 
 impl Inode {
@@ -219,6 +221,7 @@ impl Inode {
             metadata: Mutex::new(metadata),
             content,
             xattrs: Mutex::default(),
+            user_data: NodeUserData::new(TypeMap::new()),
         });
         entry.insert(result.clone());
         drop(inodes);
@@ -378,6 +381,10 @@ impl NodeOps for MemoryNode {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::ALWAYS_CACHE
+    }
+
+    fn shared_user_data(&self) -> Option<&NodeUserData> {
+        Some(&self.inode.user_data)
     }
 
     fn get_xattr(&self, name: &str) -> VfsResult<Vec<u8>> {

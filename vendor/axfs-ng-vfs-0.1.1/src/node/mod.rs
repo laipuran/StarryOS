@@ -27,6 +27,8 @@ use crate::{
     path::PathBuf,
 };
 
+pub type NodeUserData = Mutex<TypeMap>;
+
 bitflags! {
     #[derive(Debug, Clone, Copy)]
     pub struct NodeFlags: u32 {
@@ -91,6 +93,11 @@ pub trait NodeOps: Send + Sync + 'static {
     /// Returns the flags of the node.
     fn flags(&self) -> NodeFlags {
         NodeFlags::empty()
+    }
+
+    /// Returns node-shared transient state, when the filesystem keys it by inode.
+    fn shared_user_data(&self) -> Option<&NodeUserData> {
+        None
     }
 
     /// Gets an extended attribute value.
@@ -422,7 +429,11 @@ impl DirEntry {
     }
 
     pub fn user_data(&self) -> MutexGuard<'_, TypeMap> {
-        self.0.user_data.lock()
+        if let Some(data) = self.0.node.shared_user_data() {
+            data.lock()
+        } else {
+            self.0.user_data.lock()
+        }
     }
 }
 
