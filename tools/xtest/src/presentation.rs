@@ -5,7 +5,14 @@
 //! model (including outcomes and assertion counts) and locates original failure
 //! lines in the archived raw log.
 
-use std::{fmt::Write as _, fs, path::Path, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
 
 use regex::Regex;
 use serde::Serialize;
@@ -442,11 +449,64 @@ pub struct FailurePreview {
     pub total: usize,
 }
 
-fn read_log(path: &Path) -> std::result::Result<Vec<String>, String> {
-    let bytes =
-        fs::read(path).map_err(|error| format!("无法读取原始日志 {}: {error}", path.display()))?;
-    let text = String::from_utf8_lossy(&bytes);
-    Ok(text.lines().map(clean_log_line).collect())
+struct LogSnapshot {
+    total: usize,
+    selected: BTreeMap<usize, String>,
+}
+
+type LogResult = std::result::Result<LogSnapshot, String>;
+
+struct LogBatch {
+    logs: BTreeMap<PathBuf, LogResult>,
+}
+
+impl LogBatch {
+    fn load(wanted: BTreeMap<PathBuf, BTreeSet<usize>>) -> Self {
+        let logs = wanted
+            .into_iter()
+            .map(|(path, lines)| {
+                let result = read_selected_lines(&path, &lines);
+                (path, result)
+            })
+            .collect();
+        Self { logs }
+    }
+
+    fn get(&self, path: &Path) -> &LogResult {
+        self.logs.get(path).expect("requested log must be loaded")
+    }
+}
+
+fn read_selected_lines(path: &Path, wanted: &BTreeSet<usize>) -> LogResult {
+    let file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut total = 0usize;
+    let mut selected = BTreeMap::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        total += 1;
+        if wanted.contains(&total) {
+            let ended_with_newline = line.last() == Some(&b'\n');
+            let mut end = if ended_with_newline {
+                line.len() - 1
+            } else {
+                line.len()
+            };
+            if ended_with_newline && end > 0 && line[end - 1] == b'\r' {
+                end -= 1;
+            }
+            let text = String::from_utf8_lossy(&line[..end]);
+            selected.insert(total, clean_log_line(&text));
+        }
+    }
+    Ok(LogSnapshot { total, selected })
 }
 
 fn recorded_failures(attempt: &Attempt) -> Vec<(String, usize)> {
@@ -460,9 +520,10 @@ fn recorded_failures(attempt: &Attempt) -> Vec<(String, usize)> {
     recorded
 }
 
-fn resolve_failure(
+fn failure_assertion(
     attempt: &Attempt,
-    log: &std::result::Result<Vec<String>, String>,
+    path: &Path,
+    log: &LogResult,
     kind: String,
     line: usize,
 ) -> FailureAssertion {
@@ -475,10 +536,10 @@ fn resolve_failure(
     };
     match log {
         Err(error) => FailureAssertion {
-            error: Some(error.clone()),
+            error: Some(format!("无法读取原始日志 {}: {error}", path.display())),
             ..base
         },
-        Ok(text) => match line.checked_sub(1).and_then(|index| text.get(index)) {
+        Ok(snapshot) => match snapshot.selected.get(&line) {
             Some(value) => FailureAssertion {
                 text: Some(value.clone()),
                 ..base
@@ -486,13 +547,23 @@ fn resolve_failure(
             None => FailureAssertion {
                 error: Some(format!(
                     "{} 第 {line} 行不存在（共 {} 行）",
-                    attempt.log,
-                    text.len()
+                    attempt.log, snapshot.total
                 )),
                 ..base
             },
         },
     }
+}
+
+fn request_failure_lines(
+    wanted: &mut BTreeMap<PathBuf, BTreeSet<usize>>,
+    path: PathBuf,
+    lines: &[(String, usize)],
+) {
+    wanted
+        .entry(path)
+        .or_default()
+        .extend(lines.iter().map(|(_, line)| *line));
 }
 
 pub fn failure_preview(directory: &Path, attempt: &Attempt, limit: usize) -> FailurePreview {
@@ -504,11 +575,15 @@ pub fn failure_preview(directory: &Path, attempt: &Attempt, limit: usize) -> Fai
             total: 0,
         };
     }
-    let log = read_log(&directory.join(&attempt.log));
-    let lines = recorded
+    let preview_lines: Vec<_> = recorded.into_iter().take(limit).collect();
+    let path = directory.join(&attempt.log);
+    let mut wanted = BTreeMap::new();
+    request_failure_lines(&mut wanted, path.clone(), &preview_lines);
+    let batch = LogBatch::load(wanted);
+    let log = batch.get(&path);
+    let lines = preview_lines
         .into_iter()
-        .take(limit)
-        .map(|(kind, line)| resolve_failure(attempt, &log, kind, line))
+        .map(|(kind, line)| failure_assertion(attempt, &path, log, kind, line))
         .collect();
     FailurePreview { lines, total }
 }
@@ -520,18 +595,19 @@ pub fn failure_assertions(directory: &Path, attempt: &Attempt) -> Vec<FailureAss
     if recorded.is_empty() {
         return Vec::new();
     }
-    let log = read_log(&directory.join(&attempt.log));
+    let path = directory.join(&attempt.log);
+    let mut wanted = BTreeMap::new();
+    request_failure_lines(&mut wanted, path.clone(), &recorded);
+    let batch = LogBatch::load(wanted);
+    let log = batch.get(&path);
     recorded
         .into_iter()
-        .map(|(kind, line)| resolve_failure(attempt, &log, kind, line))
+        .map(|(kind, line)| failure_assertion(attempt, &path, log, kind, line))
         .collect()
 }
 
-/// Stable per-case JSON record shared by execution JSON output and later
-/// structured commands. It preserves model outcomes, counts, boundaries,
-/// failures and errors without changing report/summary semantics.
-pub fn case_record(directory: &Path, attempt: &Attempt) -> Value {
-    let failures = failure_assertions(directory, attempt)
+fn case_record_from_failures(attempt: &Attempt, failures: Vec<FailureAssertion>) -> Value {
+    let failures = failures
         .into_iter()
         .map(|item| {
             json!({
@@ -567,16 +643,95 @@ pub fn case_record(directory: &Path, attempt: &Attempt) -> Value {
     })
 }
 
-pub fn render_attempt_details(directory: &Path, attempt: &Attempt) -> String {
+/// Stable per-case JSON record shared by execution JSON output and later
+/// structured commands. It preserves model outcomes, counts, boundaries,
+/// failures and errors without changing report/summary semantics.
+pub fn case_record(directory: &Path, attempt: &Attempt) -> Value {
+    case_record_from_failures(attempt, failure_assertions(directory, attempt))
+}
+
+/// Build per-case JSON records for a batch, reading each referenced log at
+/// most once in a single sequential pass while retaining only failure lines
+/// that are actually referenced.
+pub fn case_records(directory: &Path, attempts: &[Attempt]) -> Vec<Value> {
+    let recorded: Vec<Vec<(String, usize)>> = attempts.iter().map(recorded_failures).collect();
+    let mut wanted = BTreeMap::new();
+    for (attempt, lines) in attempts.iter().zip(&recorded) {
+        if !lines.is_empty() {
+            request_failure_lines(&mut wanted, directory.join(&attempt.log), lines);
+        }
+    }
+    let batch = LogBatch::load(wanted);
+    attempts
+        .iter()
+        .zip(recorded)
+        .map(|(attempt, lines)| {
+            if lines.is_empty() {
+                return case_record_from_failures(attempt, Vec::new());
+            }
+            let path = directory.join(&attempt.log);
+            let log = batch.get(&path);
+            let failures = lines
+                .into_iter()
+                .map(|(kind, line)| failure_assertion(attempt, &path, log, kind, line))
+                .collect();
+            case_record_from_failures(attempt, failures)
+        })
+        .collect()
+}
+
+fn render_details(directory: &Path, attempts: &[&Attempt]) -> Vec<String> {
+    let mut wanted: BTreeMap<PathBuf, BTreeSet<usize>> = BTreeMap::new();
+    for attempt in attempts {
+        if !needs_details(attempt.outcome()) {
+            continue;
+        }
+        let path = directory.join(&attempt.log);
+        let entry = wanted.entry(path).or_default();
+        for (_, line) in recorded_failures(attempt)
+            .into_iter()
+            .take(FAILURE_ASSERTION_LIMIT)
+        {
+            entry.insert(line);
+        }
+    }
+    let batch = LogBatch::load(wanted);
+    attempts
+        .iter()
+        .map(|attempt| {
+            if !needs_details(attempt.outcome()) {
+                return String::new();
+            }
+            render_attempt_details_with_batch(directory, attempt, &batch)
+        })
+        .collect()
+}
+
+fn render_attempt_details_with_batch(
+    directory: &Path,
+    attempt: &Attempt,
+    batch: &LogBatch,
+) -> String {
     let outcome = attempt.outcome();
     if !needs_details(outcome) {
         return String::new();
     }
-    let preview = failure_preview(directory, attempt, FAILURE_ASSERTION_LIMIT);
+    let recorded = recorded_failures(attempt);
+    let total = recorded.len();
+    let path = directory.join(&attempt.log);
+    let preview_lines: Vec<FailureAssertion> = if total == 0 {
+        Vec::new()
+    } else {
+        let log = batch.get(&path);
+        recorded
+            .into_iter()
+            .take(FAILURE_ASSERTION_LIMIT)
+            .map(|(kind, line)| failure_assertion(attempt, &path, log, kind, line))
+            .collect()
+    };
     let mut out = String::new();
-    if preview.lines.is_empty() {
-        let path = directory.join(&attempt.log);
-        match fs::read(&path) {
+    if preview_lines.is_empty() {
+        match batch.get(&path) {
             Err(error) => {
                 let _ = writeln!(out, "    原始日志不可读 {}: {error}", path.display());
             }
@@ -589,7 +744,7 @@ pub fn render_attempt_details(directory: &Path, attempt: &Attempt) -> String {
             }
         }
     } else {
-        for item in &preview.lines {
+        for item in &preview_lines {
             match (&item.text, &item.error) {
                 (Some(text), _) => {
                     let _ = writeln!(
@@ -614,11 +769,11 @@ pub fn render_attempt_details(directory: &Path, attempt: &Attempt) -> String {
                 }
             }
         }
-        if preview.total > preview.lines.len() {
+        if total > preview_lines.len() {
             let _ = writeln!(
                 out,
                 "    另有 {} 条失败或告警断言未展开",
-                preview.total - preview.lines.len()
+                total - preview_lines.len()
             );
         }
     }
@@ -626,6 +781,12 @@ pub fn render_attempt_details(directory: &Path, attempt: &Attempt) -> String {
         let _ = writeln!(out, "    错误：{error}");
     }
     out
+}
+
+pub fn render_attempt_details(directory: &Path, attempt: &Attempt) -> String {
+    render_details(directory, &[attempt])
+        .pop()
+        .unwrap_or_default()
 }
 
 pub fn render_attempts(directory: &Path, attempts: &[Attempt]) -> String {
@@ -638,10 +799,11 @@ pub fn render_attempts(directory: &Path, attempts: &[Attempt]) -> String {
             attempt.name.clone(),
         )
     });
+    let details = render_details(directory, &sorted);
     let mut out = String::new();
-    for attempt in sorted {
+    for (attempt, detail) in sorted.into_iter().zip(details) {
         let _ = writeln!(out, "  {}", attempt_summary(attempt));
-        out.push_str(&render_attempt_details(directory, attempt));
+        out.push_str(&detail);
     }
     out
 }
@@ -853,6 +1015,166 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("第 2 行不存在"))
         );
+    }
+
+    #[test]
+    fn batch_reports_cover_shared_log_edges_and_match_single_calls() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("rv.log"),
+            b"RUN LTP CASE alpha\r\n\
+              \x1b[1;31malpha.c:1: TFAIL: ansi crlf\x1b[0m\r\n\
+              bad \xff byte TWARN\r\n\
+              \x1b[33mthird.c:3: TBROK: warn\x1b[0m\r\n\
+              \xff\xfe: TFAIL: invalid utf8\r\n\
+              tail",
+        )
+        .unwrap();
+        let failed =
+            |ordinal: usize, log: &str, assertions: BTreeMap<String, Vec<usize>>| Attempt {
+                arch: "rv".into(),
+                libc: "musl".into(),
+                name: format!("case{ordinal}"),
+                ordinal,
+                log: log.into(),
+                start: Some(1),
+                end: Some(6),
+                exit: Some(1),
+                cleaned: Some(true),
+                assertions,
+                ..Default::default()
+            };
+        let alpha = failed(
+            1,
+            "rv.log",
+            BTreeMap::from([
+                ("TFAIL".into(), vec![2, 5]),
+                ("TBROK".into(), vec![4]),
+                ("TWARN".into(), vec![3, 6]),
+            ]),
+        );
+        let no_assertions = failed(2, "rv.log", BTreeMap::new());
+        let missing_log = failed(
+            3,
+            "missing.log",
+            BTreeMap::from([("TFAIL".into(), vec![1])]),
+        );
+        let missing_line = failed(4, "rv.log", BTreeMap::from([("TFAIL".into(), vec![99])]));
+        let unreadable_no_assertions = failed(5, "gone.log", BTreeMap::new());
+        let attempts = vec![
+            alpha,
+            no_assertions,
+            missing_log,
+            missing_line,
+            unreadable_no_assertions,
+        ];
+
+        let preview = failure_preview(dir.path(), &attempts[0], 3);
+        assert_eq!(preview.total, 5);
+        assert_eq!(preview.lines.len(), 3);
+        assert_eq!(
+            preview.lines[0].text.as_deref(),
+            Some("alpha.c:1: TFAIL: ansi crlf")
+        );
+        assert_eq!(preview.lines[0].line, 2);
+        assert_eq!(
+            preview.lines[1].text.as_deref(),
+            Some("bad \u{fffd} byte TWARN")
+        );
+        assert_eq!(preview.lines[1].line, 3);
+        assert_eq!(
+            preview.lines[2].text.as_deref(),
+            Some("third.c:3: TBROK: warn")
+        );
+        assert_eq!(preview.lines[2].line, 4);
+
+        let all = failure_assertions(dir.path(), &attempts[0]);
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[3].line, 5);
+        assert_eq!(
+            all[3].text.as_deref(),
+            Some("\u{fffd}\u{fffd}: TFAIL: invalid utf8")
+        );
+        assert_eq!(all[4].line, 6);
+        assert_eq!(all[4].text.as_deref(), Some("tail"));
+        assert!(
+            all.iter()
+                .all(|line| !line.text.as_deref().unwrap().contains('\x1b')
+                    && !line.text.as_deref().unwrap().contains('\r'))
+        );
+
+        let details = render_attempt_details(dir.path(), &attempts[1]);
+        assert!(
+            details.contains("未记录 TFAIL/TBROK/TWARN 失败断言（rv.log:1-6）"),
+            "{details}"
+        );
+        let missing_details = render_attempt_details(dir.path(), &attempts[2]);
+        assert!(
+            missing_details.contains("无法读取断言原文"),
+            "{missing_details}"
+        );
+        assert!(
+            missing_details.contains("无法读取原始日志"),
+            "{missing_details}"
+        );
+        let line_details = render_attempt_details(dir.path(), &attempts[3]);
+        assert!(
+            line_details.contains("rv.log 第 99 行不存在（共 6 行）"),
+            "{line_details}"
+        );
+        let unreadable_details = render_attempt_details(dir.path(), &attempts[4]);
+        assert!(
+            unreadable_details.contains("原始日志不可读"),
+            "{unreadable_details}"
+        );
+        assert!(
+            unreadable_details.contains("gone.log"),
+            "{unreadable_details}"
+        );
+
+        let mut expected = String::new();
+        for attempt in &attempts {
+            expected.push_str(&format!("  {}\n", attempt_summary(attempt)));
+            expected.push_str(&render_attempt_details(dir.path(), attempt));
+        }
+        assert_eq!(render_attempts(dir.path(), &attempts), expected);
+
+        let records = case_records(dir.path(), &attempts);
+        for (attempt, record) in attempts.iter().zip(&records) {
+            assert_eq!(*record, case_record(dir.path(), attempt));
+        }
+        assert_eq!(records[0]["failures"][1]["line"], 3);
+        assert_eq!(records[0]["failures"][1]["text"], "bad \u{fffd} byte TWARN");
+        assert_eq!(records[1]["failures"], json!([]));
+        let missing_error = records[2]["failures"][0]["error"].as_str().unwrap();
+        assert!(missing_error.contains("无法读取原始日志"));
+        let line_error = records[3]["failures"][0]["error"].as_str().unwrap();
+        assert!(line_error.contains("第 99 行不存在（共 6 行）"));
+    }
+
+    #[test]
+    fn streaming_line_selection_matches_lossy_whole_log_lines() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mixed.log");
+        let bytes = b"ok\n\xe4\xb8\xad\r\nsolo\rcarriage\r\x1b[0m\r\n\
+                      \xff\xfe bad\r\n\xe2\x82 tail\r\n\n\xf0\x9f\x98 broken\rno newline";
+        fs::write(&path, bytes).unwrap();
+        let reference: Vec<String> = String::from_utf8_lossy(bytes)
+            .lines()
+            .map(clean_log_line)
+            .collect();
+        let wanted: BTreeSet<usize> = (1..=reference.len() + 2).collect();
+        let snapshot = read_selected_lines(&path, &wanted).unwrap();
+        assert_eq!(snapshot.total, reference.len());
+        for (index, line) in reference.iter().enumerate() {
+            assert_eq!(
+                snapshot.selected.get(&(index + 1)),
+                Some(line),
+                "line {}",
+                index + 1
+            );
+        }
+        assert_eq!(snapshot.selected.get(&(reference.len() + 1)), None);
     }
 
     fn run(complete: Option<bool>, attempt: Attempt, errors: Vec<String>) -> Run {

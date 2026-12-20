@@ -832,13 +832,8 @@ pub(super) fn execute_in_mode(
                     let mode = (!run.mode.is_empty())
                         .then(|| run.mode.clone())
                         .or_else(|| Some(spec.mode.clone()));
-                    let cases = run
-                        .attempts
-                        .iter()
-                        .map(|attempt| {
-                            presentation::case_record(Path::new(&run.directory), attempt)
-                        })
-                        .collect();
+                    let cases =
+                        presentation::case_records(Path::new(&run.directory), &run.attempts);
                     (
                         arch,
                         libcs,

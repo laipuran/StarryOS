@@ -245,6 +245,8 @@ pub(crate) fn execute_probe(
     let mut should_verify = false;
     let mut host_status_code: Option<u8> = None;
     let outcome = (|| -> Result<()> {
+        let pool = host_pool()?;
+        pool.check_timing_conflict()?;
         let (work_root, mut inputs) = prepare_invocation(
             root,
             &spec,
@@ -304,7 +306,7 @@ pub(crate) fn execute_probe(
             ("la", value) => PortRequest::Fixed(value.parse().context("invalid HOSTFWD_PORT")?),
             _ => PortRequest::Disabled,
         };
-        let lease = host_pool()?.try_acquire_vm(VmRequest::normal(memory, port))?;
+        let lease = pool.try_acquire_vm(VmRequest::normal(memory, port))?;
         let mut command = Command::new("bash");
         command
             .current_dir(&work_root)
