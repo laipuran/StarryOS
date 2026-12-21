@@ -749,7 +749,16 @@ impl<'a> Socket<'a> {
         let next_ack = self.remote_seq_no + self.rx_buffer.len();
 
         let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
-        let last_win_adjusted = last_ack + last_win - next_ack;
+        let last_win_end = last_ack + last_win;
+        // Scaling can round the advertised right edge below the actual buffer
+        // capacity, and the peer may already have data in flight from an older
+        // advertisement. Clamp an exhausted window to zero instead of
+        // subtracting sequence numbers with underflow.
+        let last_win_adjusted = if last_win_end >= next_ack {
+            last_win_end - next_ack
+        } else {
+            0
+        };
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
     }
@@ -7165,6 +7174,172 @@ mod test {
         assert_eq!(s.remote_last_win, s.rx_buffer.window() as u16);
         s.recv(|buffer| (buffer.len(), ())).unwrap();
         assert!(s.window_to_update());
+    }
+
+    #[test]
+    fn test_window_update_after_scaled_window_rounding() {
+        let mut s = socket_established_with_buffer_sizes(64, 65536);
+        s.ack_delay = Some(Duration::from_millis(10));
+
+        // One byte makes the scaled window round down: (65536 - 1) >> 1 = 32767.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"a"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv_nothing!(s, time 0);
+        recv!(
+            s,
+            time 10,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 32767,
+                ..RECV_TEMPL
+            })
+        );
+
+        // Fill the buffer completely while the delayed ACK is pending. The
+        // advertised right edge is one byte behind the filled buffer.
+        let payload = vec![b'b'; 65535];
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &payload[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv_nothing!(s, time 10);
+        assert_eq!(s.recv_queue(), 65536);
+
+        // Draining reopens the window and must trigger a window update instead
+        // of underflowing while comparing against the old advertised edge.
+        s.recv(|buffer| (buffer.len(), ())).unwrap();
+        recv!(
+            s,
+            time 10,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 65536),
+                window_len: 32768,
+                ..RECV_TEMPL
+            })
+        );
+    }
+
+    #[test]
+    fn test_last_scaled_window_wraps_and_clamps() {
+        let mut s = socket_established_with_buffer_sizes(64, 65536);
+        let remote_seq = TcpSeqNumber(i32::MAX - 1);
+        s.remote_seq_no = remote_seq;
+        s.remote_last_ack = Some(remote_seq);
+        s.remote_last_win = 32768;
+        assert_eq!(s.last_scaled_window(), Some(32768));
+
+        // Move the next expected sequence number across the wrapping boundary.
+        s.remote_seq_no = remote_seq + 2;
+        assert_eq!(s.last_scaled_window(), Some(32767));
+
+        // Past the old right edge the remaining window is exhausted, not an
+        // underflowing sequence-number subtraction.
+        let mut s = socket_established();
+        s.remote_seq_no = remote_seq;
+        s.remote_last_ack = Some(remote_seq);
+        s.remote_last_win = 6;
+        assert_eq!(s.last_scaled_window(), Some(6));
+        s.remote_seq_no = remote_seq + 4;
+        assert_eq!(s.last_scaled_window(), Some(2));
+        s.remote_seq_no = remote_seq + 7;
+        assert_eq!(s.last_scaled_window(), Some(0));
+    }
+
+    #[test]
+    fn test_window_update_after_out_of_order_fill() {
+        let mut s = socket_established_with_buffer_sizes(64, 65536);
+        s.ack_delay = Some(Duration::from_millis(10));
+
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"a"[..],
+                ..SEND_TEMPL
+            }
+        );
+        recv_nothing!(s, time 0);
+        recv!(
+            s,
+            time 10,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 32767,
+                ..RECV_TEMPL
+            })
+        );
+
+        // Fill everything after a one-byte hole out of order.
+        let tail = vec![b'b'; 65534];
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 2,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &tail[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 1),
+                window_len: 32767,
+                ..RECV_TEMPL
+            })
+        );
+
+        // Filling the hole completes the full receive buffer.
+        send!(
+            s,
+            time 10,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"c"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 65536),
+                window_len: 0,
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.recv_queue(), 65536);
+        recv_nothing!(s, time 10);
+
+        let mut data = vec![0; 65536];
+        assert_eq!(s.recv_slice(&mut data).unwrap(), 65536);
+        assert_eq!(data[0], b'a');
+        assert_eq!(data[1], b'c');
+        assert!(data[2..].iter().all(|&b| b == b'b'));
+        recv!(
+            s,
+            time 10,
+            Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 65536),
+                window_len: 32768,
+                ..RECV_TEMPL
+            })
+        );
     }
 
     // =========================================================================================//
