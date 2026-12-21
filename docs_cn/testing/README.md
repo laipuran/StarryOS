@@ -191,7 +191,7 @@ just xtest --json probe rv tests/probes/pipe-atomicity.c |
 
 `--confirm-budget` 必须是预算原始文件字节 SHA-256 的 64 位小写十六进制值；缺少确认、摘要不匹配或字段非法时预算标为不可信。未知或未确认预算仍可执行实测，但 `confirmed_budget_margin` 不通过并阻止 `verify` 与写入。余量要求每次基线/目标运行的实测总时间与 LTP 时间都不超过对应上限减去安全余量。
 
-`contest compare` 要求当前工作树干净、HEAD 与计划提交一致且原始清单字节未变。它按 RV 基线、RV 目标、LA 基线、LA 目标串行执行竞赛 profile 对照，每次运行持有跨工作树时序独占租约；目标变体只通过临时补丁替换 `runner/contest.txt`。输出目录保存四轮 Campaign 原件、`manifest.patch` 和 `contest-report.json`。报告逐项给出 `isolated_timing`、`matched_build_inputs`、`snapshot`、`loaded_elf`、`embedded_manifest`、`full_prefix_and_disk_order`、`unique_status`、`strict_additions`、`cleanup`、`existing_coverage_and_assertions`、`following_groups`、`total_and_ltp_time`、`confirmed_budget_margin` 的判定与原始证据位置；新增项须在四组合严格通过，既有项不得退化、丢覆盖或减少断言，两套 libc 的 lmbench 必须按序完成。
+`contest compare` 要求当前工作树干净、HEAD 与计划提交一致且原始清单字节未变。它按 RV 基线、RV 目标、LA 基线、LA 目标串行执行竞赛 profile 对照，每次运行持有跨工作树时序独占租约；目标变体只通过临时补丁替换 `runner/contest.txt`。输出目录保存四轮 Campaign 原件、`manifest.patch` 和 `contest-report.json`。报告逐项给出 `isolated_timing`、`matched_build_inputs`、`snapshot`、`loaded_elf`、`embedded_manifest`、`full_prefix_and_disk_order`、`unique_status`、`strict_additions`、`cleanup`、`existing_coverage_and_assertions`、`following_groups`、`total_and_ltp_time`、`confirmed_budget_margin` 的判定与原始证据位置；新增项须在四组合严格通过，既有项不得退化、丢覆盖或减少断言，lmbench、iperf 必须各按 musl、glibc 的顺序完成。
 
 `contest verify` 重算计划并复核预算确认和工作树，按报告定位四轮原件，重新执行串行判定。完整通过的串行对照可以补足候选缺测；所选条件下的正反证据冲突和原件冲突仍需人工复核。缺少对照、并发干扰、原件变化或任一检查失败时列出阻止原因并返回 1。`contest apply` 默认只预览，`--write` 在重复全部校验后，以同目录临时文件写入、fsync、原子重命名并同步目录的方式替换 `runner/contest.txt` 为已验证目标字节；计划变更、目标清单或预算变化会使其失效，不执行 Git 操作。
 
@@ -257,7 +257,7 @@ just test rv
 just test la
 ```
 
-RV 和 LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP，最后运行 lmbench，避免 lmbench 自动标定耗尽后续测试时间。若 LTP 监控异常导致停组，lmbench 也不会启动。UnixBench 仅在显式选择 `unixbench_testcode.sh` 时运行。定向过滤和分片不受此顺序影响。`make all` 默认使用[竞赛清单](ltp-runner-design.md#竞赛清单)，`make all LTP_PROFILE=full` 和本地 `just test-full` 使用全量路径。
+RV 和 LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP，再运行两套 lmbench，最后运行两套 iperf，避免 lmbench 标定或 iperf 连接停滞影响 LTP。若 LTP 监控异常导致停组，lmbench 和 iperf 也不会启动。UnixBench 仅在显式选择 `unixbench_testcode.sh` 时运行。定向过滤和分片不受此顺序影响。`make all` 默认使用[竞赛清单](ltp-runner-design.md#竞赛清单)，`make all LTP_PROFILE=full` 和本地 `just test-full` 使用全量路径。
 
 默认测试从只读辅助盘启动 [Rust Runner](ltp-runner-design.md)，每项限时 30 秒。`TIMEOUT LTP CASE` 记录到期事件；若此时组长已经退出，`exit may have raced` 表示无法判断退出和到期的先后，取得真实退出状态并确认清组后才发布 `FAIL LTP CASE` 并继续。`FAIL LTP CASE` 沿用原脚本的状态格式，内部断言需结合原始输出判读。监控出错、状态或清组无法确认时停止后续测试；已取得的真实状态仍如实输出一次。
 
@@ -293,7 +293,7 @@ QEMU 启动后，串口首次出现以 `panicked at ` 开头的行时，脚本�
 
 单项 LTP 启动后 60 秒宿主时间仍未收到状态时，时间线和 `stalls` 记录提醒。客体时钟可能较慢，提醒不改变 Runner 限时、退出状态或调度顺序。
 
-`summary.json` 的 `complete` 要求宿主成功退出、QEMU 快照直载预期地址的 ELF、产物目录无 `.bin`、两套 libc 的 LTP 按盘上清单逐项启动并取得唯一状态、两套 libc 的 lmbench 依次启动并结束，且没有异常停组。缺项、重复、乱序或中断均返回非零。先查 `errors`、`last_group` 和 `last_ltp_case`，再按时间线回看原始日志。`nonzero` 与 `timeouts` 可以重叠；内部断言需另读原始输出，`complete` 不代表全部通过或平台得分。
+`summary.json` 的 `complete` 要求宿主成功退出、QEMU 快照直载预期地址的 ELF、产物目录无 `.bin`、两套 libc 的 LTP 按盘上清单逐项启动并取得唯一状态、lmbench 和 iperf 各按 musl、glibc 的顺序启动并结束，且没有异常停组。缺项、重复、乱序或中断均返回非零。先查 `errors`、`last_group` 和 `last_ltp_case`，再按时间线回看原始日志。`nonzero` 与 `timeouts` 可以重叠；内部断言需另读原始输出，`complete` 不代表全部通过或平台得分。
 
 ### 定向与分片回归
 

@@ -49,7 +49,7 @@ class FullRunTest(unittest.TestCase):
             "next_line": "memory allocation of 262144 bytes failed",
         })
 
-    def check_log(self, cases, *, lmbench=True, full=True):
+    def check_log(self, cases, *, lmbench=True, iperf=True, full=True):
         lines = [
             "#### OS COMP TEST GROUP START ltp-musl ####",
             *cases,
@@ -59,6 +59,11 @@ class FullRunTest(unittest.TestCase):
             lines.extend([
                 "#### OS COMP TEST GROUP START lmbench-musl ####",
                 "#### OS COMP TEST GROUP END lmbench-musl ####",
+            ])
+        if iperf:
+            lines.extend([
+                "#### OS COMP TEST GROUP START iperf-musl ####",
+                "#### OS COMP TEST GROUP END iperf-musl ####",
             ])
         return coverage(lines, {"musl": ["a", "b"]}, full=full)
 
@@ -80,7 +85,8 @@ class FullRunTest(unittest.TestCase):
             with self.subTest(cases=cases):
                 self.assertTrue(self.check_log(cases)["errors"])
         self.assertTrue(self.check_log(a + b, lmbench=False)["errors"])
-        self.assertEqual(self.check_log(a + b, lmbench=False, full=False)["errors"], [])
+        self.assertTrue(self.check_log(a + b, iperf=False)["errors"])
+        self.assertEqual(self.check_log(a + b, lmbench=False, iperf=False, full=False)["errors"], [])
 
 
 try:

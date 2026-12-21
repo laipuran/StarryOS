@@ -1196,13 +1196,15 @@ mod tests {
                 expected.len(),
                 expected.len()
             ));
-            for libc in ["musl", "glibc"] {
-                log.push_str(&format!(
-                    "#### OS COMP TEST GROUP START lmbench-{libc} ####\n"
-                ));
-                log.push_str(&format!(
-                    "#### OS COMP TEST GROUP END lmbench-{libc} ####\n"
-                ));
+            for group in ["lmbench", "iperf"] {
+                for libc in ["musl", "glibc"] {
+                    log.push_str(&format!(
+                        "#### OS COMP TEST GROUP START {group}-{libc} ####\n"
+                    ));
+                    log.push_str(&format!(
+                        "#### OS COMP TEST GROUP END {group}-{libc} ####\n"
+                    ));
+                }
             }
             fs::write(dir.join(format!("{arch}.log")), log)?;
             fs::write(

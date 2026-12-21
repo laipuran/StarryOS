@@ -331,7 +331,7 @@ run_test_group() {
 deferred_lmbench=
 for test_path in /musl/*_testcode.sh; do
 	case "${test_path##*/}" in
-		ltp_testcode.sh|unixbench_testcode.sh) continue ;;
+		iperf_testcode.sh|ltp_testcode.sh|unixbench_testcode.sh) continue ;;
 		lmbench_testcode.sh)
 			# Calibration can exhaust the run before Lua, netperf and LTP.
 			deferred_lmbench=${test_path##*/}
@@ -343,6 +343,8 @@ done
 
 run_bounded_ltp || exit 1
 [ -z "$deferred_lmbench" ] || run_test_group "$deferred_lmbench"
+# Keep a stalled iperf connection from blocking the other groups.
+run_test_group iperf_testcode.sh
 
 for libc_dir in /musl /glibc; do
 	echo "#### OS COMP TEST LIBC END $libc_dir ####"
