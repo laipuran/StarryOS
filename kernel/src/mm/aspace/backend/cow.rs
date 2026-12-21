@@ -12,7 +12,8 @@ use kspin::SpinNoIrq;
 use memory_addr::{PhysAddr, VirtAddr, VirtAddrRange};
 
 use super::{
-    AddrSpace, Backend, BackendOps, PopulateCallback, alloc_frame, dealloc_frame, pages_in,
+    AddrSpace, Backend, BackendOps, PopulateCallback, alloc_frame, dealloc_frame, for_each_mapped,
+    pages_in,
 };
 
 struct FrameRefCnt(usize);
@@ -175,7 +176,7 @@ impl BackendOps for CowBackend {
 
     fn unmap(&self, range: VirtAddrRange, pt: &mut PageTableCursor) -> AxResult {
         debug!("Cow::unmap: {range:?}");
-        for addr in pages_in(range, self.size)? {
+        for_each_mapped(pt, range, self.size, |pt, addr| {
             if let Ok((frame, _flags, page_size)) = pt.unmap(addr) {
                 assert_eq!(page_size, self.size);
                 let frame_ref = FRAME_TABLE
@@ -184,11 +185,9 @@ impl BackendOps for CowBackend {
                     .ok_or(AxError::BadAddress)?;
                 let mut frame_ref = frame_ref.lock();
                 frame_ref.drop_frame(frame, self.size);
-            } else {
-                // Deallocation is needn't if the page is not allocated.
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn populate(
@@ -232,8 +231,7 @@ impl BackendOps for CowBackend {
         _new_aspace: &Arc<Mutex<AddrSpace>>,
     ) -> AxResult<Backend> {
         let cow_flags = flags - MappingFlags::WRITE;
-
-        for vaddr in pages_in(range, self.size)? {
+        for_each_mapped(old_pt, range, self.size, |old_pt, vaddr| {
             match old_pt.query(vaddr) {
                 Ok((paddr, page_flags, page_size)) => {
                     assert_eq!(page_size, self.size);
@@ -250,12 +248,13 @@ impl BackendOps for CowBackend {
                         old_pt.protect(vaddr, cow_flags)?;
                     }
                     new_pt.map(vaddr, paddr, self.size, cow_flags)?;
+                    Ok(())
                 }
-                // If the page is not mapped, skip it.
-                Err(PagingError::NotMapped) => {}
-                Err(_) => return Err(AxError::BadAddress),
-            };
-        }
+                // Non-present leaves (e.g. PROT_NONE) are skipped like before.
+                Err(PagingError::NotMapped) => Ok(()),
+                Err(_) => Err(AxError::BadAddress),
+            }
+        })?;
 
         Ok(Backend::Cow(self.clone()))
     }

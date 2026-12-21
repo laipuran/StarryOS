@@ -49,6 +49,30 @@ fn pages_in(range: VirtAddrRange, align: PageSize) -> AxResult<DynPageIter<VirtA
     DynPageIter::new(range.start, range.end, align as usize).ok_or(AxError::InvalidInput)
 }
 
+/// Calls `f` for each mapped leaf address in `range`, one `align` step at a
+/// time. Unmapped subtrees are skipped without allocating.
+pub(super) fn for_each_mapped<F>(
+    pt: &mut PageTableCursor,
+    range: VirtAddrRange,
+    align: PageSize,
+    mut f: F,
+) -> AxResult<()>
+where
+    F: FnMut(&mut PageTableCursor, VirtAddr) -> AxResult<()>,
+{
+    let _ = pages_in(range, align)?;
+    let step = align as usize;
+    let mut next = range.start;
+    while next < range.end {
+        let Some(addr) = pt.next_leaf(next, range.end) else {
+            break;
+        };
+        f(pt, addr)?;
+        next = addr + step;
+    }
+    Ok(())
+}
+
 type PopulateCallback = Box<dyn FnOnce(&mut AddrSpace)>;
 
 #[enum_dispatch]

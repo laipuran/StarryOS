@@ -98,6 +98,39 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         )
     }
 
+    /// Returns the first non-unused leaf mapping intersecting `[start, end)`.
+    ///
+    /// Empty page-table subtrees are skipped. If `start` lies inside a leaf
+    /// mapping (for example a huge page), the returned address is clamped to
+    /// `start`. Non-present leaves that still carry a frame address (e.g. after
+    /// `PROT_NONE`) are returned too so callers can clear them.
+    pub fn next_leaf(&self, start: M::VirtAddr, end: M::VirtAddr) -> Option<M::VirtAddr> {
+        let start_usize: usize = start.into();
+        if !M::vaddr_is_valid(start_usize) {
+            return None;
+        }
+        let end_usize: usize = end.into();
+        let span = end_usize.checked_sub(start_usize)?;
+        let va_bits = M::VA_MAX_BITS;
+        let va_mask = usize::MAX >> (usize::BITS as usize - va_bits);
+        let limit = if va_bits >= usize::BITS as usize {
+            usize::MAX
+        } else {
+            1usize << va_bits
+        };
+        let linear_start = start_usize & va_mask;
+        let linear_end = linear_start.saturating_add(span).min(limit);
+        if linear_end <= linear_start {
+            return None;
+        }
+        let root = self.table_of(self.root_paddr());
+        let found = self.next_leaf_in(root, 0, 0, linear_start, linear_end)?;
+        let high = start_usize != linear_start;
+        let vaddr_usize = if high { found | !va_mask } else { found };
+        let found: M::VirtAddr = vaddr_usize.into();
+        Some(if found < start { start } else { found })
+    }
+
     /// Gets a cursor to modify the page table.
     ///
     /// The TLB will be flushed automatically when the cursor is dropped.
@@ -292,6 +325,45 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
                 }
             }
         }
+    }
+
+    fn next_leaf_in(
+        &self,
+        table: &[PTE],
+        level: usize,
+        table_linear: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<usize> {
+        let shift = 12 + (M::LEVELS - 1 - level) * 9;
+        let table_end = table_linear.checked_add(ENTRY_COUNT << shift)?;
+        if start >= table_end || end <= table_linear {
+            return None;
+        }
+        let first = if start <= table_linear {
+            0
+        } else {
+            (start - table_linear) >> shift
+        };
+        let last = if end >= table_end {
+            ENTRY_COUNT
+        } else {
+            (((end - table_linear - 1) >> shift) + 1).min(ENTRY_COUNT)
+        };
+        let is_leaf = level + 1 == M::LEVELS;
+        for (i, entry) in table.iter().enumerate().take(last).skip(first.min(ENTRY_COUNT)) {
+            let vaddr = table_linear + (i << shift);
+            if is_leaf || entry.is_huge() {
+                if !entry.is_unused() {
+                    return Some(vaddr);
+                }
+            } else if let Ok(subtable) = self.next_table(entry)
+                && let Some(found) = self.next_leaf_in(subtable, level + 1, vaddr, start, end)
+            {
+                return Some(found);
+            }
+        }
+        None
     }
 
     fn dealloc_tree(&self, table_paddr: PhysAddr, level: usize) {
