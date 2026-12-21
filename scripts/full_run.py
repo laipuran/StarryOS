@@ -19,7 +19,7 @@ LIBCS = ("musl", "glibc")
 LTP_DIR = "/ltp/testcases/bin"
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-GROUP = re.compile(r"#### OS COMP TEST GROUP (START|END) ((?:ltp|lmbench)-\w+) ####")
+GROUP = re.compile(r"#### OS COMP TEST GROUP (START|END) ((?:ltp|lmbench|iperf)-\w+) ####")
 CASE = re.compile(r"(RUN|FAIL|TIMEOUT) LTP CASE (\S+?)(?:: (.+)| : ([0-9]{1,3}))?")
 LOAD = {"rv": (0x80200000, 0x80200000), "la": (0x200040, 0x200000)}
 QEMU = {"rv": "qemu-system-riscv64", "la": "qemu-system-loongarch64"}
@@ -48,7 +48,7 @@ def check_launch(args, arch, image, snapshot=True):
 def coverage(lines, cases, *, full):
     groups = [f"ltp-{libc}" for libc in cases]
     if full:
-        groups.extend(f"lmbench-{libc}" for libc in cases)
+        groups.extend(f"{group}-{libc}" for group in ("lmbench", "iperf") for libc in cases)
     boundaries = [(action, group) for group in groups for action in ("START", "END")]
     stats = {name: {"expected": len(names), "started": 0, "statuses": 0,
                     "nonzero": 0, "timeouts": 0} for name, names in cases.items()}
@@ -73,7 +73,7 @@ def coverage(lines, cases, *, full):
             errors.append(f"line {number}: {line[:200]}")
         if match := GROUP.fullmatch(line):
             action, name = match.groups()
-            if not full and name.startswith("lmbench-"):
+            if not full and not name.startswith("ltp-"):
                 continue
             if boundary >= len(boundaries) or boundaries[boundary] != (action, name):
                 errors.append(f"line {number}: unexpected {action} {name}")

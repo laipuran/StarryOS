@@ -29,7 +29,7 @@ const CHECK_NAMES: [&str; 13] = [
     "total_and_ltp_time",
     "confirmed_budget_margin",
 ];
-const FOLLOWING_GROUPS: [(&str, &str); 8] = [
+const FOLLOWING_GROUPS: [(&str, &str); 12] = [
     ("START", "ltp-musl"),
     ("END", "ltp-musl"),
     ("START", "ltp-glibc"),
@@ -38,6 +38,10 @@ const FOLLOWING_GROUPS: [(&str, &str); 8] = [
     ("END", "lmbench-musl"),
     ("START", "lmbench-glibc"),
     ("END", "lmbench-glibc"),
+    ("START", "iperf-musl"),
+    ("END", "iperf-musl"),
+    ("START", "iperf-glibc"),
+    ("END", "iperf-glibc"),
 ];
 
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
@@ -1964,18 +1968,20 @@ mod tests {
             expected.len(),
             expected.len()
         ));
-        for libc in LIBCS {
-            log.push_str(&format!(
-                "#### OS COMP TEST GROUP START lmbench-{libc} ####\n#### OS COMP TEST GROUP END \
-                 lmbench-{libc} ####\n"
-            ));
+        for group in ["lmbench", "iperf"] {
+            for libc in LIBCS {
+                log.push_str(&format!(
+                    "#### OS COMP TEST GROUP START {group}-{libc} ####\n#### OS COMP TEST GROUP END \
+                     {group}-{libc} ####\n"
+                ));
+            }
         }
         log
     }
 
     fn default_timeline() -> String {
         "0.000 boot\n10.000 #### OS COMP TEST GROUP START ltp-musl ####\n40.000 #### OS COMP TEST \
-         GROUP END ltp-glibc ####\n90.000 #### OS COMP TEST GROUP END lmbench-glibc \
+         GROUP END ltp-glibc ####\n90.000 #### OS COMP TEST GROUP END iperf-glibc \
          ####\n100.000 done\n"
             .into()
     }
@@ -2741,7 +2747,15 @@ mod tests {
     }
 
     #[test]
-    fn following_groups_require_ordered_ltp_and_lmbench_boundaries() {
+    fn following_groups_require_ordered_ltp_lmbench_and_iperf_boundaries() {
+        let fixture = Fixture::new();
+        let path = fixture.log_path("target", "rv");
+        let log = default_log(&fixture.target_manifest)
+            .replace("#### OS COMP TEST GROUP END iperf-glibc ####\n", "");
+        fs::write(&path, log).unwrap();
+        let value = evaluate(&fixture.input()).unwrap();
+        assert_failed(&value, "following_groups");
+
         let fixture = Fixture::new();
         let path = fixture.log_path("baseline", "rv");
         let log = default_log(&fixture.baseline_manifest)
