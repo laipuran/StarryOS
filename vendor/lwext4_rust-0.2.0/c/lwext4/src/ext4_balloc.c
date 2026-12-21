@@ -122,19 +122,33 @@ void ext4_balloc_set_bitmap_csum(struct ext4_sblock *sb,
 
 }
 
+static inline void ext4_balloc_mark_bitmap_csum_valid(struct ext4_sblock *sb,
+						      struct ext4_buf *buf)
+{
+	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
+		ext4_bcache_set_flag(buf, BC_CSUM_VALID);
+}
+
 #if CONFIG_META_CSUM_ENABLE
 static bool
 ext4_balloc_verify_bitmap_csum(struct ext4_sblock *sb,
 			       struct ext4_bgroup *bg,
-			       void *bitmap __unused)
+			       void *bitmap, struct ext4_buf *buf)
 {
-	int desc_size = ext4_sb_get_desc_size(sb);
-	uint32_t checksum = ext4_balloc_bitmap_csum(sb, bitmap);
-	uint16_t lo_checksum = to_le16(checksum & 0xFFFF),
-		 hi_checksum = to_le16(checksum >> 16);
+	int desc_size;
+	uint32_t checksum;
+	uint16_t lo_checksum, hi_checksum;
 
 	if (!ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
 		return true;
+
+	if (buf && ext4_bcache_test_flag(buf, BC_CSUM_VALID))
+		return true;
+
+	desc_size = ext4_sb_get_desc_size(sb);
+	checksum = ext4_balloc_bitmap_csum(sb, bitmap);
+	lo_checksum = to_le16(checksum & 0xFFFF);
+	hi_checksum = to_le16(checksum >> 16);
 
 	if (bg->block_bitmap_csum_lo != lo_checksum)
 		return false;
@@ -143,6 +157,8 @@ ext4_balloc_verify_bitmap_csum(struct ext4_sblock *sb,
 		if (bg->block_bitmap_csum_hi != hi_checksum)
 			return false;
 
+	if (buf)
+		ext4_bcache_set_flag(buf, BC_CSUM_VALID);
 	return true;
 }
 #else
@@ -177,7 +193,8 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 		return rc;
 	}
 
-	if (!ext4_balloc_verify_bitmap_csum(sb, bg, bitmap_block.data)) {
+	if (!ext4_balloc_verify_bitmap_csum(sb, bg, bitmap_block.data,
+					    bitmap_block.buf)) {
 		ext4_dbg(DEBUG_BALLOC,
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
@@ -188,6 +205,7 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 	ext4_bmap_bit_clr(bitmap_block.data, index_in_group);
 	ext4_balloc_set_bitmap_csum(sb, bg, bitmap_block.data);
 	ext4_trans_set_block_dirty(bitmap_block.buf);
+	ext4_balloc_mark_bitmap_csum_valid(sb, bitmap_block.buf);
 
 	/* Release block with bitmap */
 	rc = ext4_block_set(fs->bdev, &bitmap_block);
@@ -278,7 +296,8 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 			return rc;
 		}
 
-		if (!ext4_balloc_verify_bitmap_csum(sb, bg, blk.data)) {
+		if (!ext4_balloc_verify_bitmap_csum(sb, bg, blk.data,
+						    blk.buf)) {
 			ext4_dbg(DEBUG_BALLOC,
 				DBG_WARN "Bitmap checksum failed."
 				"Group: %" PRIu32"\n",
@@ -294,6 +313,7 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 		ext4_bmap_bits_free(blk.data, idx_in_bg_first, free_cnt);
 		ext4_balloc_set_bitmap_csum(sb, bg, blk.data);
 		ext4_trans_set_block_dirty(blk.buf);
+		ext4_balloc_mark_bitmap_csum_valid(sb, blk.buf);
 
 		count -= free_cnt;
 		first += free_cnt;
@@ -399,7 +419,7 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 		return r;
 	}
 
-	if (!ext4_balloc_verify_bitmap_csum(sb, bg, b.data)) {
+	if (!ext4_balloc_verify_bitmap_csum(sb, bg, b.data, b.buf)) {
 		ext4_dbg(DEBUG_BALLOC,
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
@@ -412,6 +432,7 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group,
 					    b.data);
 		ext4_trans_set_block_dirty(b.buf);
+		ext4_balloc_mark_bitmap_csum_valid(sb, b.buf);
 		r = ext4_block_set(inode_ref->fs->bdev, &b);
 		if (r != EOK) {
 			ext4_fs_put_block_group_ref(&bg_ref);
@@ -436,6 +457,7 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 
 			ext4_balloc_set_bitmap_csum(sb, bg, b.data);
 			ext4_trans_set_block_dirty(b.buf);
+			ext4_balloc_mark_bitmap_csum_valid(sb, b.buf);
 			r = ext4_block_set(inode_ref->fs->bdev, &b);
 			if (r != EOK) {
 				ext4_fs_put_block_group_ref(&bg_ref);
@@ -453,6 +475,7 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 		ext4_bmap_bit_set(b.data, rel_blk_idx);
 		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group, b.data);
 		ext4_trans_set_block_dirty(b.buf);
+		ext4_balloc_mark_bitmap_csum_valid(sb, b.buf);
 		r = ext4_block_set(inode_ref->fs->bdev, &b);
 		if (r != EOK) {
 			ext4_fs_put_block_group_ref(&bg_ref);
@@ -501,7 +524,7 @@ goal_failed:
 			return r;
 		}
 
-		if (!ext4_balloc_verify_bitmap_csum(sb, bg, b.data)) {
+		if (!ext4_balloc_verify_bitmap_csum(sb, bg, b.data, b.buf)) {
 			ext4_dbg(DEBUG_BALLOC,
 				DBG_WARN "Bitmap checksum failed."
 				"Group: %" PRIu32"\n",
@@ -523,6 +546,7 @@ goal_failed:
 			ext4_bmap_bit_set(b.data, rel_blk_idx);
 			ext4_balloc_set_bitmap_csum(sb, bg, b.data);
 			ext4_trans_set_block_dirty(b.buf);
+			ext4_balloc_mark_bitmap_csum_valid(sb, b.buf);
 			r = ext4_block_set(inode_ref->fs->bdev, &b);
 			if (r != EOK) {
 				ext4_fs_put_block_group_ref(&bg_ref);
@@ -611,7 +635,8 @@ int ext4_balloc_try_alloc_block(struct ext4_inode_ref *inode_ref,
 		return rc;
 	}
 
-	if (!ext4_balloc_verify_bitmap_csum(sb, bg_ref.block_group, b.data)) {
+	if (!ext4_balloc_verify_bitmap_csum(sb, bg_ref.block_group, b.data,
+					    b.buf)) {
 		ext4_dbg(DEBUG_BALLOC,
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
@@ -626,6 +651,7 @@ int ext4_balloc_try_alloc_block(struct ext4_inode_ref *inode_ref,
 		ext4_bmap_bit_set(b.data, index_in_group);
 		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group, b.data);
 		ext4_trans_set_block_dirty(b.buf);
+		ext4_balloc_mark_bitmap_csum_valid(sb, b.buf);
 	}
 
 	/* Release block with bitmap */

@@ -714,9 +714,18 @@ static void ext4_ext_drop_refs(struct ext4_inode_ref *inode_ref,
 
 	for (i = 0; i <= depth; i++, path++) {
 		if (path->block.lb_id) {
-			if (ext4_bcache_test_flag(path->block.buf, BC_DIRTY))
+			if (ext4_bcache_test_flag(path->block.buf, BC_DIRTY) &&
+			    !ext4_bcache_test_flag(path->block.buf,
+						   BC_CSUM_VALID)) {
 				ext4_extent_block_csum_set(inode_ref,
 							   path->header);
+				if (ext4_sb_feature_ro_com(
+					&inode_ref->fs->sb,
+					EXT4_FRO_COM_METADATA_CSUM))
+					ext4_bcache_set_flag(
+						path->block.buf,
+						BC_CSUM_VALID);
+			}
 
 			ext4_block_set(inode_ref->fs->bdev, &path->block);
 		}
@@ -729,7 +738,7 @@ static void ext4_ext_drop_refs(struct ext4_inode_ref *inode_ref,
  */
 static int ext4_ext_check(struct ext4_inode_ref *inode_ref,
 			  struct ext4_extent_header *eh, uint16_t depth,
-			  ext4_fsblk_t pblk __unused)
+			  ext4_fsblk_t pblk __unused, struct ext4_buf *buf)
 {
 	struct ext4_extent_tail *tail;
 	struct ext4_sblock *sb = &inode_ref->fs->sb;
@@ -755,12 +764,16 @@ static int ext4_ext_check(struct ext4_inode_ref *inode_ref,
 
 	tail = find_ext4_extent_tail(eh);
 	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
+		if (buf && ext4_bcache_test_flag(buf, BC_CSUM_VALID))
+			return EOK;
 		if (tail->et_checksum !=
 		    to_le32(ext4_ext_block_csum(inode_ref, eh))) {
 			ext4_dbg(DEBUG_EXTENT,
 				 DBG_WARN "Extent block checksum failed."
 					  "Blocknr: %" PRIu64 "\n",
 				 pblk);
+		} else if (buf) {
+			ext4_bcache_set_flag(buf, BC_CSUM_VALID);
 		}
 	}
 
@@ -784,7 +797,8 @@ static int read_extent_tree_block(struct ext4_inode_ref *inode_ref,
 	if (err != EOK)
 		goto errout;
 
-	err = ext4_ext_check(inode_ref, ext_block_hdr(bh), depth, pblk);
+	err = ext4_ext_check(inode_ref, ext_block_hdr(bh), depth, pblk,
+			     bh->buf);
 	if (err != EOK)
 		goto errout;
 

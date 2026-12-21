@@ -3,14 +3,14 @@ use core::{any::Any, task::Context};
 
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileNodeOps, FilesystemOps,
-    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, VfsError,
-    VfsResult, WeakDirEntry,
+    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, NodeUserData,
+    Reference, VfsError, VfsResult, WeakDirEntry,
 };
 use axpoll::{IoEvents, Pollable};
 use lwext4_rust::{FileAttr, InodeType};
 
 use super::{
-    Ext4Filesystem,
+    Ext4Filesystem, InodeCacheState,
     util::{LwExt4Filesystem, into_vfs_err, into_vfs_type},
 };
 
@@ -18,11 +18,22 @@ pub struct Inode {
     fs: Arc<Ext4Filesystem>,
     ino: u32,
     this: Option<WeakDirEntry>,
+    cache: Arc<InodeCacheState>,
 }
 
 impl Inode {
     pub(crate) fn new(fs: Arc<Ext4Filesystem>, ino: u32, this: Option<WeakDirEntry>) -> Arc<Self> {
-        Arc::new(Self { fs, ino, this })
+        let cache = fs.inode_cache_state(ino);
+        Arc::new(Self {
+            fs,
+            ino,
+            this,
+            cache,
+        })
+    }
+
+    pub(crate) fn cache_state(&self) -> &Arc<InodeCacheState> {
+        &self.cache
     }
 
     fn create_entry(&self, entry: &lwext4_rust::DirEntry, name: impl Into<String>) -> DirEntry {
@@ -132,6 +143,10 @@ impl NodeOps for Inode {
     fn flags(&self) -> NodeFlags {
         NodeFlags::BLOCKING
     }
+
+    fn shared_user_data(&self) -> Option<&NodeUserData> {
+        Some(self.cache.user_data())
+    }
 }
 
 impl FileNodeOps for Inode {
@@ -228,6 +243,7 @@ impl DirNodeOps for Inode {
         let ino = fs
             .create(self.ino, name, inode_type, permission.bits() as _)
             .map_err(into_vfs_err)?;
+        self.fs.reset_inode_cache(ino);
         self.update_ctime_locked(&mut fs, ino)?;
 
         let reference = Reference::new(
@@ -257,13 +273,53 @@ impl DirNodeOps for Inode {
     }
 
     fn unlink(&self, name: &str) -> VfsResult<()> {
-        self.fs.lock().unlink(self.ino, name).map_err(into_vfs_err)
+        let mut fs = self.fs.lock();
+        let child_ino = fs
+            .lookup(self.ino, name)
+            .map_err(into_vfs_err)?
+            .entry()
+            .ino();
+        let (nlink, is_dir) = fs
+            .with_inode_ref(child_ino, |inode| Ok((inode.nlink(), inode.is_dir())))
+            .map_err(into_vfs_err)?;
+        fs.unlink(self.ino, name).map_err(into_vfs_err)?;
+        if is_dir || nlink <= 1 {
+            self.fs.reset_inode_cache(child_ino);
+        } else {
+            self.fs.invalidate_inode_cache(child_ino);
+        }
+        Ok(())
     }
 
     fn rename(&self, src_name: &str, dst_dir: &DirNode, dst_name: &str) -> VfsResult<()> {
         let dst_dir: Arc<Self> = dst_dir.downcast().map_err(|_| VfsError::InvalidInput)?;
         let mut fs = self.fs.lock();
+        let src_ino = fs
+            .lookup(self.ino, src_name)
+            .map_err(into_vfs_err)?
+            .entry()
+            .ino();
+        let dst = match fs.lookup(dst_dir.ino, dst_name) {
+            Ok(mut result) => {
+                let ino = result.entry().ino();
+                let (nlink, is_dir) = fs
+                    .with_inode_ref(ino, |inode| Ok((inode.nlink(), inode.is_dir())))
+                    .map_err(into_vfs_err)?;
+                Some((ino, nlink, is_dir))
+            }
+            Err(_) => None,
+        };
         fs.rename(self.ino, src_name, dst_dir.ino, dst_name)
-            .map_err(into_vfs_err)
+            .map_err(into_vfs_err)?;
+        if let Some((dst_ino, nlink, is_dir)) = dst
+            && dst_ino != src_ino
+        {
+            if is_dir || nlink <= 1 {
+                self.fs.reset_inode_cache(dst_ino);
+            } else {
+                self.fs.invalidate_inode_cache(dst_ino);
+            }
+        }
+        Ok(())
     }
 }

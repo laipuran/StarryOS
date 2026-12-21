@@ -373,6 +373,8 @@ static int ext4_fs_init_block_bitmap(struct ext4_block_group_ref *bg_ref)
 	ext4_trans_set_block_dirty(block_bitmap.buf);
 
 	ext4_balloc_set_bitmap_csum(sb, bg_ref->block_group, block_bitmap.data);
+	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
+		ext4_bcache_set_flag(block_bitmap.buf, BC_CSUM_VALID);
 	bg_ref->dirty = true;
 
 	/* Save bitmap */
@@ -703,14 +705,44 @@ static void ext4_fs_set_inode_checksum(struct ext4_inode_ref *inode_ref)
 }
 
 #if CONFIG_META_CSUM_ENABLE
+static bool ext4_fs_inode_csum_slot(struct ext4_inode_ref *inode_ref,
+				    uint32_t *slot)
+{
+	struct ext4_sblock *sb = &inode_ref->fs->sb;
+	uint16_t inode_size = ext4_get16(sb, inode_size);
+
+	if (!inode_ref->block.buf || inode_size < 128)
+		return false;
+	ptrdiff_t offset = (const uint8_t *)inode_ref->inode -
+			   inode_ref->block.data;
+	if (offset < 0 || offset % inode_size != 0)
+		return false;
+	uint32_t index = (uint32_t)(offset / inode_size);
+	if (index >= 32)
+		return false;
+	*slot = index;
+	return true;
+}
+
 static bool ext4_fs_verify_inode_csum(struct ext4_inode_ref *inode_ref)
 {
 	struct ext4_sblock *sb = &inode_ref->fs->sb;
+	uint32_t slot = 0;
+	bool slot_valid;
+
 	if (!ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
 		return true;
 
-	return ext4_inode_get_csum(sb, inode_ref->inode) ==
-		ext4_fs_inode_checksum(inode_ref);
+	slot_valid = ext4_fs_inode_csum_slot(inode_ref, &slot);
+	if (slot_valid &&
+	    (inode_ref->block.buf->inode_csum_valid & (1u << slot)))
+		return true;
+
+	bool valid = ext4_inode_get_csum(sb, inode_ref->inode) ==
+		     ext4_fs_inode_checksum(inode_ref);
+	if (valid && slot_valid)
+		inode_ref->block.buf->inode_csum_valid |= 1u << slot;
+	return valid;
 }
 #else
 #define ext4_fs_verify_inode_csum(...) true
@@ -796,6 +828,14 @@ int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
 		/* Mark block dirty for writing changes to physical device */
 		ext4_fs_set_inode_checksum(ref);
 		ext4_trans_set_block_dirty(ref->block.buf);
+#if CONFIG_META_CSUM_ENABLE
+		if (ext4_sb_feature_ro_com(&ref->fs->sb,
+					   EXT4_FRO_COM_METADATA_CSUM)) {
+			uint32_t slot;
+			if (ext4_fs_inode_csum_slot(ref, &slot))
+				ref->block.buf->inode_csum_valid |= 1u << slot;
+		}
+#endif
 	}
 
 	/* Put back block, that contains i-node */
