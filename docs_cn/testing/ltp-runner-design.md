@@ -8,7 +8,7 @@
 
 ## 竞赛清单
 
-RV 的 lmbench 曾在 LTP 前中断，长时间运行的 musl 程序也可能耗尽 glibc 的窗口。两个架构都把 lmbench 放在两套 LTP 之后、UnixBench 之前。为让四组在有限时间内执行同一批文件，`make all` 默认启用 `LTP_PROFILE=contest`：
+RV 的 lmbench 曾在 LTP 前中断，长时间运行的 musl 程序也可能耗尽 glibc 的窗口。两个架构都把 lmbench 放在两套 LTP 之后。为让四组在有限时间内执行同一批文件，`make all` 默认启用 `LTP_PROFILE=contest`：
 
 ```sh
 just container make all

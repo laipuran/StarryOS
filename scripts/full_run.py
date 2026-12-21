@@ -19,19 +19,10 @@ LIBCS = ("musl", "glibc")
 LTP_DIR = "/ltp/testcases/bin"
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-GROUP = re.compile(r"#### OS COMP TEST GROUP (START|END) ((?:ltp|unixbench)-\w+) ####")
+GROUP = re.compile(r"#### OS COMP TEST GROUP (START|END) ((?:ltp|lmbench)-\w+) ####")
 CASE = re.compile(r"(RUN|FAIL|TIMEOUT) LTP CASE (\S+?)(?:: (.+)| : ([0-9]{1,3}))?")
-BENCH = re.compile(r"Unixbench (\w+) test\([^)]+\):\s*\d+(?:\.\d+)?")
 LOAD = {"rv": (0x80200000, 0x80200000), "la": (0x200040, 0x200000)}
 QEMU = {"rv": "qemu-system-riscv64", "la": "qemu-system-loongarch64"}
-
-
-def benchmark_names(image, libc):
-    script = subprocess.check_output(
-        ["debugfs", "-R", f"cat /{libc}/unixbench_testcode.sh", image],
-        text=True, stderr=subprocess.PIPE,
-    )
-    return re.findall(r'^[^#\n]*?print "Unixbench (\w+) test\(', script, re.MULTILINE)
 
 
 def check_launch(args, arch, image, snapshot=True):
@@ -54,12 +45,13 @@ def check_launch(args, arch, image, snapshot=True):
     return None
 
 
-def coverage(lines, cases, benchmarks):
-    groups = [f"ltp-{libc}" for libc in cases] + [f"unixbench-{libc}" for libc in benchmarks]
+def coverage(lines, cases, *, full):
+    groups = [f"ltp-{libc}" for libc in cases]
+    if full:
+        groups.extend(f"lmbench-{libc}" for libc in cases)
     boundaries = [(action, group) for group in groups for action in ("START", "END")]
     stats = {name: {"expected": len(names), "started": 0, "statuses": 0,
                     "nonzero": 0, "timeouts": 0} for name, names in cases.items()}
-    measured = {name: [] for name in benchmarks}
     errors = []
     active = pending = last_group = last_case = None
     timed_out = False
@@ -81,14 +73,12 @@ def coverage(lines, cases, benchmarks):
             errors.append(f"line {number}: {line[:200]}")
         if match := GROUP.fullmatch(line):
             action, name = match.groups()
+            if not full and name.startswith("lmbench-"):
+                continue
             if boundary >= len(boundaries) or boundaries[boundary] != (action, name):
                 errors.append(f"line {number}: unexpected {action} {name}")
             boundary += 1
             active = name if action == "START" else None
-            continue
-        if match := BENCH.fullmatch(line):
-            if active and active.startswith("unixbench-"):
-                measured[active.removeprefix("unixbench-")].append(match[1])
             continue
         match = CASE.fullmatch(line)
         if not match:
@@ -129,11 +119,9 @@ def coverage(lines, cases, benchmarks):
     for libc, counts in stats.items():
         if not counts["expected"] or counts["statuses"] != counts["expected"]:
             errors.append(f"incomplete LTP: {libc}")
-        if libc in benchmarks and (not benchmarks[libc] or measured[libc] != benchmarks[libc]):
-            errors.append(f"missing or out-of-order UnixBench measurements: {libc}")
     return {
         "last_group": last_group, "last_ltp_case": last_case, "first_panic": first_panic,
-        "ltp": stats, "unixbench": measured, "errors": errors, "assertions": "not evaluated",
+        "ltp": stats, "errors": errors, "assertions": "not evaluated",
     }
 
 
@@ -430,9 +418,8 @@ def run_full(arch, revision, container, image, cases, out=Path("/test-results"))
             prepare_replay(out, arch, replay)
             check_source(manifest, Path.cwd(), out, "after_runner_build")
             write_manifest(out, manifest)
-        benchmarks = {} if replay else {libc: benchmark_names(image, libc) for libc in cases}
-        if not all(cases.values()) or not all(benchmarks.values()):
-            raise ValueError("missing LTP or UnixBench reference data")
+        if not all(cases.values()):
+            raise ValueError("missing LTP reference data")
         with log.open("xb") as raw, (out / f"{arch}-timeline.log").open("x") as timeline:
             env = dict(os.environ, FULL_RUN_EVIDENCE=str(out))
             if (ltp_profile := os.environ.get("LTP_PROFILE")) is not None:
@@ -441,7 +428,7 @@ def run_full(arch, revision, container, image, cases, out=Path("/test-results"))
     finally:
         manifest = finish_manifest(out)
     with log.open(errors="replace") as stream:
-        summary = coverage(stream, cases, benchmarks)
+        summary = coverage(stream, cases, full=not replay)
     if replay:
         with log.open(errors="replace") as stream:
             statuses = [int(m[1]) for line in stream if

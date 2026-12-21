@@ -117,7 +117,7 @@ class EvidenceTest(unittest.TestCase):
         cases = {"musl": ["a", "b"], "glibc": ["a.sh", "z"]}
         env = dict(FULL_TIMEOUT="30", MEM="1G", SMP="1", SNAPSHOT="y",
                    HOSTFWD_PORT="5555", RUSTUP_TOOLCHAIN="test")
-        with patch.dict(os.environ, env, clear=True), patch.object(full_run, "benchmark_names", return_value=["PIPE"]), \
+        with patch.dict(os.environ, env, clear=True), \
                 patch.object(full_run, "capture", return_value=(2, [])):
             self.assertEqual(full_run.run_full("rv", "rev", "tag", "disk", cases, self.out), 1)
         manifest = json.loads((self.out / "manifest.json").read_text())
@@ -199,7 +199,6 @@ class EvidenceTest(unittest.TestCase):
             return 2, []
 
         with patch.object(full_run, "ROOT", self.root), patch.dict(os.environ, env, clear=True), \
-                patch.object(full_run, "benchmark_names", return_value=["PIPE"]) as benchmark, \
                 patch.object(full_run, "capture", side_effect=capture):
             self.assertEqual(full_run.run_full("rv", "rev", "tag", "disk", cases, self.out), 1)
         manifest = json.loads((self.out / "manifest.json").read_text())
@@ -211,10 +210,6 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(manifest["expected"], cases)
         self.assertTrue(manifest["timing_exclusive"])
         self.assertEqual(manifest["environment"]["LTP_PROFILE"], "contest")
-        self.assertEqual(
-            [call.args for call in benchmark.call_args_list],
-            [("disk", "musl"), ("disk", "glibc")],
-        )
         command, child_env = captured[0]
         self.assertEqual(command[:4], ["timeout", "-k", "20s", "30s"])
         self.assertEqual(

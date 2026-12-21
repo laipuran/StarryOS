@@ -386,12 +386,9 @@ if len(sys.argv) == 5 and sys.argv[1] == "--run":
             lines.append(f"FAIL LTP CASE {{name}} : 0")
         lines.append(f"#### OS COMP TEST GROUP END ltp-{{libc}} ####")
     lines.append(f"LTP profile: contest ({{len(names)}} executed, {{len(names)}} requested)")
-    for group in ("lmbench", "unixbench"):
-        for libc in ("musl", "glibc"):
-            lines.append(f"#### OS COMP TEST GROUP START {{group}}-{{libc}} ####")
-            if group == "unixbench":
-                lines.append(f"Unixbench PIPE test({{libc}}): 1.0")
-            lines.append(f"#### OS COMP TEST GROUP END {{group}}-{{libc}} ####")
+    for libc in ("musl", "glibc"):
+        lines.append(f"#### OS COMP TEST GROUP START lmbench-{{libc}} ####")
+        lines.append(f"#### OS COMP TEST GROUP END lmbench-{{libc}} ####")
     (out / f"{{arch}}.log").write_text("\n".join(lines) + "\n")
     timeline = [
         "0.100 Launching: qemu-system",
@@ -402,17 +399,12 @@ if len(sys.argv) == 5 and sys.argv[1] == "--run":
         "2.100 #### OS COMP TEST GROUP START lmbench-musl ####",
         "2.200 #### OS COMP TEST GROUP END lmbench-musl ####",
         "2.300 #### OS COMP TEST GROUP START lmbench-glibc ####",
-        "2.400 #### OS COMP TEST GROUP END lmbench-glibc ####",
-        "2.500 #### OS COMP TEST GROUP START unixbench-musl ####",
-        "2.600 #### OS COMP TEST GROUP END unixbench-musl ####",
-        "2.700 #### OS COMP TEST GROUP START unixbench-glibc ####",
-        "3.000 #### OS COMP TEST GROUP END unixbench-glibc ####",
+        "3.000 #### OS COMP TEST GROUP END lmbench-glibc ####",
     ]
     (out / f"{{arch}}-timeline.log").write_text("\n".join(timeline) + "\n")
     ltp = {{libc: {{"expected": len(names), "started": len(names), "statuses": len(names),
                   "nonzero": 0, "timeouts": 0}} for libc in ("musl", "glibc")}}
     summary = {{"mode": "full", "complete": True, "errors": [], "ltp": ltp,
-               "unixbench": {{"musl": ["PIPE"], "glibc": ["PIPE"]}},
                "assertions": "not evaluated"}}
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     payload = {{

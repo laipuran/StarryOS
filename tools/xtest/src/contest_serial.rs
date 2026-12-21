@@ -29,7 +29,7 @@ const CHECK_NAMES: [&str; 13] = [
     "total_and_ltp_time",
     "confirmed_budget_margin",
 ];
-const FOLLOWING_GROUPS: [(&str, &str); 12] = [
+const FOLLOWING_GROUPS: [(&str, &str); 8] = [
     ("START", "ltp-musl"),
     ("END", "ltp-musl"),
     ("START", "ltp-glibc"),
@@ -38,10 +38,6 @@ const FOLLOWING_GROUPS: [(&str, &str); 12] = [
     ("END", "lmbench-musl"),
     ("START", "lmbench-glibc"),
     ("END", "lmbench-glibc"),
-    ("START", "unixbench-musl"),
-    ("END", "unixbench-musl"),
-    ("START", "unixbench-glibc"),
-    ("END", "unixbench-glibc"),
 ];
 
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
@@ -52,8 +48,6 @@ static LTP_EXECUTED: LazyLock<Regex> = LazyLock::new(|| {
 });
 static GROUP_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#### OS COMP TEST GROUP (START|END) (\S+) ####$").unwrap());
-static UNIXBENCH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^Unixbench .+ test\([^)]+\):\s*[0-9]+(?:\.[0-9]+)?$").unwrap());
 
 pub struct ComparisonInput {
     pub plan_id: String,
@@ -1526,26 +1520,6 @@ fn evaluate_existing_coverage(input: &ComparisonInput, binding: &Binding) -> (bo
     check(ok, details)
 }
 
-fn has_unixbench_measurement(log: &str, libc: &str) -> bool {
-    let group = format!("unixbench-{libc}");
-    let mut active: Option<String> = None;
-    for line in log.lines() {
-        let line = line.trim();
-        if let Some(captures) = GROUP_LINE.captures(line) {
-            if &captures[1] == "START" {
-                active = Some(captures[2].to_owned());
-            } else if active.as_deref() == Some(&captures[2]) {
-                active = None;
-            }
-            continue;
-        }
-        if active.as_deref() == Some(&group) && UNIXBENCH.is_match(line) {
-            return true;
-        }
-    }
-    false
-}
-
 fn evaluate_following_groups(input: &ComparisonInput) -> (bool, Vec<Value>) {
     let mut ok = true;
     let mut details = Vec::new();
@@ -1605,21 +1579,6 @@ fn evaluate_following_groups(input: &ComparisonInput) -> (bool, Vec<Value>) {
                 details.push(json!(format!(
                     "{variant}/{arch} log is missing group sequence: {missing}"
                 )));
-            }
-            for libc in LIBCS {
-                let summary_has = run
-                    .summary
-                    .get("unixbench")
-                    .and_then(|unixbench| unixbench.get(libc))
-                    .and_then(Value::as_array)
-                    .is_some_and(|values| !values.is_empty());
-                if !summary_has && !has_unixbench_measurement(&log, libc) {
-                    ok = false;
-                    details.push(json!(format!(
-                        "{variant}/{arch}: no non-empty summary.unixbench.{libc} or measurement \
-                         line"
-                    )));
-                }
             }
         }
     }
@@ -2011,18 +1970,12 @@ mod tests {
                  lmbench-{libc} ####\n"
             ));
         }
-        for libc in LIBCS {
-            log.push_str(&format!(
-                "#### OS COMP TEST GROUP START unixbench-{libc} ####\nUnixbench Simple read \
-                 test(1): 123.45\n#### OS COMP TEST GROUP END unixbench-{libc} ####\n"
-            ));
-        }
         log
     }
 
     fn default_timeline() -> String {
         "0.000 boot\n10.000 #### OS COMP TEST GROUP START ltp-musl ####\n40.000 #### OS COMP TEST \
-         GROUP END ltp-glibc ####\n90.000 #### OS COMP TEST GROUP START unixbench-glibc \
+         GROUP END ltp-glibc ####\n90.000 #### OS COMP TEST GROUP END lmbench-glibc \
          ####\n100.000 done\n"
             .into()
     }
@@ -2188,10 +2141,6 @@ mod tests {
                 "mode": "full",
                 "complete": true,
                 "errors": [],
-                "unixbench": {
-                    "musl": ["Simple read"],
-                    "glibc": ["Simple read"],
-                },
             }),
             complete: Some(true),
             errors: Vec::new(),
@@ -2792,7 +2741,7 @@ mod tests {
     }
 
     #[test]
-    fn following_groups_require_ordered_boundaries_and_unixbench_evidence() {
+    fn following_groups_require_ordered_ltp_and_lmbench_boundaries() {
         let fixture = Fixture::new();
         let path = fixture.log_path("baseline", "rv");
         let log = default_log(&fixture.baseline_manifest)
@@ -2814,19 +2763,10 @@ mod tests {
         let value = evaluate(&fixture.input()).unwrap();
         assert_failed(&value, "following_groups");
 
-        let mut fixture = Fixture::new();
-        fixture.run_mut("baseline", "la").summary["unixbench"]["musl"] = json!([]);
-        let value = evaluate(&fixture.input()).unwrap();
-        assert!(
-            check_passed(&value, "following_groups"),
-            "measurement line should serve as fallback"
-        );
+        let fixture = Fixture::new();
         let path = fixture.log_path("baseline", "la");
         let log = default_log(&fixture.baseline_manifest)
-            .lines()
-            .filter(|line| !line.starts_with("Unixbench "))
-            .collect::<Vec<_>>()
-            .join("\n");
+            .replace("#### OS COMP TEST GROUP END lmbench-glibc ####\n", "");
         fs::write(&path, log).unwrap();
         let value = evaluate(&fixture.input()).unwrap();
         assert_failed(&value, "following_groups");

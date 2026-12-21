@@ -343,7 +343,6 @@ done
 
 run_bounded_ltp || exit 1
 [ -z "$deferred_lmbench" ] || run_test_group "$deferred_lmbench"
-[ ! -f /musl/unixbench_testcode.sh ] || run_test_group unixbench_testcode.sh
 
 for libc_dir in /musl /glibc; do
 	echo "#### OS COMP TEST LIBC END $libc_dir ####"

@@ -49,16 +49,18 @@ class FullRunTest(unittest.TestCase):
             "next_line": "memory allocation of 262144 bytes failed",
         })
 
-    def check_log(self, cases, bench="Unixbench PIPE test(lps): 12"):
+    def check_log(self, cases, *, lmbench=True, full=True):
         lines = [
             "#### OS COMP TEST GROUP START ltp-musl ####",
             *cases,
             "#### OS COMP TEST GROUP END ltp-musl ####",
-            "#### OS COMP TEST GROUP START unixbench-musl ####",
-            bench,
-            "#### OS COMP TEST GROUP END unixbench-musl ####",
         ]
-        return coverage(lines, {"musl": ["a", "b"]}, {"musl": ["PIPE"]})
+        if lmbench:
+            lines.extend([
+                "#### OS COMP TEST GROUP START lmbench-musl ####",
+                "#### OS COMP TEST GROUP END lmbench-musl ####",
+            ])
+        return coverage(lines, {"musl": ["a", "b"]}, full=full)
 
     def test_nonzero_and_timeout_have_real_statuses(self):
         result = self.check_log([
@@ -77,7 +79,8 @@ class FullRunTest(unittest.TestCase):
                       a + b + ["LTP runner stopped; remaining cases and groups were not run."]):
             with self.subTest(cases=cases):
                 self.assertTrue(self.check_log(cases)["errors"])
-        self.assertTrue(self.check_log(a + b, bench="")["errors"])
+        self.assertTrue(self.check_log(a + b, lmbench=False)["errors"])
+        self.assertEqual(self.check_log(a + b, lmbench=False, full=False)["errors"], [])
 
 
 try:

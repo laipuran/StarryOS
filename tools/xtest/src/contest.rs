@@ -1171,7 +1171,6 @@ mod tests {
                         "glibc": {"expected": count, "started": count, "statuses": count,
                                   "nonzero": 0, "timeouts": 0},
                     },
-                    "unixbench": {"musl": ["PIPE"], "glibc": ["PIPE"]},
                 }))?,
             )?;
             let mut log = format!(
@@ -1192,18 +1191,13 @@ mod tests {
                 expected.len(),
                 expected.len()
             ));
-            for group in ["lmbench", "unixbench"] {
-                for libc in ["musl", "glibc"] {
-                    log.push_str(&format!(
-                        "#### OS COMP TEST GROUP START {group}-{libc} ####\n"
-                    ));
-                    if group == "unixbench" {
-                        log.push_str(&format!("Unixbench PIPE test({libc}): 1.0\n"));
-                    }
-                    log.push_str(&format!(
-                        "#### OS COMP TEST GROUP END {group}-{libc} ####\n"
-                    ));
-                }
+            for libc in ["musl", "glibc"] {
+                log.push_str(&format!(
+                    "#### OS COMP TEST GROUP START lmbench-{libc} ####\n"
+                ));
+                log.push_str(&format!(
+                    "#### OS COMP TEST GROUP END lmbench-{libc} ####\n"
+                ));
             }
             fs::write(dir.join(format!("{arch}.log")), log)?;
             fs::write(
