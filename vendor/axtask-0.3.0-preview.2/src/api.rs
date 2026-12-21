@@ -116,10 +116,48 @@ pub fn init_scheduler_secondary() {
 #[doc(cfg(feature = "irq"))]
 pub fn on_timer_tick() {
     use kernel_guard::NoOp;
-    crate::timers::check_events();
+    let woke = crate::timers::check_events();
     // Since irq and preemption are both disabled here,
     // we can get current run queue with the default `kernel_guard::NoOp`.
     current_run_queue::<NoOp>().scheduler_timer_tick();
+    #[cfg(feature = "preempt")]
+    if woke {
+        current().set_preempt_pending(true);
+    }
+    #[cfg(not(feature = "preempt"))]
+    let _ = woke;
+}
+
+/// Handles a one-shot timer interrupt armed for a task deadline.
+///
+/// Unlike a periodic tick, this does not advance scheduler time slices, but a
+/// successfully woken task must still be scheduled without waiting for the
+/// next tick.
+#[cfg(feature = "irq")]
+#[doc(cfg(feature = "irq"))]
+pub fn on_timer_event() {
+    let woke = crate::future::check_timer_events();
+    #[cfg(feature = "preempt")]
+    if woke {
+        current().set_preempt_pending(true);
+    }
+    #[cfg(not(feature = "preempt"))]
+    let _ = woke;
+}
+
+/// Registers the platform hook used to pull the hardware timer earlier when a
+/// new deadline is added before the currently armed timer event.
+#[cfg(feature = "irq")]
+#[doc(cfg(feature = "irq"))]
+pub fn register_timer_rearm_hook(hook: fn(u64)) {
+    crate::future::register_rearm_hook(hook);
+}
+
+/// Returns the earliest pending timer deadline in monotonic nanoseconds.
+#[cfg(feature = "irq")]
+#[doc(cfg(feature = "irq"))]
+pub fn next_timer_deadline_ns() -> Option<u64> {
+    crate::future::next_deadline_ns()
 }
 
 /// Adds the given task to the run queue, returns the task reference.

@@ -352,23 +352,76 @@ fn init_interrupt() {
         axhal::time::NANOS_PER_SEC / axconfig::TICKS_PER_SEC as u64;
 
     #[percpu::def_percpu]
-    static NEXT_DEADLINE: u64 = 0;
+    static NEXT_TICK: u64 = 0;
+    #[percpu::def_percpu]
+    static ARMED_DEADLINE: u64 = 0;
 
-    fn update_timer() {
-        let now_ns = axhal::time::monotonic_time_nanos();
-        // Safety: we have disabled preemption in IRQ handler.
-        let mut deadline = unsafe { NEXT_DEADLINE.read_current_raw() };
-        if now_ns >= deadline {
-            deadline = now_ns + PERIODIC_INTERVAL_NANOS;
-        }
-        unsafe { NEXT_DEADLINE.write_current_raw(deadline + PERIODIC_INTERVAL_NANOS) };
-        axhal::time::set_oneshot_timer(deadline);
+    fn round_up_deadline(deadline_ns: u64) -> u64 {
+        let tick_ns = axhal::time::ticks_to_nanos(1).max(1);
+        deadline_ns.saturating_add(tick_ns - 1) / tick_ns * tick_ns
     }
 
+    fn arm_timer(deadline_ns: u64) {
+        let target = round_up_deadline(deadline_ns);
+        // Safety: the timer IRQ handler or an IRQ-disabled timer caller owns
+        // this per-CPU deadline.
+        unsafe { ARMED_DEADLINE.write_current_raw(target) };
+        axhal::time::set_oneshot_timer(target);
+    }
+
+    fn rearm_timer_earlier(deadline_ns: u64) {
+        let next_tick = unsafe { NEXT_TICK.read_current_raw() };
+        if next_tick == 0 {
+            return;
+        }
+        let target = round_up_deadline(deadline_ns.min(next_tick));
+        let armed = unsafe { ARMED_DEADLINE.read_current_raw() };
+        if armed == 0 || target < armed {
+            // Safety: called with IRQs disabled while holding a task timer
+            // runtime guard.
+            unsafe { ARMED_DEADLINE.write_current_raw(target) };
+            axhal::time::set_oneshot_timer(target);
+        }
+    }
+
+    #[cfg(feature = "multitask")]
+    axtask::register_timer_rearm_hook(rearm_timer_earlier);
+
     axhal::irq::register(axhal::time::irq_num(), || {
-        update_timer();
+        let now_ns = axhal::time::monotonic_time_nanos();
+        let next_tick = unsafe { NEXT_TICK.read_current_raw() };
+        let mut periodic_tick = false;
+        if next_tick == 0 {
+            unsafe {
+                NEXT_TICK.write_current_raw(now_ns.saturating_add(PERIODIC_INTERVAL_NANOS))
+            };
+            periodic_tick = true;
+        } else if now_ns >= next_tick {
+            let mut next = next_tick.saturating_add(PERIODIC_INTERVAL_NANOS);
+            if next <= now_ns {
+                next = now_ns.saturating_add(PERIODIC_INTERVAL_NANOS);
+            }
+            // Safety: the timer IRQ handler owns this per-CPU deadline.
+            unsafe { NEXT_TICK.write_current_raw(next) };
+            periodic_tick = true;
+        }
+
         #[cfg(feature = "multitask")]
-        axtask::on_timer_tick();
+        if periodic_tick {
+            axtask::on_timer_tick();
+        } else {
+            axtask::on_timer_event();
+        }
+        #[cfg(not(feature = "multitask"))]
+        let _ = periodic_tick;
+
+        let next_tick = unsafe { NEXT_TICK.read_current_raw() };
+        let mut target = next_tick;
+        #[cfg(feature = "multitask")]
+        if let Some(timer_deadline) = axtask::next_timer_deadline_ns() {
+            target = target.min(timer_deadline);
+        }
+        arm_timer(target);
     });
 
     #[cfg(feature = "ipi")]

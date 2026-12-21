@@ -343,8 +343,10 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
             can_preempt
         );
         if can_preempt {
+            // A forced reschedule yields the CPU, so put the previous task
+            // behind a newly woken task instead of keeping its old slice.
             self.inner
-                .put_task_with_state(curr.clone(), TaskState::Running, true);
+                .put_task_with_state(curr.clone(), TaskState::Running, false);
             self.inner.resched();
         } else {
             curr.set_preempt_pending(true);

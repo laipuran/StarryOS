@@ -1,4 +1,6 @@
 use alloc::collections::BTreeMap;
+#[cfg(feature = "irq")]
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{
     fmt,
     pin::Pin,
@@ -9,6 +11,30 @@ use core::{
 use axerrno::AxError;
 use axhal::time::{TimeValue, wall_time};
 use futures_util::{FutureExt, select_biased};
+
+#[cfg(feature = "irq")]
+static TIMER_REARM_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "irq")]
+pub(crate) fn register_rearm_hook(hook: fn(u64)) {
+    TIMER_REARM_HOOK.store(hook as usize, Ordering::Release);
+}
+
+#[cfg(feature = "irq")]
+fn deadline_to_monotonic_ns(deadline: TimeValue) -> u64 {
+    let wall_ns = u64::try_from(deadline.as_nanos()).unwrap_or(u64::MAX);
+    wall_ns.saturating_sub(axhal::time::epochoffset_nanos())
+}
+
+#[cfg(feature = "irq")]
+fn notify_timer_rearm(deadline: TimeValue) {
+    let hook = TIMER_REARM_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: only `fn(u64)` function pointers are stored in this hook.
+        let hook: fn(u64) = unsafe { core::mem::transmute(hook) };
+        hook(deadline_to_monotonic_ns(deadline));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct TimerKey {
@@ -40,6 +66,8 @@ impl TimerRuntime {
         };
         self.wheel.insert(key, Waker::noop().clone());
         self.key += 1;
+        #[cfg(feature = "irq")]
+        notify_timer_rearm(deadline);
 
         Some(key)
     }
@@ -57,12 +85,12 @@ impl TimerRuntime {
         self.wheel.remove(key);
     }
 
-    fn wake(&mut self, now: TimeValue) {
+    fn wake(&mut self, now: TimeValue) -> bool {
         let Some((first, _)) = self.wheel.first_key_value() else {
-            return;
+            return false;
         };
         if first.deadline > now {
-            return;
+            return false;
         }
 
         let pending = self.wheel.split_off(&TimerKey {
@@ -74,6 +102,7 @@ impl TimerRuntime {
         for (_, w) in expired {
             w.wake();
         }
+        true
     }
 }
 
@@ -82,12 +111,22 @@ percpu_static! {
 }
 
 #[allow(dead_code)]
-pub(crate) fn check_timer_events() {
+pub(crate) fn check_timer_events() -> bool {
     // SAFETY: only called with IRQs disabled in timer::check_events.
     let runtime = unsafe { TIMER_RUNTIME.current_ref_mut_raw() };
-    if !runtime.wheel.is_empty() {
-        runtime.wake(wall_time());
+    if runtime.wheel.is_empty() {
+        false
+    } else {
+        runtime.wake(wall_time())
     }
+}
+
+#[cfg(feature = "irq")]
+pub(crate) fn next_deadline_ns() -> Option<u64> {
+    // SAFETY: called with IRQs disabled from the timer IRQ handler.
+    let runtime = unsafe { TIMER_RUNTIME.current_ref_raw() };
+    let (key, _) = runtime.wheel.first_key_value()?;
+    Some(deadline_to_monotonic_ns(key.deadline))
 }
 
 fn with_current<R>(f: impl FnOnce(&mut TimerRuntime) -> R) -> R {

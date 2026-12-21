@@ -20,9 +20,9 @@ where
     };
 }
 
-pub(crate) fn check_events() {
+pub(crate) fn check_events() -> bool {
     for callback in unsafe { TIMER_CALLBACKS.current_ref_raw().iter() } {
         callback(wall_time());
     }
-    crate::future::check_timer_events();
+    crate::future::check_timer_events()
 }
