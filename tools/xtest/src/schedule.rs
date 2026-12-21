@@ -105,6 +105,23 @@ pub struct Shards {
 
 #[derive(Subcommand)]
 pub enum Action {
+    /// 按竞赛顺序运行到指定 LTP 状态行，保存前序证据后停止，不导入完整回归。
+    #[command(after_help = "示例：just xtest prefix la --libc musl --stop-after futex_wait01")]
+    Prefix {
+        #[arg(value_parser = ["rv", "la"])]
+        arch: String,
+        /// glibc 会先执行完整 musl 前序。
+        #[arg(long, default_value = "musl", value_parser = ["musl", "glibc"])]
+        libc: String,
+        /// 竞赛清单内的精确文件名；遇到 TIMEOUT 仍等待组长状态。
+        #[arg(long, value_parser = filename)]
+        stop_after: String,
+        /// 容器构建和运行的总时限（秒）。
+        #[arg(long, default_value = "86400")]
+        timeout: NonZeroU32,
+        #[arg(long, default_value = "/tmp/opencode")]
+        results_dir: PathBuf,
+    },
     /// 从 Campaign 根目录原件重建请求覆盖与 attempt 历史
     #[command(
         about = "从 Campaign 根目录原件重建请求覆盖与 attempt 历史",
@@ -640,6 +657,21 @@ pub fn execute(action: Action, db: Option<PathBuf>, json: bool) -> Result<ExitCo
         "run xtest from the repository root"
     );
     match action {
+        Action::Prefix {
+            arch,
+            libc,
+            stop_after,
+            timeout,
+            results_dir,
+        } => crate::prefix::execute(
+            &root,
+            &arch,
+            &libc,
+            &stop_after,
+            timeout.get(),
+            &results_dir,
+            json,
+        ),
         Action::Campaign { directory } => {
             let campaign = Campaign::open(&directory)?;
             println!(

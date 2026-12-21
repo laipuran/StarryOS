@@ -7,22 +7,33 @@ use regex::Regex;
 
 use crate::model::Attempt;
 
-static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
-static GROUP: LazyLock<Regex> =
+pub(crate) static ANSI: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+pub(crate) static GROUP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#### OS COMP TEST GROUP (START|END) (\S+) ####$").unwrap());
 static FILTER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^#### Running filtered LTP case /(musl|glibc)/([^/\s]+) ####$").unwrap()
 });
-static RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^RUN LTP CASE ([^/\s]+)$").unwrap());
-static STATUS: LazyLock<Regex> =
+pub(crate) static RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^RUN LTP CASE ([^/\s]+)$").unwrap());
+pub(crate) static STATUS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(FAIL|END) LTP CASE (\S+) : ([0-9]{1,3})$").unwrap());
-static TIMEOUT: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static TIMEOUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"TIMEOUT LTP CASE (\S+): deadline observed(; exit may have raced)?$").unwrap()
 });
-static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^([^\s:]+)(?::[0-9]+:\s+|\s+[0-9]+\s+)(TPASS|TFAIL|TBROK|TCONF|TWARN)\s*:")
         .unwrap()
 });
+
+pub(crate) fn other_owner<'a>(source: &'a str, name: &str) -> Option<&'a str> {
+    let file = source.rsplit('/').next().unwrap();
+    let owner = file.strip_suffix(".c").unwrap_or(file);
+    (owner != name
+        && name.strip_suffix("_64") != Some(owner)
+        && name.strip_suffix("_16") != Some(owner))
+    .then_some(owner)
+}
 
 fn conflict(
     attempt: &mut Attempt,
@@ -312,11 +323,6 @@ pub fn parse_classified(
         } else if line == "Summary:" {
             summary = true;
         } else if let Some(c) = assertion {
-            let source = c[1].rsplit('/').next().unwrap();
-            let owner = source.strip_suffix(".c").unwrap_or(source);
-            let same_case = owner == a.name
-                || a.name.strip_suffix("_64") == Some(owner)
-                || a.name.strip_suffix("_16") == Some(owner);
             if a.exit.is_some() {
                 conflict(
                     a,
@@ -324,7 +330,7 @@ pub fn parse_classified(
                     &mut test_diagnostics,
                     issue("assertion after status"),
                 );
-            } else if !same_case
+            } else if let Some(owner) = other_owner(&c[1], &a.name)
                 && let Some(&previous) = started.get(owner)
                 && previous != index
             {
