@@ -100,6 +100,9 @@ struct ext4_buf {
 	/**@brief   Dirty list node*/
 	SLIST_ENTRY(ext4_buf) dirty_node;
 
+	/**@brief   Bitmask of inode slots whose checksum was verified. */
+	uint32_t inode_csum_valid;
+
 	/**@brief   Callback routine after a disk-write operation.
 	 * @param   bc block cache descriptor
 	 * @param   buf buffer descriptor
@@ -161,7 +164,9 @@ enum bcache_state_bits {
 	BC_UPTODATE,
 	BC_DIRTY,
 	BC_FLUSH,
-	BC_TMP
+	BC_TMP,
+	/* Buffer content matches its on-disk metadata checksum. */
+	BC_CSUM_VALID
 };
 
 #define ext4_bcache_set_flag(buf, b)    \
@@ -176,6 +181,8 @@ enum bcache_state_bits {
 static inline void ext4_bcache_set_dirty(struct ext4_buf *buf) {
 	ext4_bcache_set_flag(buf, BC_UPTODATE);
 	ext4_bcache_set_flag(buf, BC_DIRTY);
+	ext4_bcache_clear_flag(buf, BC_CSUM_VALID);
+	buf->inode_csum_valid = 0;
 }
 
 static inline void ext4_bcache_clear_dirty(struct ext4_buf *buf) {

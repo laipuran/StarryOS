@@ -1,9 +1,16 @@
-use alloc::sync::Arc;
-use core::cell::OnceCell;
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
+use core::{
+    cell::OnceCell,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use axdriver::AxBlockDevice;
 use axfs_ng_vfs::{
-    DirEntry, DirNode, Filesystem, FilesystemOps, Reference, StatFs, VfsResult, path::MAX_NAME_LEN,
+    DirEntry, DirNode, Filesystem, FilesystemOps, NodeUserData, Reference, StatFs, TypeMap,
+    VfsResult, path::MAX_NAME_LEN,
 };
 use kspin::{SpinNoPreempt as Mutex, SpinNoPreemptGuard as MutexGuard};
 use lwext4_rust::{FsConfig, ffi::EXT4_ROOT_INO};
@@ -15,9 +22,66 @@ use super::{
 
 const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 256 };
 
+static NEXT_FS_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Stable identity of an ext4 inode for the bounded reopen page cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct InodeCacheKey {
+    pub(crate) fs: u64,
+    pub(crate) ino: u32,
+    pub(crate) generation: u64,
+}
+
+/// State shared by every VFS node handle for the same live ext4 inode.
+pub(crate) struct InodeCacheState {
+    key: InodeCacheKey,
+    user_data: NodeUserData,
+    invalidated: AtomicBool,
+    version: AtomicU64,
+}
+
+impl InodeCacheState {
+    pub(crate) fn key(&self) -> InodeCacheKey {
+        self.key
+    }
+
+    pub(crate) fn user_data(&self) -> &NodeUserData {
+        &self.user_data
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        !self.invalidated.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_changed(&self) {
+        self.version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
+        self.mark_changed();
+    }
+}
+
+struct InodeCacheSlot {
+    generation: u64,
+    state: Weak<InodeCacheState>,
+}
+
+struct InodeCacheTable {
+    next_generation: u64,
+    entries: BTreeMap<u32, InodeCacheSlot>,
+}
+
 pub struct Ext4Filesystem {
+    id: u64,
     inner: Mutex<LwExt4Filesystem>,
     root_dir: OnceCell<DirEntry>,
+    inode_cache: Mutex<InodeCacheTable>,
 }
 
 impl Ext4Filesystem {
@@ -26,8 +90,13 @@ impl Ext4Filesystem {
             lwext4_rust::Ext4Filesystem::new(Ext4Disk(dev), EXT4_CONFIG).map_err(into_vfs_err)?;
 
         let fs = Arc::new(Self {
+            id: NEXT_FS_ID.fetch_add(1, Ordering::Relaxed),
             inner: Mutex::new(ext4),
             root_dir: OnceCell::new(),
+            inode_cache: Mutex::new(InodeCacheTable {
+                next_generation: 1,
+                entries: BTreeMap::new(),
+            }),
         });
         let _ = fs.root_dir.set(DirEntry::new_dir(
             |this| DirNode::new(Inode::new(fs.clone(), EXT4_ROOT_INO, Some(this))),
@@ -38,6 +107,77 @@ impl Ext4Filesystem {
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, LwExt4Filesystem> {
         self.inner.lock()
+    }
+
+    pub(crate) fn inode_cache_state(&self, ino: u32) -> Arc<InodeCacheState> {
+        let mut table = self.inode_cache.lock();
+        let generation = if let Some(slot) = table.entries.get(&ino) {
+            if let Some(state) = slot.state.upgrade() {
+                return state;
+            }
+            slot.generation
+        } else {
+            let generation = table.next_generation;
+            table.next_generation += 1;
+            generation
+        };
+        let state = Arc::new(InodeCacheState {
+            key: InodeCacheKey {
+                fs: self.id,
+                ino,
+                generation,
+            },
+            user_data: NodeUserData::new(TypeMap::new()),
+            invalidated: AtomicBool::new(false),
+            version: AtomicU64::new(0),
+        });
+        table.entries.insert(
+            ino,
+            InodeCacheSlot {
+                generation,
+                state: Arc::downgrade(&state),
+            },
+        );
+        state
+    }
+
+    /// Drops cached pages for an inode that may still have other hard links.
+    pub(crate) fn invalidate_inode_cache(&self, ino: u32) {
+        let key = {
+            let table = self.inode_cache.lock();
+            table.entries.get(&ino).map(|slot| InodeCacheKey {
+                fs: self.id,
+                ino,
+                generation: slot.generation,
+            })
+        };
+        if let Some(key) = key {
+            crate::highlevel::invalidate_reopen_cache_key(key);
+        }
+    }
+
+    /// Retires an inode identity before the ext4 inode number can be reused.
+    pub(crate) fn reset_inode_cache(&self, ino: u32) {
+        let old = {
+            let mut table = self.inode_cache.lock();
+            table.entries.remove(&ino).map(|slot| {
+                let state = slot.state.upgrade();
+                (
+                    InodeCacheKey {
+                        fs: self.id,
+                        ino,
+                        generation: slot.generation,
+                    },
+                    state,
+                )
+            })
+        };
+        if let Some((key, state)) = old {
+            if let Some(state) = state {
+                state.invalidate();
+            }
+            crate::highlevel::invalidate_reopen_cache_key(key);
+        }
     }
 }
 
