@@ -11,7 +11,7 @@ use axhal::paging::{MappingFlags, PageSize, PageTableCursor, PagingError};
 use axsync::Mutex;
 use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 
-use super::{AddrSpace, Backend, BackendOps, PopulateCallback, pages_in};
+use super::{AddrSpace, Backend, BackendOps, PopulateCallback, for_each_mapped, pages_in};
 
 #[doc(hidden)]
 pub struct FileBackendInner {
@@ -122,16 +122,15 @@ impl BackendOps for FileBackend {
     }
 
     fn unmap(&self, range: VirtAddrRange, pt: &mut PageTableCursor) -> AxResult {
-        for addr in pages_in(range, PageSize::Size4K)? {
+        for_each_mapped(pt, range, PageSize::Size4K, |pt, addr| {
             match pt.unmap(addr) {
-                Ok(_) | Err(PagingError::NotMapped) => {}
+                Ok(_) | Err(PagingError::NotMapped) => Ok(()),
                 Err(err) => {
                     warn!("Failed to unmap page {addr:?}: {err:?}");
-                    return Err(err.into());
+                    Err(err.into())
                 }
             }
-        }
-        Ok(())
+        })
     }
 
     fn on_protect(
