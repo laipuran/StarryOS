@@ -22,7 +22,7 @@ use crate::{
     store::{RULES, Store},
 };
 
-const LIST: &str = "runner/contest.txt";
+pub(crate) const LIST: &str = "runner/contest.txt";
 pub(crate) const SERIAL_ORDER: [(&str, &str); 4] = [
     ("baseline", "rv"),
     ("target", "rv"),
@@ -166,6 +166,24 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn manifest_names(base: &str) -> Result<BTreeSet<&str>> {
+    ensure!(
+        base.ends_with('\n') && !base.contains('\r'),
+        "{LIST}: expected LF-terminated lines"
+    );
+    let mut names = BTreeSet::new();
+    for (i, name) in base.lines().enumerate() {
+        check_name(name)?;
+        ensure!(
+            names.last().is_none_or(|prev| *prev < name),
+            "{LIST}:{}: not strictly sorted",
+            i + 1
+        );
+        names.insert(name);
+    }
+    Ok(names)
+}
+
 struct Preview {
     id: String,
     binding: Value,
@@ -212,20 +230,7 @@ fn preview(
     confirmed_budget: Option<&Value>,
     environment: &Value,
 ) -> Result<Preview> {
-    ensure!(
-        base.ends_with('\n') && !base.contains('\r'),
-        "{LIST}: expected LF-terminated lines"
-    );
-    let mut names = BTreeSet::new();
-    for (i, name) in base.lines().enumerate() {
-        check_name(name)?;
-        ensure!(
-            names.last().is_none_or(|prev| *prev < name),
-            "{LIST}:{}: not strictly sorted",
-            i + 1
-        );
-        names.insert(name);
-    }
+    let mut names = manifest_names(base)?;
     let before = names.len();
     let additions: BTreeSet<_> = cases.iter().map(String::as_str).collect();
     ensure!(!additions.is_empty(), "empty candidate set");

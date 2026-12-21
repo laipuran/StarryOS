@@ -265,6 +265,8 @@ RV 和 LA 默认串行运行时，先跑完 Lua、netperf 和两套 libc 的 LTP
 
 竞赛清单核验与无过滤完整回归分别记录。前者检查实际嵌入的 `runner/contest.txt`、清单内断言和后续测试组；后者覆盖公开盘默认调度。两项都要求时，分别保留运行证据。
 
+只需要竞赛前序时，用 `just xtest --json prefix la --libc musl --stop-after futex_wait01`。指定 `rv` 或 `la`；默认 `musl`，选 `glibc` 先跑完整 musl。保留竞赛清单、快照和原生用例期限，`--timeout` 限制整次构建与运行。远程执行时订阅 stderr 的 `^XTEST_TARGET `（不要把 stderr 全部重定向到文件）。匹配目标状态后先写 `target.json` 并通知，再限时清理本次任务；通知表示拿到状态，不表示通过。`--results-dir` 下独立的 `prefix-*` 目录保留 `serial.log`、`timeline.log` 和最终 `status.json`。退出 0 表示目标严格通过，2 表示目标未通过，1 表示执行异常或取消。前序其他项可能失败；不导入索引，不替代整组回归。
+
 | 入口 | 验证范围 |
 |---|---|
 | 宿主机 `just xtest contest compare`（[计划与参数](#索引与历史查询)） | 使用 `LTP_PROFILE=contest` 串行对照 RV、LA 的基线与目标清单，核对 `contest-report.json` |

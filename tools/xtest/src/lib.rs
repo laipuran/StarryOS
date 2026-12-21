@@ -7,6 +7,7 @@ pub mod lifecycle;
 pub mod ltp;
 pub mod model;
 pub mod output;
+mod prefix;
 pub mod presentation;
 mod probe;
 pub mod query;

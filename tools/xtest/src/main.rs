@@ -202,6 +202,7 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
                 &action,
                 xtest::schedule::Action::Run { .. }
                     | xtest::schedule::Action::Full { .. }
+                    | xtest::schedule::Action::Prefix { .. }
                     | xtest::schedule::Action::Scan { .. }
                     | xtest::schedule::Action::Resume { .. }
                     | xtest::schedule::Action::Replay { .. }
@@ -210,6 +211,7 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
         let error_mode = match &action {
             xtest::schedule::Action::Run { .. } => Some("runner"),
             xtest::schedule::Action::Full { .. } => Some("full"),
+            xtest::schedule::Action::Prefix { .. } => Some("prefix"),
             xtest::schedule::Action::Scan { .. } => Some("scan"),
             xtest::schedule::Action::Resume { .. } => Some("resume"),
             xtest::schedule::Action::Replay { .. } => Some("replay"),
