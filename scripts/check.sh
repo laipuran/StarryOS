@@ -11,7 +11,7 @@ if [[ "${1:-}" != "--lint-only" ]]; then
     if [[ "${1:-}" == "--fmt-only" ]]; then exit 0; fi
     sh scripts/vendor.sh check
     PYTHONPATH=scripts python3 -B -m unittest scripts.test_test_shards scripts.test_task_lock \
-        scripts.test_run_evidence
+        scripts.test_run_evidence scripts.test_lmbench_report
 fi
 
 make prepare-vendor
