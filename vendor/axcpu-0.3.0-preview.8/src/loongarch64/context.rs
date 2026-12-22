@@ -271,7 +271,9 @@ impl TaskContext {
         {
             if self.pgdl != next_ctx.pgdl {
                 unsafe { crate::asm::write_user_page_table(pa!(next_ctx.pgdl)) };
-                crate::asm::flush_tlb(None); // currently flush the entire TLB
+                // User mappings are non-global (G=0); kernel mappings are global
+                // (G=1) and can stay in the TLB across address-space switches.
+                crate::asm::flush_user_tlb();
             }
         }
         #[cfg(feature = "fp-simd")]

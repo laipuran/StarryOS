@@ -106,6 +106,11 @@ impl From<MappingFlags> for PTEFlags {
         }
         if f.contains(MappingFlags::USER) {
             ret |= Self::PLVH | Self::PLVL;
+        } else {
+            // Non-user mappings belong to the kernel address space shared by all
+            // processes; mark them global so they survive user TLB flushes.
+            // For 4 KiB leaves bit 6 is the global (G) bit.
+            ret |= Self::GH;
         }
         if !f.contains(MappingFlags::DEVICE) {
             if f.contains(MappingFlags::UNCACHED) {
