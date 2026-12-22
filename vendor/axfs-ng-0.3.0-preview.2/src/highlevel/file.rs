@@ -677,6 +677,18 @@ impl CachedFile {
             }
             return Ok((pos - offset) as usize);
         }
+        let start_page = offset / PAGE_SIZE as u64;
+        if start_page == (end - 1) / PAGE_SIZE as u64
+            && let Ok(page_key) = u32::try_from(start_page)
+        {
+            let page_offset = (offset % PAGE_SIZE as u64) as usize;
+            let count = (end - offset) as usize;
+            let mut guard = self.shared.page_cache.lock();
+            if let Some(page) = guard.get_mut(&page_key) {
+                let read = dst.write(&page.data()[page_offset..page_offset + count])?;
+                return Ok(read);
+            }
+        }
         self.with_pages(
             offset..end,
             |_| Ok(0),
@@ -693,6 +705,33 @@ impl CachedFile {
             return self.write_at_prefix_locked(buf, offset);
         }
         let end = offset + buf.remaining() as u64;
+        let start_page = offset / PAGE_SIZE as u64;
+        if end > offset
+            && start_page == (end - 1) / PAGE_SIZE as u64
+            && let Ok(page_key) = u32::try_from(start_page)
+        {
+            let page_offset = (offset % PAGE_SIZE as u64) as usize;
+            let count = (end - offset) as usize;
+            let file = self.inner.entry().as_file()?;
+            let mut guard = self.shared.page_cache.lock();
+            let len = file.len()?;
+            if end <= len
+                && let Some(page) = guard.get_mut(&page_key)
+            {
+                let read = buf.read(&mut page.data()[page_offset..page_offset + count])?;
+                if read > 0 {
+                    page.dirty = true;
+                }
+                return Ok(read);
+            }
+            self.extend_len_locked(file, &mut guard, len, end)?;
+            let page = self.page_or_insert(file, &mut guard, page_key)?.0;
+            let read = buf.read(&mut page.data()[page_offset..page_offset + count])?;
+            if read > 0 || (end > len && len / PAGE_SIZE as u64 == start_page) {
+                page.dirty = true;
+            }
+            return Ok(read);
+        }
         self.with_pages(
             offset..end,
             |file| {

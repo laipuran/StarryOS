@@ -2,7 +2,7 @@
 
 ## 分析依据
 
-本次分析对应 [2026-12-19 20:44:18 提交的官方评测][历史回分]。根据 `contest/oskernel-2026` 推送记录和双架构串口中的 671 项 LTP 清单，推定源码为 `9b17f17f`。平台未显示提交哈希，实际加载的 ELF 未核实。
+下文的时间预算对应 [2026-12-19 20:44:18 提交的官方评测][历史回分]。根据 `contest/oskernel-2026` 推送记录和双架构串口中的 671 项 LTP 清单，推定源码为 `9b17f17f`。平台未显示提交哈希，实际加载的 ELF 未核实。各评分模型另列样本日期和适用范围。
 
 [历史回分]: https://github.com/laipuran/StarryOS/blob/8c18bfab3a7718c3604c08e3fd53d60778ecd705/docs_cn/testing/contest-results.md
 
@@ -43,6 +43,20 @@ python3 scripts/fit-contest-score.py "$snapshot"
 ```
 
 脚本报告排除记录、重拟合参数和误差，并用上面的固定对数公式独立于参数搜索复算总分。保留样本中任一绝对误差超过 0.00005 分时退出码为 1，需核对榜单口径；输入或拟合数据无效时退出码为 2。
+
+## iozone 单项评分模型
+
+根据 [2026-12-22 11:35:48 提交的官方评测](https://github.com/laipuran/StarryOS/blob/c713138f048049e573309317f5a2019bb672324b/docs_cn/testing/contest-results.md#iozone-glibc)（提测基线 `b8e58ad6`），对同一架构、libc 和测试项，取平台 `result` 为 $x$、`baseline` 为 $b$，单位均为 kB/s。对 $x>0$、$b>0$ 的已评分项，经验公式为：
+
+$$
+\widehat s(x,b)=1+\max\left(0,1-\frac{b}{x}\right).
+$$
+
+按此模型，吞吐达到基准时仍得 1 分，达到基准的两倍时得 1.5 分。按项计算后求和，四组合各 20 项的分数总和计入上文的 $B$。缺测、零吞吐和无效输出不在模型适用范围内。
+
+**证据与限制**：按[前一轮回分](https://github.com/laipuran/StarryOS/blob/bce3071c39124a0c5fcd3562ef64a3f61334cbae/docs_cn/testing/contest-results.md#iozone-glibc)和本轮回分逐项复算，160 项均与平台一致，两轮合计得分分别为 80 和约 80.0801。仅本轮 RV 两套 libc 的 `read-backwards 4 rewriters` 超过基准。例如 glibc 的 $2-4906.05/5112.12\approx1.04031$。两个样本均只高出基准约 4%，尚不足以确认远高于基准时的计分曲线或上限。新回分应逐项核对预测与平台得分。
+
+**估算优化收益**：在相同测试盘、时钟和负载下，按项取本地候选与对照的多轮吞吐中位数之比 $r$。若对照对应已有官方回分，估算该项增分为 $\widehat s(rx,b)-\widehat s(x,b)$。当 $x\le b$ 时，只有 $r>b/x$ 才预计增分。优先比较各项距基准的倍数，再汇总增分；整组耗时单独报告。平台从原始输出选取的吞吐字段仍待确认，不能直接把四进程 `Children` 合计当作平台 `result`。
 
 ## 评测时间预算
 

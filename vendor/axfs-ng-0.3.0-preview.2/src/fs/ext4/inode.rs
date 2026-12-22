@@ -19,16 +19,23 @@ pub struct Inode {
     ino: u32,
     this: Option<WeakDirEntry>,
     cache: Arc<InodeCacheState>,
+    cache_length: bool,
 }
 
 impl Inode {
-    pub(crate) fn new(fs: Arc<Ext4Filesystem>, ino: u32, this: Option<WeakDirEntry>) -> Arc<Self> {
+    pub(crate) fn new(
+        fs: Arc<Ext4Filesystem>,
+        ino: u32,
+        this: Option<WeakDirEntry>,
+        cache_length: bool,
+    ) -> Arc<Self> {
         let cache = fs.inode_cache_state(ino);
         Arc::new(Self {
             fs,
             ino,
             this,
             cache,
+            cache_length,
         })
     }
 
@@ -41,15 +48,28 @@ impl Inode {
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
             name.into(),
         );
-        if entry.inode_type() == InodeType::Directory {
+        let inode_type = entry.inode_type();
+        if inode_type == InodeType::Directory {
             DirEntry::new_dir(
-                |this| DirNode::new(Inode::new(self.fs.clone(), entry.ino(), Some(this))),
+                |this| {
+                    DirNode::new(Inode::new(
+                        self.fs.clone(),
+                        entry.ino(),
+                        Some(this),
+                        false,
+                    ))
+                },
                 reference,
             )
         } else {
             DirEntry::new_file(
-                FileNode::new(Inode::new(self.fs.clone(), entry.ino(), None)),
-                into_vfs_type(entry.inode_type()),
+                FileNode::new(Inode::new(
+                    self.fs.clone(),
+                    entry.ino(),
+                    None,
+                    inode_type == InodeType::RegularFile,
+                )),
+                into_vfs_type(inode_type),
                 reference,
             )
         }
@@ -122,10 +142,25 @@ impl NodeOps for Inode {
     }
 
     fn len(&self) -> VfsResult<u64> {
-        self.fs
-            .lock()
+        if !self.cache_length {
+            return self
+                .fs
+                .lock()
+                .with_inode_ref(self.ino, |inode| Ok(inode.size()))
+                .map_err(into_vfs_err);
+        }
+        if let Some(len) = self.cache.cached_len() {
+            return Ok(len);
+        }
+        let mut fs = self.fs.lock();
+        if let Some(len) = self.cache.cached_len() {
+            return Ok(len);
+        }
+        let len = fs
             .with_inode_ref(self.ino, |inode| Ok(inode.size()))
-            .map_err(into_vfs_err)
+            .map_err(into_vfs_err)?;
+        self.cache.set_cached_len(len);
+        Ok(len)
     }
 
     fn filesystem(&self) -> &dyn FilesystemOps {
@@ -158,10 +193,21 @@ impl FileNodeOps for Inode {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        let mut fs = self.fs.lock();
+        let old_len = self.cache.cached_len();
+        let result = fs.write_at(self.ino, buf, offset);
         self.fs
-            .lock()
-            .write_at(self.ino, buf, offset)
-            .map_err(into_vfs_err)
+            .invalidate_other_inode_length(self.ino, &self.cache);
+        match &result {
+            Ok(written) => {
+                if let Some(old_len) = old_len {
+                    let end = offset.saturating_add(*written as u64);
+                    self.cache.set_cached_len(old_len.max(end));
+                }
+            }
+            Err(_) => self.cache.clear_cached_len(),
+        }
+        result.map_err(into_vfs_err)
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
@@ -169,12 +215,29 @@ impl FileNodeOps for Inode {
         let length = fs
             .with_inode_ref(self.ino, |inode| Ok(inode.size()))
             .map_err(into_vfs_err)?;
-        let written = fs.write_at(self.ino, buf, length).map_err(into_vfs_err)?;
+        let result = fs.write_at(self.ino, buf, length);
+        self.fs
+            .invalidate_other_inode_length(self.ino, &self.cache);
+        match &result {
+            Ok(written) => self
+                .cache
+                .set_cached_len(length.saturating_add(*written as u64)),
+            Err(_) => self.cache.clear_cached_len(),
+        }
+        let written = result.map_err(into_vfs_err)?;
         Ok((written, length + written as u64))
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        self.fs.lock().set_len(self.ino, len).map_err(into_vfs_err)
+        let mut fs = self.fs.lock();
+        let result = fs.set_len(self.ino, len);
+        self.fs
+            .invalidate_other_inode_length(self.ino, &self.cache);
+        match &result {
+            Ok(()) => self.cache.set_cached_len(len),
+            Err(_) => self.cache.clear_cached_len(),
+        }
+        result.map_err(into_vfs_err)
     }
 
     fn set_symlink(&self, target: &str) -> VfsResult<()> {
@@ -252,12 +315,19 @@ impl DirNodeOps for Inode {
         );
         Ok(if node_type == NodeType::Directory {
             DirEntry::new_dir(
-                |this| DirNode::new(Inode::new(self.fs.clone(), ino, Some(this))),
+                |this| {
+                    DirNode::new(Inode::new(self.fs.clone(), ino, Some(this), false))
+                },
                 reference,
             )
         } else {
             DirEntry::new_file(
-                FileNode::new(Inode::new(self.fs.clone(), ino, None)),
+                FileNode::new(Inode::new(
+                    self.fs.clone(),
+                    ino,
+                    None,
+                    node_type == NodeType::RegularFile,
+                )),
                 node_type,
                 reference,
             )

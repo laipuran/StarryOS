@@ -23,6 +23,7 @@ use super::{
 const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 256 };
 
 static NEXT_FS_ID: AtomicU64 = AtomicU64::new(1);
+const UNKNOWN_LENGTH: u64 = u64::MAX;
 
 /// Stable identity of an ext4 inode for the bounded reopen page cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,6 +39,7 @@ pub(crate) struct InodeCacheState {
     user_data: NodeUserData,
     invalidated: AtomicBool,
     version: AtomicU64,
+    length: AtomicU64,
 }
 
 impl InodeCacheState {
@@ -61,8 +63,28 @@ impl InodeCacheState {
         self.version.fetch_add(1, Ordering::AcqRel);
     }
 
+    pub(crate) fn cached_len(&self) -> Option<u64> {
+        if !self.is_valid() {
+            return None;
+        }
+        let len = self.length.load(Ordering::Acquire);
+        (len != UNKNOWN_LENGTH).then_some(len)
+    }
+
+    pub(crate) fn set_cached_len(&self, len: u64) {
+        if !self.is_valid() {
+            return;
+        }
+        self.length.store(len, Ordering::Release);
+    }
+
+    pub(crate) fn clear_cached_len(&self) {
+        self.length.store(UNKNOWN_LENGTH, Ordering::Release);
+    }
+
     fn invalidate(&self) {
         self.invalidated.store(true, Ordering::Release);
+        self.clear_cached_len();
         self.mark_changed();
     }
 }
@@ -99,7 +121,7 @@ impl Ext4Filesystem {
             }),
         });
         let _ = fs.root_dir.set(DirEntry::new_dir(
-            |this| DirNode::new(Inode::new(fs.clone(), EXT4_ROOT_INO, Some(this))),
+            |this| DirNode::new(Inode::new(fs.clone(), EXT4_ROOT_INO, Some(this), false)),
             Reference::root(),
         ));
         Ok(Filesystem::new(fs))
@@ -130,6 +152,7 @@ impl Ext4Filesystem {
             user_data: NodeUserData::new(TypeMap::new()),
             invalidated: AtomicBool::new(false),
             version: AtomicU64::new(0),
+            length: AtomicU64::new(UNKNOWN_LENGTH),
         });
         table.entries.insert(
             ino,
@@ -139,6 +162,21 @@ impl Ext4Filesystem {
             },
         );
         state
+    }
+
+    /// Clears the cached length of another live generation for the same inode number.
+    pub(crate) fn invalidate_other_inode_length(
+        &self,
+        ino: u32,
+        source: &Arc<InodeCacheState>,
+    ) {
+        let table = self.inode_cache.lock();
+        if let Some(slot) = table.entries.get(&ino)
+            && let Some(state) = slot.state.upgrade()
+            && !Arc::ptr_eq(&state, source)
+        {
+            state.clear_cached_len();
+        }
     }
 
     /// Drops cached pages for an inode that may still have other hard links.
