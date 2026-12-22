@@ -5,7 +5,8 @@ use starry_signal::{SignalInfo, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
 
 use super::{
-    AsThread, TimerState, check_signals, raise_signal_fatal, set_timer_state, unblock_next_signal,
+    AsThread, TimerState, check_signals, raise_signal_fatal, set_thread_timer_state,
+    unblock_next_signal,
 };
 use crate::syscall::handle_syscall;
 
@@ -22,11 +23,11 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
 
             info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
-            set_timer_state(&curr, TimerState::User);
+            set_thread_timer_state(&curr, thr, TimerState::User);
             while !thr.pending_exit() {
                 let reason = uctx.run();
 
-                set_timer_state(&curr, TimerState::Kernel);
+                set_thread_timer_state(&curr, thr, TimerState::Kernel);
 
                 match reason {
                     ReturnReason::Syscall => handle_syscall(&mut uctx),
@@ -75,7 +76,7 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
                     break;
                 }
 
-                set_timer_state(&curr, TimerState::User);
+                set_thread_timer_state(&curr, thr, TimerState::User);
                 curr.clear_interrupt();
             }
         },

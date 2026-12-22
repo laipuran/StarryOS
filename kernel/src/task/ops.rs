@@ -18,7 +18,7 @@ use starry_vm::{VmMutPtr, VmPtr};
 use weak_map::WeakMap;
 
 use super::{
-    AsThread, FutexKey, ProcessData, TimerState, futex_table_for, send_signal_thread_inner,
+    AsThread, FutexKey, ProcessData, Thread, TimerState, futex_table_for, send_signal_thread_inner,
     send_signal_to_process, send_signal_to_thread,
 };
 use crate::mm::with_writable_futex;
@@ -176,18 +176,24 @@ pub fn get_process_group(pgid: Pid) -> AxResult<Arc<ProcessGroup>> {
 
 /// Poll the timer.
 pub fn poll_timer(task: &TaskInner) {
-    update_timer(task, None);
+    if let Some(thr) = task.try_as_thread() {
+        update_timer(task, thr, None);
+    }
 }
 
 /// Sets the timer state.
 pub fn set_timer_state(task: &TaskInner, state: TimerState) {
-    update_timer(task, Some(state));
+    if let Some(thr) = task.try_as_thread() {
+        update_timer(task, thr, Some(state));
+    }
 }
 
-fn update_timer(task: &TaskInner, state: Option<TimerState>) {
-    let Some(thr) = task.try_as_thread() else {
-        return;
-    };
+/// Sets the timer state for the current thread without re-fetching its task data.
+pub(crate) fn set_thread_timer_state(task: &TaskInner, thr: &Thread, state: TimerState) {
+    update_timer(task, thr, Some(state));
+}
+
+fn update_timer(task: &TaskInner, thr: &Thread, state: Option<TimerState>) {
     let mut expired = SignalSet::default();
     {
         let mut time = thr.time.lock();

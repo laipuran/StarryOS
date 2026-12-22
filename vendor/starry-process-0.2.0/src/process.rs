@@ -5,7 +5,7 @@ use alloc::{
 };
 use core::{
     fmt,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use kspin::SpinNoIrq;
@@ -30,6 +30,7 @@ pub struct Process {
     // TODO: child subreaper9
     children: SpinNoIrq<StrongMap<Pid, Arc<Process>>>,
     parent: SpinNoIrq<Weak<Process>>,
+    parent_pid: AtomicU32,
 
     group: SpinNoIrq<Arc<ProcessGroup>>,
 }
@@ -55,6 +56,12 @@ impl Process {
     /// The parent [`Process`].
     pub fn parent(&self) -> Option<Arc<Process>> {
         self.parent.lock().upgrade()
+    }
+
+    /// The parent PID, cached for lock-free reads such as `getppid`.
+    pub fn parent_pid(&self) -> Option<Pid> {
+        let pid = self.parent_pid.load(Ordering::Acquire);
+        (pid != 0).then_some(pid)
     }
 
     /// The child [`Process`]es.
@@ -245,6 +252,7 @@ impl Process {
         let mut reaper_children = reaper.children.lock();
         // Serialize exit with adoption so exactly one path notifies init for a child.
         let parent = self.parent();
+        let reaper_pid = reaper.pid();
         self.is_zombie.store(true, Ordering::Release);
         let reaper = Arc::downgrade(reaper);
 
@@ -252,6 +260,7 @@ impl Process {
         for (pid, child) in core::mem::take(&mut *children) {
             adopted_zombie |= child.is_zombie();
             *child.parent.lock() = reaper.clone();
+            child.parent_pid.store(reaper_pid, Ordering::Release);
             reaper_children.insert(pid, child);
         }
         (parent, adopted_zombie)
@@ -313,6 +322,7 @@ impl Process {
             tg: SpinNoIrq::new(ThreadGroup::default()),
             children: SpinNoIrq::new(StrongMap::new()),
             parent: SpinNoIrq::new(parent.as_ref().map(Arc::downgrade).unwrap_or_default()),
+            parent_pid: AtomicU32::new(parent.as_ref().map_or(0, |p| p.pid())),
             group: SpinNoIrq::new(group.clone()),
         });
 
@@ -356,7 +366,10 @@ impl Process {
         }
         // A CLONE_PARENT target can exit during setup.
         let reaper = init_proc();
-        *self.parent.lock() = Arc::downgrade(&reaper);
+        let mut parent = self.parent.lock();
+        *parent = Arc::downgrade(&reaper);
+        self.parent_pid.store(reaper.pid(), Ordering::Release);
+        drop(parent);
         reaper.children.lock().insert(self.pid, self.clone());
     }
 }
