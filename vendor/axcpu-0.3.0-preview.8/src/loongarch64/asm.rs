@@ -97,16 +97,26 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
             //
             // formats: invtlb op, asid, addr
             //
-            // op 0x5: Clear all page table entries with G=0 and ASID equal to the
+            // op 0x6: Clear all page table entries with G=1 or ASID equal to the
             // register specified ASID, and VA equal to the register specified VA.
+            // This also invalidates global kernel mappings when their PTEs change.
             //
             // When the operation indicated by op does not require an ASID, the
             // general register rj should be set to r0.
-            asm!("dbar 0; invtlb 0x05, $r0, {reg}", reg = in(reg) vaddr.as_usize());
+            asm!("dbar 0; invtlb 0x06, $r0, {reg}", reg = in(reg) vaddr.as_usize());
         } else {
             // op 0x0: Clear all page table entries
             asm!("dbar 0; invtlb 0x00, $r0, $r0");
         }
+    }
+}
+
+/// Flushes TLB entries with G=0 (user mappings), preserving global (G=1) entries.
+#[inline]
+pub fn flush_user_tlb() {
+    unsafe {
+        // op 0x3: Clear all page table entries with G=0 (non-global).
+        asm!("dbar 0; invtlb 0x03, $r0, $r0");
     }
 }
 
