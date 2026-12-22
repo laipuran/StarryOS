@@ -252,21 +252,21 @@ fn do_select(
     with_blocked_signals(sigmask.copied(), || {
         // Keep the interruptible-syscall check that the async path performed
         // before polling its first attempt.
-        let mut noop_cx = Context::from_waker(Waker::noop());
-        if current().poll_interrupt(&mut noop_cx).is_ready() {
+        let noop_cx = Context::from_waker(Waker::noop());
+        if current().poll_interrupt(&noop_cx).is_ready() {
             return Err(AxError::Interrupted);
         }
 
         let res = poll_select(&poll_set, &mut read_set, &mut write_set, &mut except_set);
         if res > 0 {
             if has_read {
-                store_set(readfds.as_deref_mut(), &read_set);
+                store_set(readfds, &read_set);
             }
             if has_write {
-                store_set(writefds.as_deref_mut(), &write_set);
+                store_set(writefds, &write_set);
             }
             if has_except {
-                store_set(exceptfds.as_deref_mut(), &except_set);
+                store_set(exceptfds, &except_set);
             }
             return Ok(res as isize);
         }
@@ -290,13 +290,13 @@ fn do_select(
                     && n > 0
                 {
                     if has_read {
-                        store_set(readfds.as_deref_mut(), &read_set);
+                        store_set(readfds, &read_set);
                     }
                     if has_write {
-                        store_set(writefds.as_deref_mut(), &write_set);
+                        store_set(writefds, &write_set);
                     }
                     if has_except {
-                        store_set(exceptfds.as_deref_mut(), &except_set);
+                        store_set(exceptfds, &except_set);
                     }
                 }
                 r
