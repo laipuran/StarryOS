@@ -141,6 +141,7 @@ pub struct TimeManager {
     off_cpu_ns: usize,
     state: TimerState,
     itimers: [ITimer; 3],
+    itimers_active: bool,
 }
 
 impl Default for TimeManager {
@@ -159,6 +160,7 @@ impl TimeManager {
             off_cpu_ns: 0,
             state: TimerState::None,
             itimers: Default::default(),
+            itimers_active: false,
         }
     }
 
@@ -193,19 +195,26 @@ impl TimeManager {
         }
         let elapsed = now_ns - self.last_wall_ns;
         let delta = elapsed - mem::take(&mut self.off_cpu_ns);
+        let itimers_active = self.itimers_active;
         match self.state {
             TimerState::User => {
                 self.utime_ns += delta;
-                self.update_itimer(ITimerType::Virtual, delta, &mut emitter);
-                self.update_itimer(ITimerType::Prof, delta, &mut emitter);
+                if itimers_active {
+                    self.update_itimer(ITimerType::Virtual, delta, &mut emitter);
+                    self.update_itimer(ITimerType::Prof, delta, &mut emitter);
+                }
             }
             TimerState::Kernel => {
                 self.stime_ns += delta;
-                self.update_itimer(ITimerType::Prof, delta, &mut emitter);
+                if itimers_active {
+                    self.update_itimer(ITimerType::Prof, delta, &mut emitter);
+                }
             }
             TimerState::None => {}
         }
-        self.update_itimer(ITimerType::Real, elapsed, emitter);
+        if itimers_active {
+            self.update_itimer(ITimerType::Real, elapsed, emitter);
+        }
         self.last_wall_ns = now_ns;
     }
 
@@ -226,6 +235,7 @@ impl TimeManager {
             &mut self.itimers[ty as usize],
             ITimer::new(interval_ns, remained_ns),
         );
+        self.itimers_active = self.itimers.iter().any(|timer| timer.remained_ns != 0);
         (
             time_value_from_nanos(old.interval_ns),
             time_value_from_nanos(old.remained_ns),
@@ -242,7 +252,11 @@ impl TimeManager {
     }
 
     fn update_itimer(&mut self, ty: ITimerType, delta: usize, mut emitter: impl FnMut(Signo)) {
-        if self.itimers[ty as usize].update(delta) {
+        let index = ty as usize;
+        if self.itimers[index].update(delta) {
+            if self.itimers[index].remained_ns == 0 {
+                self.itimers_active = self.itimers.iter().any(|timer| timer.remained_ns != 0);
+            }
             emitter(ty.signo());
         }
     }
