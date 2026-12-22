@@ -375,3 +375,13 @@ ENOUGH=10000 ./lmbench_all lat_syscall -W 0 -N 1 -P 1 null
 ```
 
 这是显式跳过自动标定的诊断运行，不替代公开盘原脚本或平台的计时结果。
+
+原始 lmbench 日志或证据目录用[汇总脚本](../../scripts/lmbench_report.py)提取指标并对照前后版本：
+
+```sh
+python3 scripts/lmbench_report.py /tmp/opencode/<任务>/logs
+python3 scripts/lmbench_report.py --base /tmp/opencode/<任务>/base --target /tmp/opencode/<任务>/candidate
+python3 scripts/lmbench_report.py --base <基线目录> --target <候选目录> --json
+```
+
+脚本只汇总日志中的实测指标（中位数、范围和差值），校验组标记与日志完整性；不计算平台得分，也不替代平台回分。
