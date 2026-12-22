@@ -5,13 +5,13 @@
 | 项目 | 结果 |
 | --- | --- |
 | 队伍 | 又是内核（武汉大学；T2026104869912836） |
-| 提交时间 | 2026-12-21 17:30:46 |
+| 提交时间 | 2026-12-22 11:35:48 |
 | 评测状态 | Accpted / 评测完成 |
-| 评测开始 | 2026-12-21 19:36:45.302829+08:00 |
-| 评测结束 | 2026-12-21 20:56:53.798701+08:00 |
-| 源码版本 | 根据 `contest/oskernel-2026` 推送时间和串口清单推定为 `33d59f0e4422d724edef29e61f42091acedf0064`，平台未显示提交哈希。 |
+| 评测开始 | 2026-12-22 15:09:30.099949+08:00 |
+| 评测结束 | 2026-12-22 16:31:16.269871+08:00 |
+| 源码版本 | 本次提测基线为 `b8e58ad6d3bc1bf412ed287210dce629a00722da`，平台未显示提交哈希。 |
 | 内核版本 | 实际加载的 ELF 哈希未核实 |
-| LTP 覆盖 | RV、LA 串口均显示竞赛清单请求 792 项。两份日志均在 `ltp-musl` 达到 1 MB 上限被截断，RV 截至第 378 项 `gettid02`，LA 截至第 388 项 `ioctl01`。后续结果以平台评分为准。 |
+| LTP 覆盖 | RV、LA 串口均显示竞赛清单请求 792 项。两份日志均在 `ltp-musl` 达到 1 MB 上限被截断，RV 截至第 542 项 `pselect01_64`，LA 截至第 543 项 `pselect02`。串口记录 `data_space` 到期，LA 另有 `epoll_wait02` 到期；后续结果以平台评分为准。 |
 | LTP 明细 | 两架构的 musl、glibc 各有 788 项评分。平台均未列出清单中的 `data_space`、`ftest02`、`set_robust_list01` 和 `stack_space`。`-` 表示平台未列出该项结果，不计作零分。 |
 | 总分口径 | 总分按平台公布值记录，与分项之和不同。 |
 | 来源 | [希冀平台评测页](https://course.educg.net//pages/contest/contest_submit.jsp?contestID=z0ZUSt-KKQQ&my=false&contestCID=0#contestSubAn) |
@@ -22,16 +22,16 @@
 | --- | --- | --- | --- | --- | --- |
 | basic | 102 | 102 | 102 | 102 | 408 |
 | busybox | 54 | 54 | 54 | 54 | 216 |
-| cyclictest | 4.911922663802363 | 5.505419987996465 | 0.0 | 5.697533458883585 | 16.114876110682413 |
-| iozone | 20.0 | 20.0 | 20.0 | 20.0 | 80.0 |
+| cyclictest | 5.7731228104643595 | 5.6161521217518615 | 0.0 | 5.7217567297994 | 17.11103166201562 |
+| iozone | 20.0 | 20.040310086617687 | 20.0 | 20.039817986104318 | 80.080128072722 |
 | iperf | 6.0 | 6.0 | 6.0 | 6.0 | 24.0 |
-| libcbench | 29.866812460934597 | 28.22742628986255 | 28.98258635759016 | 27.0 | 114.07682510838731 |
+| libcbench | 30.290836405839315 | 28.6997593197558 | 28.98210978509798 | 27.0 | 114.97270551069309 |
 | libctest | - | - | 213 | 213 | 426 |
-| lmbench | 41.88801016084336 | 42.08185089829045 | 42.063491273166 | 42.14874798819523 | 168.18210032049504 |
-| ltp | 5211 | 5220 | 5222 | 5205 | 20858 |
+| lmbench | 42.24333559620861 | 44.34381346480767 | 42.74907660200777 | 44.723010088124255 | 174.0592357511483 |
+| ltp | 5215 | 5221 | 5218 | 5222 | 20876 |
 | lua | 9 | 9 | 9 | 9 | 36 |
-| netperf | 5.0 | 5.0 | 5.0 | 5.029297564419343 | 20.029297564419345 |
-| 总分 | 5483.66674528558 | 5491.81469717615 | 5702.046077630756 | 5688.875579011498 | 2508.403099103984 |
+| netperf | 5.0 | 5.0 | 5.0 | 5.014336917562724 | 20.014336917562723 |
+| 总分 | 5489.307294812512 | 5495.700034992933 | 5698.7311863871055 | 5708.498921721591 | 2516.2374379141415 |
 
 ## 测试样例明细
 
@@ -237,73 +237,73 @@
 
 | 测试点 | rv / baseline | rv / score | la / baseline | la / score | 总分 |
 | --- | --- | --- | --- | --- | --- |
-| cyclictest NO_STRESS_P1 (microseconds) | 1862.0 | 1.9172932330827068 | 1862.0 | 1.911922663802363 | 3.82921589688507 |
-| cyclictest NO_STRESS_P8 (microseconds) | 1558.125 | 1.5881267549137585 | 1558.125 | 1.0 | 2.5881267549137585 |
+| cyclictest NO_STRESS_P1 (microseconds) | 1862.0 | 1.9484425349087002 | 1862.0 | 1.935016111707841 | 3.8834586466165413 |
+| cyclictest NO_STRESS_P8 (microseconds) | 1558.125 | 1.6677095868431608 | 1558.125 | 1.8381066987565182 | 3.5058162855996793 |
 | cyclictest STRESS_P1 (microseconds) | 1310.0 | 1.0 | 1310.0 | 1.0 | 2.0 |
 | cyclictest STRESS_P8 (microseconds) | 13842.75 | 1.0 | 13842.75 | 1.0 | 2.0 |
-| 总分 |  | 5.505419987996465 |  | 4.911922663802363 | 10.417342651798828 |
+| 总分 |  | 5.6161521217518615 |  | 5.7731228104643595 | 11.389274932216221 |
 
 ### cyclictest-musl
 
 | 测试点 | rv / baseline | rv / score | la / baseline | la / score | 总分 |
 | --- | --- | --- | --- | --- | --- |
-| cyclictest NO_STRESS_P1 (microseconds) | 1862.0 | 1.9178302900107411 | 1862.0 | 0.0 | 1.9178302900107411 |
-| cyclictest NO_STRESS_P8 (microseconds) | 1558.125 | 1.779703168872844 | 1558.125 | 0.0 | 1.779703168872844 |
+| cyclictest NO_STRESS_P1 (microseconds) | 1862.0 | 1.9425349087003223 | 1862.0 | 0.0 | 1.9425349087003223 |
+| cyclictest NO_STRESS_P8 (microseconds) | 1558.125 | 1.7792218210990773 | 1558.125 | 0.0 | 1.7792218210990773 |
 | cyclictest STRESS_P1 (microseconds) | 1310.0 | 1.0 | 1310.0 | 0.0 | 1.0 |
 | cyclictest STRESS_P8 (microseconds) | 13842.75 | 1.0 | 13842.75 | 0.0 | 1.0 |
-| 总分 |  | 5.697533458883585 |  | 0.0 | 5.697533458883585 |
+| 总分 |  | 5.7217567297994 |  | 0.0 | 5.7217567297994 |
 
 ### iozone-glibc
 
 | 测试点 | rv / result | rv / baseline | rv / score | la / result | la / baseline | la / score | 总分 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| iozone fwrite/fread 4 freaders (kb/sec) | 815.16 | 7123.18 | 1.0 | 654.58 | 7123.18 | 1.0 | 2.0 |
-| iozone fwrite/fread 4 fwriters (kb/sec) | 156.45 | 3204.25 | 1.0 | 126.33 | 3204.25 | 1.0 | 2.0 |
-| iozone pwrite/pread 4 pread readers (kb/sec) | 801.66 | 14183.61 | 1.0 | 629.43 | 14183.61 | 1.0 | 2.0 |
-| iozone pwrite/pread 4 pwrite writers (kb/sec) | 162.22 | 3724.0 | 1.0 | 149.45 | 3724.0 | 1.0 | 2.0 |
-| iozone pwritev/preadv 4 initial writers (kb/sec) | 174.1 | 3609.25 | 1.0 | 158.3 | 3609.25 | 1.0 | 2.0 |
-| iozone pwritev/preadv 4 rewriters (kb/sec) | 841.46 | 8305.9 | 1.0 | 535.24 | 8305.9 | 1.0 | 2.0 |
-| iozone random-read 4 initial writers (kb/sec) | 172.58 | 3401.72 | 1.0 | 110.64 | 3401.72 | 1.0 | 2.0 |
-| iozone random-read 4 random readers (kb/sec) | 780.31 | 11082.03 | 1.0 | 421.95 | 11082.03 | 1.0 | 2.0 |
-| iozone random-read 4 random writers (kb/sec) | 749.7 | 7140.81 | 1.0 | 442.61 | 7140.81 | 1.0 | 2.0 |
-| iozone random-read 4 rewriters (kb/sec) | 839.87 | 7196.32 | 1.0 | 560.06 | 7196.32 | 1.0 | 2.0 |
-| iozone read-backwards 4 initial writers (kb/sec) | 163.5 | 3331.39 | 1.0 | 110.25 | 3331.39 | 1.0 | 2.0 |
-| iozone read-backwards 4 reverse readers (kb/sec) | 779.91 | 10743.42 | 1.0 | 505.57 | 10743.42 | 1.0 | 2.0 |
-| iozone read-backwards 4 rewriters (kb/sec) | 766.52 | 4906.05 | 1.0 | 601.5 | 4906.05 | 1.0 | 2.0 |
-| iozone stride-read 4 initial writers (kb/sec) | 161.51 | 3468.09 | 1.0 | 130.4 | 3468.09 | 1.0 | 2.0 |
-| iozone stride-read 4 rewriters (kb/sec) | 794.28 | 7004.64 | 1.0 | 631.66 | 7004.64 | 1.0 | 2.0 |
-| iozone stride-read 4 stride readers (kb/sec) | 715.54 | 11848.11 | 1.0 | 629.23 | 11848.11 | 1.0 | 2.0 |
-| iozone write/read 4 initial writers (kb/sec) | 159.88 | 3524.04 | 1.0 | 152.51 | 3524.04 | 1.0 | 2.0 |
-| iozone write/read 4 re-readers (kb/sec) | 796.61 | 13064.75 | 1.0 | 563.18 | 13064.75 | 1.0 | 2.0 |
-| iozone write/read 4 readers (kb/sec) | 833.36 | 13135.64 | 1.0 | 549.67 | 13135.64 | 1.0 | 2.0 |
-| iozone write/read 4 rewriters (kb/sec) | 804.92 | 7471.07 | 1.0 | 658.72 | 7471.07 | 1.0 | 2.0 |
-| 总分 |  |  | 20.0 |  |  | 20.0 | 40.0 |
+| iozone fwrite/fread 4 freaders (kb/sec) | 5422.12 | 7123.18 | 1.0 | 2690.62 | 7123.18 | 1.0 | 2.0 |
+| iozone fwrite/fread 4 fwriters (kb/sec) | 609.94 | 3204.25 | 1.0 | 266.44 | 3204.25 | 1.0 | 2.0 |
+| iozone pwrite/pread 4 pread readers (kb/sec) | 5821.78 | 14183.61 | 1.0 | 2808.16 | 14183.61 | 1.0 | 2.0 |
+| iozone pwrite/pread 4 pwrite writers (kb/sec) | 644.74 | 3724.0 | 1.0 | 241.24 | 3724.0 | 1.0 | 2.0 |
+| iozone pwritev/preadv 4 initial writers (kb/sec) | 589.53 | 3609.25 | 1.0 | 274.86 | 3609.25 | 1.0 | 2.0 |
+| iozone pwritev/preadv 4 rewriters (kb/sec) | 5113.2 | 8305.9 | 1.0 | 2584.7 | 8305.9 | 1.0 | 2.0 |
+| iozone random-read 4 initial writers (kb/sec) | 606.12 | 3401.72 | 1.0 | 436.29 | 3401.72 | 1.0 | 2.0 |
+| iozone random-read 4 random readers (kb/sec) | 4193.94 | 11082.03 | 1.0 | 2323.09 | 11082.03 | 1.0 | 2.0 |
+| iozone random-read 4 random writers (kb/sec) | 3995.46 | 7140.81 | 1.0 | 2245.05 | 7140.81 | 1.0 | 2.0 |
+| iozone random-read 4 rewriters (kb/sec) | 5113.68 | 7196.32 | 1.0 | 2582.55 | 7196.32 | 1.0 | 2.0 |
+| iozone read-backwards 4 initial writers (kb/sec) | 538.15 | 3331.39 | 1.0 | 407.15 | 3331.39 | 1.0 | 2.0 |
+| iozone read-backwards 4 reverse readers (kb/sec) | 4190.4 | 10743.42 | 1.0 | 2307.23 | 10743.42 | 1.0 | 2.0 |
+| iozone read-backwards 4 rewriters (kb/sec) | 5112.12 | 4906.05 | 1.0403100866176849 | 2607.73 | 4906.05 | 1.0 | 2.040310086617685 |
+| iozone stride-read 4 initial writers (kb/sec) | 571.61 | 3468.09 | 1.0 | 448.6 | 3468.09 | 1.0 | 2.0 |
+| iozone stride-read 4 rewriters (kb/sec) | 5113.41 | 7004.64 | 1.0 | 2583.31 | 7004.64 | 1.0 | 2.0 |
+| iozone stride-read 4 stride readers (kb/sec) | 4254.97 | 11848.11 | 1.0 | 2322.94 | 11848.11 | 1.0 | 2.0 |
+| iozone write/read 4 initial writers (kb/sec) | 588.9 | 3524.04 | 1.0 | 327.38 | 3524.04 | 1.0 | 2.0 |
+| iozone write/read 4 re-readers (kb/sec) | 5536.27 | 13064.75 | 1.0 | 2691.67 | 13064.75 | 1.0 | 2.0 |
+| iozone write/read 4 readers (kb/sec) | 5442.07 | 13135.64 | 1.0 | 2692.9 | 13135.64 | 1.0 | 2.0 |
+| iozone write/read 4 rewriters (kb/sec) | 5112.35 | 7471.07 | 1.0 | 2605.93 | 7471.07 | 1.0 | 2.0 |
+| 总分 |  |  | 20.040310086617687 |  |  | 20.0 | 40.04031008661768 |
 
 ### iozone-musl
 
 | 测试点 | rv / result | rv / baseline | rv / score | la / result | la / baseline | la / score | 总分 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| iozone fwrite/fread 4 freaders (kb/sec) | 729.22 | 7123.18 | 1.0 | 656.66 | 7123.18 | 1.0 | 2.0 |
-| iozone fwrite/fread 4 fwriters (kb/sec) | 165.6 | 3204.25 | 1.0 | 153.62 | 3204.25 | 1.0 | 2.0 |
-| iozone pwrite/pread 4 pread readers (kb/sec) | 819.55 | 14183.61 | 1.0 | 644.12 | 14183.61 | 1.0 | 2.0 |
-| iozone pwrite/pread 4 pwrite writers (kb/sec) | 175.82 | 3724.0 | 1.0 | 147.82 | 3724.0 | 1.0 | 2.0 |
-| iozone pwritev/preadv 4 initial writers (kb/sec) | 163.49 | 3609.25 | 1.0 | 130.46 | 3609.25 | 1.0 | 2.0 |
-| iozone pwritev/preadv 4 rewriters (kb/sec) | 828.47 | 8305.9 | 1.0 | 599.16 | 8305.9 | 1.0 | 2.0 |
-| iozone random-read 4 initial writers (kb/sec) | 170.75 | 3401.72 | 1.0 | 124.3 | 3401.72 | 1.0 | 2.0 |
-| iozone random-read 4 random readers (kb/sec) | 795.42 | 11082.03 | 1.0 | 634.09 | 11082.03 | 1.0 | 2.0 |
-| iozone random-read 4 random writers (kb/sec) | 770.38 | 7140.81 | 1.0 | 557.71 | 7140.81 | 1.0 | 2.0 |
-| iozone random-read 4 rewriters (kb/sec) | 829.74 | 7196.32 | 1.0 | 498.2 | 7196.32 | 1.0 | 2.0 |
-| iozone read-backwards 4 initial writers (kb/sec) | 172.29 | 3331.39 | 1.0 | 154.75 | 3331.39 | 1.0 | 2.0 |
-| iozone read-backwards 4 reverse readers (kb/sec) | 779.6 | 10743.42 | 1.0 | 616.29 | 10743.42 | 1.0 | 2.0 |
-| iozone read-backwards 4 rewriters (kb/sec) | 830.91 | 4906.05 | 1.0 | 593.16 | 4906.05 | 1.0 | 2.0 |
-| iozone stride-read 4 initial writers (kb/sec) | 169.68 | 3468.09 | 1.0 | 156.65 | 3468.09 | 1.0 | 2.0 |
-| iozone stride-read 4 rewriters (kb/sec) | 848.97 | 7004.64 | 1.0 | 644.67 | 7004.64 | 1.0 | 2.0 |
-| iozone stride-read 4 stride readers (kb/sec) | 732.22 | 11848.11 | 1.0 | 597.38 | 11848.11 | 1.0 | 2.0 |
-| iozone write/read 4 initial writers (kb/sec) | 174.11 | 3524.04 | 1.0 | 156.36 | 3524.04 | 1.0 | 2.0 |
-| iozone write/read 4 re-readers (kb/sec) | 834.92 | 13064.75 | 1.0 | 604.28 | 13064.75 | 1.0 | 2.0 |
-| iozone write/read 4 readers (kb/sec) | 830.27 | 13135.64 | 1.0 | 567.19 | 13135.64 | 1.0 | 2.0 |
-| iozone write/read 4 rewriters (kb/sec) | 834.63 | 7471.07 | 1.0 | 616.35 | 7471.07 | 1.0 | 2.0 |
-| 总分 |  |  | 20.0 |  |  | 20.0 | 40.0 |
+| iozone fwrite/fread 4 freaders (kb/sec) | 2871.86 | 7123.18 | 1.0 | 1967.17 | 7123.18 | 1.0 | 2.0 |
+| iozone fwrite/fread 4 fwriters (kb/sec) | 563.17 | 3204.25 | 1.0 | 321.26 | 3204.25 | 1.0 | 2.0 |
+| iozone pwrite/pread 4 pread readers (kb/sec) | 5815.74 | 14183.61 | 1.0 | 2780.99 | 14183.61 | 1.0 | 2.0 |
+| iozone pwrite/pread 4 pwrite writers (kb/sec) | 503.32 | 3724.0 | 1.0 | 362.22 | 3724.0 | 1.0 | 2.0 |
+| iozone pwritev/preadv 4 initial writers (kb/sec) | 631.26 | 3609.25 | 1.0 | 303.49 | 3609.25 | 1.0 | 2.0 |
+| iozone pwritev/preadv 4 rewriters (kb/sec) | 5109.81 | 8305.9 | 1.0 | 2582.71 | 8305.9 | 1.0 | 2.0 |
+| iozone random-read 4 initial writers (kb/sec) | 552.85 | 3401.72 | 1.0 | 465.22 | 3401.72 | 1.0 | 2.0 |
+| iozone random-read 4 random readers (kb/sec) | 4191.9 | 11082.03 | 1.0 | 2305.44 | 11082.03 | 1.0 | 2.0 |
+| iozone random-read 4 random writers (kb/sec) | 3992.34 | 7140.81 | 1.0 | 2242.33 | 7140.81 | 1.0 | 2.0 |
+| iozone random-read 4 rewriters (kb/sec) | 5099.37 | 7196.32 | 1.0 | 2583.71 | 7196.32 | 1.0 | 2.0 |
+| iozone read-backwards 4 initial writers (kb/sec) | 618.94 | 3331.39 | 1.0 | 430.66 | 3331.39 | 1.0 | 2.0 |
+| iozone read-backwards 4 reverse readers (kb/sec) | 4197.01 | 10743.42 | 1.0 | 2304.48 | 10743.42 | 1.0 | 2.0 |
+| iozone read-backwards 4 rewriters (kb/sec) | 5109.5 | 4906.05 | 1.0398179861043155 | 2582.83 | 4906.05 | 1.0 | 2.0398179861043158 |
+| iozone stride-read 4 initial writers (kb/sec) | 575.54 | 3468.09 | 1.0 | 270.66 | 3468.09 | 1.0 | 2.0 |
+| iozone stride-read 4 rewriters (kb/sec) | 5110.83 | 7004.64 | 1.0 | 2581.5 | 7004.64 | 1.0 | 2.0 |
+| iozone stride-read 4 stride readers (kb/sec) | 4256.98 | 11848.11 | 1.0 | 2305.2 | 11848.11 | 1.0 | 2.0 |
+| iozone write/read 4 initial writers (kb/sec) | 660.69 | 3524.04 | 1.0 | 428.57 | 3524.04 | 1.0 | 2.0 |
+| iozone write/read 4 re-readers (kb/sec) | 5451.5 | 13064.75 | 1.0 | 2667.42 | 13064.75 | 1.0 | 2.0 |
+| iozone write/read 4 readers (kb/sec) | 5452.78 | 13135.64 | 1.0 | 2689.06 | 13135.64 | 1.0 | 2.0 |
+| iozone write/read 4 rewriters (kb/sec) | 5109.42 | 7471.07 | 1.0 | 2580.94 | 7471.07 | 1.0 | 2.0 |
+| 总分 |  |  | 20.039817986104318 |  |  | 20.0 | 40.03981798610432 |
 
 ### iperf-glibc
 
@@ -341,12 +341,12 @@
 | libc-bench b_malloc_thread_stress (0) (seconds) | 0.09632549 | 1.0 | 0.09632549 | 1.0 | 2.0 |
 | libc-bench b_malloc_tiny1 (0) (seconds) | 0.014186324 | 1.0 | 0.014186324 | 1.0 | 2.0 |
 | libc-bench b_malloc_tiny2 (0) (seconds) | 0.010810043 | 1.0 | 0.010810043 | 1.0 | 2.0 |
-| libc-bench b_pthread_create_serial1 (0) (seconds) | 0.892420718 | 1.0 | 0.892420718 | 1.9238387583018888 | 2.9238387583018888 |
-| libc-bench b_pthread_createjoin_serial1 (0) (seconds) | 1.284791557 | 1.0 | 1.284791557 | 1.9732092028372505 | 2.9732092028372508 |
+| libc-bench b_pthread_create_serial1 (0) (seconds) | 0.892420718 | 1.0 | 0.892420718 | 1.9539280754349317 | 2.9539280754349315 |
+| libc-bench b_pthread_createjoin_serial1 (0) (seconds) | 1.284791557 | 1.149377426987559 | 1.284791557 | 1.99367184508981 | 3.143049272077369 |
 | libc-bench b_pthread_createjoin_serial2 (0) (seconds) | 1.006433722 | 1.0 | 1.006433722 | 1.0 | 2.0 |
 | libc-bench b_pthread_uselesslock (0) (seconds) | 0.080551368 | 1.0 | 0.080551368 | 1.0 | 2.0 |
 | libc-bench b_regex_compile ("(a\|b\|c)*d*b") (seconds) | 0.088259223 | 1.0 | 0.088259223 | 1.0 | 2.0 |
-| libc-bench b_regex_search ("(a\|b\|c)*d*b") (seconds) | 0.083251251 | 1.0263942099800998 | 0.083251251 | 1.0111318567453118 | 2.0375260667254116 |
+| libc-bench b_regex_search ("(a\|b\|c)*d*b") (seconds) | 0.083251251 | 1.0350667523302444 | 0.083251251 | 1.0 | 2.0350667523302444 |
 | libc-bench b_regex_search ("a{25}b") (seconds) | 0.286712251 | 1.0 | 0.286712251 | 1.0 | 2.0 |
 | libc-bench b_stdio_putcgetc (0) (seconds) | 0.767822967 | 1.0 | 0.767822967 | 1.0 | 2.0 |
 | libc-bench b_stdio_putcgetc_unlocked (0) (seconds) | 0.765147171 | 1.0 | 0.765147171 | 1.0 | 2.0 |
@@ -358,9 +358,9 @@
 | libc-bench b_string_strstr ("aaaaaaaaaaaaaacccccccccccc") (seconds) | 0.011944437 | 1.0 | 0.011944437 | 1.0 | 2.0 |
 | libc-bench b_string_strstr ("abcdefghijklmnopqrstuvwxyz") (seconds) | 0.011402239 | 1.0 | 0.011402239 | 1.0 | 2.0 |
 | libc-bench b_string_strstr ("azbycxdwevfugthsirjqkplomn") (seconds) | 0.020868089 | 1.0 | 0.020868089 | 1.0 | 2.0 |
-| libc-bench b_utf8_bigbuf (0) (seconds) | 0.036977802 | 1.3819210779483324 | 0.036977802 | 1.1966942762038695 | 2.578615354152202 |
-| libc-bench b_utf8_onebyone (0) (seconds) | 0.109599811 | 1.8191110019341183 | 0.109599811 | 1.7619383668462714 | 3.5810493687803895 |
-| 总分 |  | 28.22742628986255 |  | 29.866812460934597 | 58.09423875079715 |
+| libc-bench b_utf8_bigbuf (0) (seconds) | 0.036977802 | 1.6313490996571403 | 0.036977802 | 1.4929098273607502 | 3.12425892701789 |
+| libc-bench b_utf8_onebyone (0) (seconds) | 0.109599811 | 1.883966040780855 | 0.109599811 | 1.8503266579538171 | 3.734292698734672 |
+| 总分 |  | 28.6997593197558 |  | 30.290836405839315 | 58.99059572559511 |
 
 ### libcbench-musl
 
@@ -374,8 +374,8 @@
 | libc-bench b_malloc_thread_stress (0) (seconds) | 0.09632549 | 1.0 | 0.09632549 | 1.0 | 2.0 |
 | libc-bench b_malloc_tiny1 (0) (seconds) | 0.014186324 | 1.0 | 0.014186324 | 1.0 | 2.0 |
 | libc-bench b_malloc_tiny2 (0) (seconds) | 0.010810043 | 1.0 | 0.010810043 | 1.0 | 2.0 |
-| libc-bench b_pthread_create_serial1 (0) (seconds) | 0.892420718 | 1.0 | 0.892420718 | 1.989385320388763 | 2.989385320388763 |
-| libc-bench b_pthread_createjoin_serial1 (0) (seconds) | 1.284791557 | 1.0 | 1.284791557 | 1.9932010372013986 | 2.9932010372013984 |
+| libc-bench b_pthread_create_serial1 (0) (seconds) | 0.892420718 | 1.0 | 0.892420718 | 1.988153535897628 | 2.988153535897628 |
+| libc-bench b_pthread_createjoin_serial1 (0) (seconds) | 1.284791557 | 1.0 | 1.284791557 | 1.9939562492003517 | 2.9939562492003517 |
 | libc-bench b_pthread_createjoin_serial2 (0) (seconds) | 1.006433722 | 1.0 | 1.006433722 | 1.0 | 2.0 |
 | libc-bench b_pthread_uselesslock (0) (seconds) | 0.080551368 | 1.0 | 0.080551368 | 1.0 | 2.0 |
 | libc-bench b_regex_compile ("(a\|b\|c)*d*b") (seconds) | 0.088259223 | 1.0 | 0.088259223 | 1.0 | 2.0 |
@@ -393,7 +393,7 @@
 | libc-bench b_string_strstr ("azbycxdwevfugthsirjqkplomn") (seconds) | 0.020868089 | 1.0 | 0.020868089 | 1.0 | 2.0 |
 | libc-bench b_utf8_bigbuf (0) (seconds) | 0.036977802 | 1.0 | 0.036977802 | 1.0 | 2.0 |
 | libc-bench b_utf8_onebyone (0) (seconds) | 0.109599811 | 1.0 | 0.109599811 | 1.0 | 2.0 |
-| 总分 |  | 27.0 |  | 28.98258635759016 | 55.982586357590165 |
+| 总分 |  | 27.0 |  | 28.98210978509798 | 55.982109785097975 |
 
 ### libctest-musl
 
@@ -625,33 +625,33 @@
 
 | 测试点 | rv / baseline | rv / score | la / baseline | la / score | 总分 |
 | --- | --- | --- | --- | --- | --- |
-| lmbench Pagefaults on /var/tmp/XXX:(microseconds) | 978.2374643 | 1.9791796974218583 | 978.2374643 | 1.9775824369845696 | 3.9567621344064277 |
-| lmbench Pipe bandwidth:(MB/sec) | 127.244 | 1.0 | 127.244 | 1.0 | 2.0 |
+| lmbench Pagefaults on /var/tmp/XXX:(microseconds) | 978.2374643 | 1.9746115836835467 | 978.2374643 | 1.9717204656235532 | 3.9463320493070997 |
+| lmbench Pipe bandwidth:(MB/sec) | 127.244 | 1.1629234918755345 | 127.244 | 1.0 | 2.1629234918755342 |
 | lmbench Pipe latency:(microseconds) | 141.9106 | 1.0 | 141.9106 | 1.0 | 2.0 |
-| lmbench Process fork+/bin/sh -c:(microseconds) | 920010.2 | 1.9153585471117602 | 920010.2 | 1.830622530054558 | 3.7459810771663182 |
+| lmbench Process fork+/bin/sh -c:(microseconds) | 920010.2 | 1.9414321710781033 | 920010.2 | 1.8738416161038214 | 3.8152737871819244 |
 | lmbench Process fork+execve:(microseconds) | 2004.3333 | 1.0 | 2004.3333 | 1.0 | 2.0 |
-| lmbench Process fork+exit:(microseconds) | 4409.188 | 1.0 | 4409.188 | 1.0 | 2.0 |
+| lmbench Process fork+exit:(microseconds) | 4409.188 | 1.1055042334325504 | 4409.188 | 1.0 | 2.1055042334325504 |
 | lmbench Select on 100 fd's:(microseconds) | 56.05561 | 1.0 | 56.05561 | 1.0 | 2.0 |
-| lmbench Signal handler installation:(microseconds) | 18.84948 | 1.010657057913534 | 18.84948 | 1.0 | 2.010657057913534 |
+| lmbench Signal handler installation:(microseconds) | 18.84948 | 1.0033199854850108 | 18.84948 | 1.0 | 2.003319985485011 |
 | lmbench Signal handler overhead:(microseconds) | 25.89064 | 1.0 | 25.89064 | 1.0 | 2.0 |
 | lmbench Simple fstat:(microseconds) | 29.54674 | 1.0 | 29.54674 | 1.0 | 2.0 |
-| lmbench Simple open/close:(microseconds) | 501.2352 | 1.4534454084629331 | 501.2352 | 1.488976632127991 | 2.942422040590924 |
+| lmbench Simple open/close:(microseconds) | 501.2352 | 1.500364699047473 | 501.2352 | 1.5339014498582701 | 3.0342661489057434 |
 | lmbench Simple read:(microseconds) | 16.8192 | 1.0 | 16.8192 | 1.0 | 2.0 |
-| lmbench Simple stat:(microseconds) | 425.2565 | 1.7298200027512807 | 425.2565 | 1.707575075278097 | 3.4373950780293776 |
-| lmbench Simple syscall:(microseconds) | 9.25013 | 1.119277242590104 | 9.25013 | 1.023992095246229 | 2.143269337836333 |
+| lmbench Simple stat:(microseconds) | 425.2565 | 1.8001930599532283 | 425.2565 | 1.7717372926692478 | 3.571930352622476 |
+| lmbench Simple syscall:(microseconds) | 9.25013 | 1.1058612149234661 | 9.25013 | 1.0241758764471416 | 2.1300370913706077 |
 | lmbench Simple write:(microseconds) | 16.87553 | 1.0 | 16.87553 | 1.0 | 2.0 |
 | lmbench bw_file_rd io_only | 71703.7 | 1.0 | 71703.7 | 1.0 | 2.0 |
 | lmbench bw_file_rd open2close | 2637.494 | 1.0 | 2637.494 | 1.0 | 2.0 |
 | lmbench bw_mmap_rd mmap_only | 1037.403 | 1.0 | 1037.403 | 1.0 | 2.0 |
 | lmbench bw_mmap_rd open2close | 187.0208 | 1.0 | 187.0208 | 1.0 | 2.0 |
-| lmbench context switch 16:(microseconds) | 40.77077 | 1.0 | 40.77077 | 1.0 | 2.0 |
-| lmbench context switch 24:(microseconds) | 43.86385 | 1.0 | 43.86385 | 1.0 | 2.0 |
-| lmbench context switch 2:(microseconds) | 41.24 | 1.0 | 41.24 | 1.0 | 2.0 |
-| lmbench context switch 32:(microseconds) | 47.74923 | 1.0 | 47.74923 | 1.0 | 2.0 |
-| lmbench context switch 4:(microseconds) | 41.58071 | 1.0 | 41.58071 | 1.0 | 2.0 |
-| lmbench context switch 64:(microseconds) | 8703.026 | 1.9939492309916114 | 8703.026 | 1.9923612775602417 | 3.986310508551853 |
-| lmbench context switch 8:(microseconds) | 41.04231 | 1.0 | 41.04231 | 1.0 | 2.0 |
-| lmbench context switch 96:(microseconds) | 2952.14 | 1.9821349935978645 | 2952.14 | 1.9773892837060574 | 3.959524277303922 |
+| lmbench context switch 16:(microseconds) | 40.77077 | 1.293611575155436 | 40.77077 | 1.0 | 2.293611575155436 |
+| lmbench context switch 24:(microseconds) | 43.86385 | 1.341599061641876 | 43.86385 | 1.037932146858974 | 2.37953120850085 |
+| lmbench context switch 2:(microseconds) | 41.24 | 1.2138700290979632 | 41.24 | 1.0 | 2.213870029097963 |
+| lmbench context switch 32:(microseconds) | 47.74923 | 1.3958017752328151 | 47.74923 | 1.1206140915780212 | 2.5164158668108363 |
+| lmbench context switch 4:(microseconds) | 41.58071 | 1.2874099552412646 | 41.58071 | 1.0 | 2.2874099552412646 |
+| lmbench context switch 64:(microseconds) | 8703.026 | 1.996688508112006 | 8703.026 | 1.9951729432958145 | 3.9918614514078206 |
+| lmbench context switch 8:(microseconds) | 41.04231 | 1.2975541581358359 | 41.04231 | 1.0 | 2.297554158135836 |
+| lmbench context switch 96:(microseconds) | 2952.14 | 1.9902375903581808 | 2952.14 | 1.9857899693103986 | 3.9760275596685792 |
 | lmbench fs latency 0k create | 24573 | 1.0 | 24573 | 1.0 | 2.0 |
 | lmbench fs latency 0k remove | 30703 | 1.0 | 30703 | 1.0 | 2.0 |
 | lmbench fs latency 10k create | 11723 | 1.0 | 11723 | 1.0 | 2.0 |
@@ -660,40 +660,40 @@
 | lmbench fs latency 1k remove | 255558 | 1.0 | 255558 | 1.0 | 2.0 |
 | lmbench fs latency 4k create | 13265 | 1.0 | 13265 | 1.0 | 2.0 |
 | lmbench fs latency 4k remove | 126595 | 1.0 | 126595 | 1.0 | 2.0 |
-| lmbench lat_mmap:(microseconds) | 4109.0 | 1.8980287174495012 | 4109.0 | 1.889510829885617 | 3.7875395473351183 |
-| 总分 |  | 42.08185089829045 |  | 41.88801016084336 | 83.9698610591338 |
+| lmbench lat_mmap:(microseconds) | 4109.0 | 1.9328303723533706 | 4109.0 | 1.928449744463373 | 3.8612801168167437 |
+| 总分 |  | 44.34381346480767 |  | 42.24333559620861 | 86.58714906101628 |
 
 ### lmbench-musl
 
 | 测试点 | rv / baseline | rv / score | la / baseline | la / score | 总分 |
 | --- | --- | --- | --- | --- | --- |
-| lmbench Pagefaults on /var/tmp/XXX:(microseconds) | 978.2374643 | 1.9793394745779214 | 978.2374643 | 1.9781813713143024 | 3.9575208458922235 |
-| lmbench Pipe bandwidth:(MB/sec) | 127.244 | 1.0 | 127.244 | 1.0 | 2.0 |
+| lmbench Pagefaults on /var/tmp/XXX:(microseconds) | 978.2374643 | 1.9746794608630898 | 978.2374643 | 1.9716805980030385 | 3.9463600588661283 |
+| lmbench Pipe bandwidth:(MB/sec) | 127.244 | 1.1634738018539217 | 127.244 | 1.0 | 2.1634738018539217 |
 | lmbench Pipe latency:(microseconds) | 141.9106 | 1.0 | 141.9106 | 1.0 | 2.0 |
-| lmbench Process fork+/bin/sh -c:(microseconds) | 920010.2 | 1.937097436528421 | 920010.2 | 1.9023423870735345 | 3.8394398236019556 |
+| lmbench Process fork+/bin/sh -c:(microseconds) | 920010.2 | 1.9612395601700938 | 920010.2 | 1.9383072057244584 | 3.899546765894552 |
 | lmbench Process fork+execve:(microseconds) | 2004.3333 | 1.0 | 2004.3333 | 1.0 | 2.0 |
-| lmbench Process fork+exit:(microseconds) | 4409.188 | 1.0 | 4409.188 | 1.0 | 2.0 |
+| lmbench Process fork+exit:(microseconds) | 4409.188 | 1.4007966999819468 | 4409.188 | 1.3443237167478457 | 2.7451204167297925 |
 | lmbench Select on 100 fd's:(microseconds) | 56.05561 | 1.0 | 56.05561 | 1.0 | 2.0 |
-| lmbench Signal handler installation:(microseconds) | 18.84948 | 1.0541118375679328 | 18.84948 | 1.1043042036172879 | 2.1584160411852205 |
+| lmbench Signal handler installation:(microseconds) | 18.84948 | 1.0457561694009598 | 18.84948 | 1.1046065992271403 | 2.1503627686281 |
 | lmbench Signal handler overhead:(microseconds) | 25.89064 | 1.0 | 25.89064 | 1.0 | 2.0 |
 | lmbench Simple fstat:(microseconds) | 29.54674 | 1.0 | 29.54674 | 1.0 | 2.0 |
-| lmbench Simple open/close:(microseconds) | 501.2352 | 1.4563430501289614 | 501.2352 | 1.4906868073112185 | 2.94702985744018 |
+| lmbench Simple open/close:(microseconds) | 501.2352 | 1.5001045417400853 | 501.2352 | 1.5344002177021885 | 3.0345047594422736 |
 | lmbench Simple read:(microseconds) | 16.8192 | 1.0 | 16.8192 | 1.0 | 2.0 |
-| lmbench Simple stat:(microseconds) | 425.2565 | 1.7272723638556964 | 425.2565 | 1.707157209825129 | 3.4344295736808252 |
-| lmbench Simple syscall:(microseconds) | 9.25013 | 1.1199150714638604 | 9.25013 | 1.0221867152137323 | 2.1421017866775927 |
+| lmbench Simple stat:(microseconds) | 425.2565 | 1.7962761298181216 | 425.2565 | 1.7707473019224869 | 3.5670234317406084 |
+| lmbench Simple syscall:(microseconds) | 9.25013 | 1.1043261013628998 | 9.25013 | 1.0221867152137323 | 2.126512816576632 |
 | lmbench Simple write:(microseconds) | 16.87553 | 1.0 | 16.87553 | 1.0 | 2.0 |
 | lmbench bw_file_rd io_only | 71703.7 | 1.0 | 71703.7 | 1.0 | 2.0 |
 | lmbench bw_file_rd open2close | 2637.494 | 1.0 | 2637.494 | 1.0 | 2.0 |
 | lmbench bw_mmap_rd mmap_only | 1037.403 | 1.0 | 1037.403 | 1.0 | 2.0 |
 | lmbench bw_mmap_rd open2close | 187.0208 | 1.0 | 187.0208 | 1.0 | 2.0 |
-| lmbench context switch 16:(microseconds) | 40.77077 | 1.0 | 40.77077 | 1.0 | 2.0 |
-| lmbench context switch 24:(microseconds) | 43.86385 | 1.0 | 43.86385 | 1.0 | 2.0 |
-| lmbench context switch 2:(microseconds) | 41.24 | 1.0 | 41.24 | 1.0 | 2.0 |
-| lmbench context switch 32:(microseconds) | 47.74923 | 1.0 | 47.74923 | 1.0 | 2.0 |
-| lmbench context switch 4:(microseconds) | 41.58071 | 1.0 | 41.58071 | 1.0 | 2.0 |
-| lmbench context switch 64:(microseconds) | 8703.026 | 1.9939607212479888 | 8703.026 | 1.9923072733552674 | 3.9862679946032564 |
-| lmbench context switch 8:(microseconds) | 41.04231 | 1.0 | 41.04231 | 1.0 | 2.0 |
-| lmbench context switch 96:(microseconds) | 2952.14 | 1.982192578942733 | 2952.14 | 1.977301212002141 | 3.959493790944874 |
+| lmbench context switch 16:(microseconds) | 40.77077 | 1.2911588375691703 | 40.77077 | 1.0 | 2.2911588375691703 |
+| lmbench context switch 24:(microseconds) | 43.86385 | 1.341599061641876 | 43.86385 | 1.0363362997092138 | 2.37793536135109 |
+| lmbench context switch 2:(microseconds) | 41.24 | 1.2403006789524733 | 41.24 | 1.0 | 2.2403006789524733 |
+| lmbench context switch 32:(microseconds) | 47.74923 | 1.3926603633189476 | 47.74923 | 1.1172632522032293 | 2.509923615522177 |
+| lmbench context switch 4:(microseconds) | 41.58071 | 1.2951058315262054 | 41.58071 | 1.0 | 2.2951058315262056 |
+| lmbench context switch 64:(microseconds) | 8703.026 | 1.996674719804353 | 8703.026 | 1.9951775393983655 | 3.9918522592027186 |
+| lmbench context switch 8:(microseconds) | 41.04231 | 1.2951176481050897 | 41.04231 | 1.0 | 2.29511764810509 |
+| lmbench context switch 96:(microseconds) | 2952.14 | 1.9901800050133123 | 2952.14 | 1.9858407799088118 | 3.976020784922124 |
 | lmbench fs latency 0k create | 24573 | 1.0 | 24573 | 1.0 | 2.0 |
 | lmbench fs latency 0k remove | 30703 | 1.0 | 30703 | 1.0 | 2.0 |
 | lmbench fs latency 10k create | 11723 | 1.0 | 11723 | 1.0 | 2.0 |
@@ -702,8 +702,8 @@
 | lmbench fs latency 1k remove | 255558 | 1.0 | 255558 | 1.0 | 2.0 |
 | lmbench fs latency 4k create | 13265 | 1.0 | 13265 | 1.0 | 2.0 |
 | lmbench fs latency 4k remove | 126595 | 1.0 | 126595 | 1.0 | 2.0 |
-| lmbench lat_mmap:(microseconds) | 4109.0 | 1.898515453881723 | 4109.0 | 1.889024093453395 | 3.7875395473351183 |
-| 总分 |  | 42.14874798819523 |  | 42.063491273166 | 84.21223926136125 |
+| lmbench lat_mmap:(microseconds) | 4109.0 | 1.9335604770017036 | 4109.0 | 1.928206376247262 | 3.861766853248966 |
+| 总分 |  | 44.723010088124255 |  | 42.74907660200777 | 87.47208669013202 |
 
 ### ltp-glibc
 
@@ -1022,9 +1022,9 @@
 | ftest08 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | ftruncate01 | 2 | 2 | 2 | 2 | 2 | 2 | 4 |
 | ftruncate01_64 | 2 | 2 | 2 | 2 | 2 | 2 | 4 |
-| ftruncate03 | 4 | 4 | 4 | 0 | 0 | 0 | 4 |
+| ftruncate03 | 4 | 4 | 4 | 4 | 4 | 4 | 8 |
 | ftruncate03_64 | 4 | 4 | 4 | 4 | 4 | 4 | 8 |
-| futex_cmp_requeue01 | 5 | 1006 | 5 | 0 | 0 | 0 | 5 |
+| futex_cmp_requeue01 | 6 | 255 | 6 | 0 | 0 | 0 | 6 |
 | futex_cmp_requeue02 | 3 | 3 | 3 | 3 | 3 | 3 | 6 |
 | futex_wait01 | 4 | 4 | 4 | 4 | 4 | 4 | 8 |
 | futex_wait02 | 1 | 1 | 1 | 1 | 1 | 1 | 2 |
@@ -1497,7 +1497,7 @@
 | writev05 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | writev06 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | writev07 | 8 | 8 | 8 | 8 | 8 | 8 | 16 |
-| 总分 |  |  | 5220 |  |  | 5211 | 10431 |
+| 总分 |  |  | 5221 |  |  | 5215 | 10436 |
 
 ### ltp-musl
 
@@ -1607,7 +1607,7 @@
 | epoll_pwait02 | 2 | 2 | 2 | 2 | 2 | 2 | 4 |
 | epoll_pwait04 | 2 | 2 | 2 | 2 | 2 | 2 | 4 |
 | epoll_pwait05 | 3 | 3 | 3 | 3 | 3 | 3 | 6 |
-| epoll_wait02 | 7 | 7 | 7 | 7 | 7 | 7 | 14 |
+| epoll_wait02 | 7 | 7 | 7 | 0 | 0 | 0 | 7 |
 | epoll_wait03 | 5 | 5 | 5 | 5 | 5 | 5 | 10 |
 | epoll_wait04 | 1 | 1 | 1 | 1 | 1 | 1 | 2 |
 | epoll_wait05 | 1 | 1 | 1 | 1 | 1 | 1 | 2 |
@@ -1818,7 +1818,7 @@
 | ftruncate01_64 | 2 | 2 | 2 | 2 | 2 | 2 | 4 |
 | ftruncate03 | 4 | 4 | 4 | 4 | 4 | 4 | 8 |
 | ftruncate03_64 | 4 | 4 | 4 | 4 | 4 | 4 | 8 |
-| futex_cmp_requeue01 | 0 | 0 | 0 | 5 | 1006 | 5 | 5 |
+| futex_cmp_requeue01 | 7 | 7 | 7 | 6 | 17 | 6 | 13 |
 | futex_cmp_requeue02 | 3 | 3 | 3 | 3 | 3 | 3 | 6 |
 | futex_wait01 | 4 | 4 | 4 | 4 | 4 | 4 | 8 |
 | futex_wait02 | 1 | 1 | 1 | 1 | 1 | 1 | 2 |
@@ -1926,7 +1926,7 @@
 | madvise03 | 1 | 1 | 1 | 1 | 1 | 1 | 2 |
 | madvise05 | 1 | 1 | 1 | 1 | 1 | 1 | 2 |
 | mem02 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| memcmp01 | 2 | 2 | 2 | 0 | 0 | 0 | 2 |
+| memcmp01 | 2 | 2 | 2 | 2 | 2 | 2 | 4 |
 | memcpy01 | 2 | 2 | 2 | 2 | 2 | 2 | 4 |
 | memset01 | 1 | 1 | 1 | 1 | 1 | 1 | 2 |
 | mesgq_nstest | 1 | 1 | 1 | 1 | 1 | 1 | 2 |
@@ -2266,7 +2266,7 @@
 | waitid05 | 6 | 6 | 6 | 6 | 6 | 6 | 12 |
 | waitid06 | 6 | 6 | 6 | 6 | 6 | 6 | 12 |
 | waitid07 | 5 | 5 | 5 | 5 | 5 | 5 | 10 |
-| waitid08 | 0 | 2 | 0 | 10 | 10 | 10 | 10 |
+| waitid08 | 10 | 10 | 10 | 10 | 10 | 10 | 20 |
 | waitid09 | 1 | 1 | 1 | 1 | 1 | 1 | 2 |
 | waitid10 | 5 | 5 | 5 | 5 | 5 | 5 | 10 |
 | waitid11 | 5 | 5 | 5 | 5 | 5 | 5 | 10 |
@@ -2291,7 +2291,7 @@
 | writev05 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | writev06 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | writev07 | 8 | 8 | 8 | 8 | 8 | 8 | 16 |
-| 总分 |  |  | 5205 |  |  | 5222 | 10427 |
+| 总分 |  |  | 5222 |  |  | 5218 | 10440 |
 
 ### lua-glibc
 
@@ -2342,5 +2342,5 @@
 | netperf TCP_RR (Trans. Rate/sec) | 2017.98 | 1.0 | 2017.98 | 1.0 | 2.0 |
 | netperf TCP_STREAM (Throughput 10^6bits/sec) | 79.75 | 1.0 | 79.75 | 1.0 | 2.0 |
 | netperf UDP_RR (Trans. Rate/sec) | 2070.62 | 1.0 | 2070.62 | 1.0 | 2.0 |
-| netperf UDP_STREAM (Trans. Rate/sec) | 27.5 | 1.0292975644193434 | 27.5 | 1.0 | 2.0292975644193434 |
-| 总分 |  | 5.029297564419343 |  | 5.0 | 10.029297564419343 |
+| netperf UDP_STREAM (Trans. Rate/sec) | 27.5 | 1.014336917562724 | 27.5 | 1.0 | 2.0143369175627237 |
+| 总分 |  | 5.014336917562724 |  | 5.0 | 10.014336917562723 |
