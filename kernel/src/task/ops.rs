@@ -193,25 +193,20 @@ pub(crate) fn set_thread_timer_state(task: &TaskInner, thr: &Thread, state: Time
     update_timer(task, thr, Some(state));
 }
 
+#[inline(always)]
 fn update_timer(task: &TaskInner, thr: &Thread, state: Option<TimerState>) {
     let mut expired = SignalSet::default();
-    {
-        let mut time = thr.time.lock();
-        let before = time.counters();
-        time.poll(|signo| {
-            expired.add(signo);
-        });
-        let after = time.counters();
-        thr.proc_data
-            .cpu
-            .add(after.0 - before.0, after.1 - before.1);
-        if let Some(state) = state {
-            time.set_state(state);
-        }
-    }
+    thr.account_time(state, &mut expired);
 
     // Signal delivery can wake tasks; do not hold the time lock across it.
     super::posix::poll_cpu(thr);
+    if !expired.is_empty() {
+        deliver_timer_signals(task, thr, expired);
+    }
+}
+
+#[cold]
+fn deliver_timer_signals(task: &TaskInner, thr: &Thread, mut expired: SignalSet) {
     let all = !SignalSet::default();
     while let Some(signo) = expired.dequeue(&all) {
         send_signal_thread_inner(task, thr, SignalInfo::new_kernel(signo));

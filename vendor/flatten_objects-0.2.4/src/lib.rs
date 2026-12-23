@@ -31,7 +31,7 @@
 
 #![no_std]
 
-use bitmaps::{Bitmap, Bits, BitsImpl, Iter};
+use bitmaps::{BitOps, Bitmap, Bits, BitsImpl, Iter};
 use core::mem::MaybeUninit;
 
 /// A container that stores numbered objects.
@@ -142,7 +142,8 @@ where
     /// ```
     #[inline]
     pub fn is_assigned(&self, id: usize) -> bool {
-        id < CAP && self.id_bitmap.get(id)
+        // Bitmap::get takes self by value, copying large descriptor bitmaps.
+        id < CAP && BitOps::get(self.id_bitmap.as_value(), id)
     }
 
     /// Returns the reference of the element with the given `id` if it already

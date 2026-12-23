@@ -11,10 +11,10 @@ use axtask::{
 use event_listener::{Event, listener};
 use kspin::SpinNoIrq;
 use lazy_static::lazy_static;
-use starry_signal::Signo;
+use starry_signal::{SignalSet, Signo};
 use strum::FromRepr;
 
-use crate::task::poll_timer;
+use crate::task::{Thread, poll_timer};
 
 fn time_value_from_nanos(nanos: usize) -> TimeValue {
     let secs = nanos as u64 / NANOS_PER_SEC;
@@ -174,10 +174,6 @@ impl TimeManager {
         }
     }
 
-    pub(super) fn counters(&self) -> (usize, usize) {
-        (self.utime_ns, self.stime_ns)
-    }
-
     /// Returns the current user time and system time as a tuple of `TimeValue`.
     pub fn output(&self) -> (TimeValue, TimeValue) {
         let utime = time_value_from_nanos(self.utime_ns);
@@ -185,9 +181,8 @@ impl TimeManager {
         (utime, stime)
     }
 
-    /// Polls the time manager to update the timers and emit signals if
-    /// necessary.
-    pub fn poll(&mut self, mut emitter: impl FnMut(Signo)) {
+    /// Updates timers and returns the user and system time charged this tick.
+    fn poll(&mut self, emitter: impl FnMut(Signo)) -> (usize, usize) {
         let now_ns = monotonic_time_nanos() as usize;
         // The real-time alarm worker may also sample a sleeping thread.
         if let Some(start) = &mut self.paused_at {
@@ -195,27 +190,33 @@ impl TimeManager {
         }
         let elapsed = now_ns - self.last_wall_ns;
         let delta = elapsed - mem::take(&mut self.off_cpu_ns);
-        let itimers_active = self.itimers_active;
-        match self.state {
+        let charged = match self.state {
             TimerState::User => {
                 self.utime_ns += delta;
-                if itimers_active {
-                    self.update_itimer(ITimerType::Virtual, delta, &mut emitter);
-                    self.update_itimer(ITimerType::Prof, delta, &mut emitter);
-                }
+                (delta, 0)
             }
             TimerState::Kernel => {
                 self.stime_ns += delta;
-                if itimers_active {
-                    self.update_itimer(ITimerType::Prof, delta, &mut emitter);
-                }
+                (0, delta)
             }
-            TimerState::None => {}
-        }
-        if itimers_active {
-            self.update_itimer(ITimerType::Real, elapsed, emitter);
+            TimerState::None => (0, 0),
+        };
+        if self.itimers_active {
+            self.poll_itimers(delta, elapsed, emitter);
         }
         self.last_wall_ns = now_ns;
+        charged
+    }
+
+    #[cold]
+    fn poll_itimers(&mut self, delta: usize, elapsed: usize, mut emitter: impl FnMut(Signo)) {
+        if matches!(self.state, TimerState::User) {
+            self.update_itimer(ITimerType::Virtual, delta, &mut emitter);
+        }
+        if !matches!(self.state, TimerState::None) {
+            self.update_itimer(ITimerType::Prof, delta, &mut emitter);
+        }
+        self.update_itimer(ITimerType::Real, elapsed, emitter);
     }
 
     /// Updates the timer state.
@@ -225,7 +226,7 @@ impl TimeManager {
 
     /// Sets the interval timer of the specified type with the given interval
     /// and remaining time.
-    pub fn set_itimer(
+    fn set_itimer(
         &mut self,
         ty: ITimerType,
         interval_ns: usize,
@@ -258,6 +259,44 @@ impl TimeManager {
                 self.itimers_active = self.itimers.iter().any(|timer| timer.remained_ns != 0);
             }
             emitter(ty.signo());
+        }
+    }
+}
+
+impl Thread {
+    pub(crate) fn cpu_times(&self) -> (TimeValue, TimeValue) {
+        self.time.lock().output()
+    }
+
+    pub(crate) fn get_itimer(&self, ty: ITimerType) -> (TimeValue, TimeValue) {
+        self.time.lock().get_itimer(ty)
+    }
+
+    pub(crate) fn set_itimer(
+        &self,
+        ty: ITimerType,
+        interval_ns: usize,
+        remained_ns: usize,
+    ) -> (TimeValue, TimeValue) {
+        let _preempt = kernel_guard::NoPreempt::new();
+        let mut time = self.time.lock();
+        time.set_itimer(ty, interval_ns, remained_ns)
+    }
+
+    #[inline(always)]
+    pub(super) fn account_time(&self, state: Option<TimerState>, expired: &mut SignalSet) {
+        // Declare this first so a pending reschedule runs only after unlock.
+        let _preempt;
+        let mut time = self.time.lock();
+        if time.itimers_active {
+            _preempt = kernel_guard::NoPreempt::new();
+        }
+        let (user, system) = time.poll(|signo| {
+            expired.add(signo);
+        });
+        self.proc_data.cpu.add(user, system);
+        if let Some(state) = state {
+            time.set_state(state);
         }
     }
 }

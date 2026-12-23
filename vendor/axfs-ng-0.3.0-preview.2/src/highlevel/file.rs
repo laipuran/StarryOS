@@ -552,6 +552,7 @@ impl CachedFile {
         cursor.remove();
     }
 
+    #[inline(never)]
     fn page_or_insert<'a>(
         &self,
         file: &FileNode,
@@ -620,6 +621,7 @@ impl CachedFile {
         f(page, evicted)
     }
 
+    #[inline(never)]
     fn with_pages<T>(
         &self,
         range: Range<u64>,
@@ -757,6 +759,7 @@ impl CachedFile {
         self.write_at_locked(buf, offset)
     }
 
+    #[inline(never)]
     fn extend_len_locked(
         &self,
         file: &FileNode,
@@ -779,6 +782,7 @@ impl CachedFile {
         Ok(())
     }
 
+    #[inline(never)]
     fn write_at_prefix_locked(
         &self,
         mut src: impl Read + IoBuf,
@@ -1130,6 +1134,7 @@ fn flush_and_clear_shared(location: &Location, shared: &Arc<CachedFileShared>) -
     Ok(())
 }
 
+#[inline(never)]
 fn with_direct_coherence<T>(
     location: &Location,
     f: impl FnOnce(&Location) -> VfsResult<T>,
