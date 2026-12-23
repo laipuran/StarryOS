@@ -2,11 +2,11 @@ use alloc::{borrow::Cow, format, sync::Arc};
 use core::{
     mem,
     sync::atomic::{AtomicBool, Ordering},
-    task::Context,
+    task::{Context, Waker},
 };
 
 use axerrno::{AxError, AxResult};
-use axpoll::{IoEvents, PollSet, Pollable};
+use axpoll::{IoEvents, Pollable};
 use axsync::Mutex;
 use axtask::{
     current,
@@ -35,13 +35,92 @@ use crate::{
 };
 
 const RING_BUFFER_INIT_SIZE: usize = 65536; // 64 KiB
+const WAITER_SLOTS: usize = 64;
+
+struct WaitInner {
+    slots: [Option<Waker>; WAITER_SLOTS],
+    evict: usize,
+    len: usize,
+}
+
+/// Fixed-capacity wait set that does not allocate when registering or waking.
+struct WaitSet(spin::Mutex<WaitInner>);
+
+impl WaitSet {
+    fn new() -> Self {
+        Self(spin::Mutex::new(WaitInner {
+            slots: [const { None }; WAITER_SLOTS],
+            evict: 0,
+            len: 0,
+        }))
+    }
+
+    fn register(&self, waker: &Waker) {
+        let displaced = {
+            let mut inner = self.0.lock();
+            let idx = if inner.len < WAITER_SLOTS {
+                inner
+                    .slots
+                    .iter()
+                    .position(Option::is_none)
+                    .expect("free waiter slot")
+            } else {
+                let idx = inner.evict;
+                inner.evict = (idx + 1) % WAITER_SLOTS;
+                idx
+            };
+            let old = inner.slots[idx].replace(waker.clone());
+            if old.is_none() {
+                inner.len += 1;
+            }
+            old
+        };
+        if let Some(old) = displaced
+            && !old.will_wake(waker)
+        {
+            old.wake();
+        }
+    }
+
+    fn wake(&self) -> usize {
+        let mut woken = 0;
+        loop {
+            let waker = {
+                let mut inner = self.0.lock();
+                if inner.len == 0 {
+                    return woken;
+                }
+                let mut found = None;
+                for slot in inner.slots.iter_mut() {
+                    if let Some(waker) = slot.take() {
+                        found = Some(waker);
+                        break;
+                    }
+                }
+                let Some(waker) = found else {
+                    return woken;
+                };
+                inner.len -= 1;
+                waker
+            };
+            waker.wake();
+            woken += 1;
+        }
+    }
+}
+
+impl Drop for WaitSet {
+    fn drop(&mut self) {
+        self.wake();
+    }
+}
 
 struct Shared {
     buffer: Mutex<HeapRb<u8>>,
     closed: AtomicBool,
-    poll_rx: PollSet,
-    poll_tx: PollSet,
-    poll_close: PollSet,
+    poll_rx: WaitSet,
+    poll_tx: WaitSet,
+    poll_close: WaitSet,
     reader: IoSignals,
     writer: IoSignals,
 }
@@ -72,9 +151,9 @@ impl Pipe {
         let shared = Arc::new(Shared {
             buffer: Mutex::new(HeapRb::new(RING_BUFFER_INIT_SIZE)),
             closed: AtomicBool::new(false),
-            poll_rx: PollSet::new(),
-            poll_tx: PollSet::new(),
-            poll_close: PollSet::new(),
+            poll_rx: WaitSet::new(),
+            poll_tx: WaitSet::new(),
+            poll_close: WaitSet::new(),
             reader: IoSignals::default(),
             writer: IoSignals::default(),
         });
@@ -152,6 +231,58 @@ fn raise_pipe() {
     .expect("Failed to send SIGPIPE");
 }
 
+impl Pipe {
+    fn try_read(&self, dst: &mut IoDst) -> AxResult<usize> {
+        let cons = self.shared.buffer.lock();
+        let (left, right) = cons.as_slices();
+        let mut count = dst.write(left)?;
+        if count >= left.len() {
+            count += dst.write(right)?;
+        }
+        // Check closure under the buffer lock so a writer cannot enqueue
+        // its last bytes and close between the empty read and the EOF check.
+        if count == 0 {
+            return if self.closed() {
+                Ok(0)
+            } else {
+                Err(AxError::WouldBlock)
+            };
+        }
+        unsafe { cons.advance_read_index(count) };
+        drop(cons);
+        self.shared.poll_tx.wake();
+        self.shared.writer.notify(POLL_OUT, None);
+        Ok(count)
+    }
+
+    fn try_write(&self, src: &mut IoSrc, size: usize, atomic: bool) -> AxResult<usize> {
+        if self.closed() {
+            raise_pipe();
+            return Err(AxError::BrokenPipe);
+        }
+        let written = {
+            let mut prod = self.shared.buffer.lock();
+            let available = prod.vacant_len();
+            if available == 0 || (atomic && available < size) {
+                0
+            } else {
+                let (left, right) = prod.vacant_slices_mut();
+                let mut count = src.read(unsafe { left.assume_init_mut() })?;
+                if count >= left.len() {
+                    count += src.read(unsafe { right.assume_init_mut() })?;
+                }
+                unsafe { prod.advance_write_index(count) };
+                count
+            }
+        };
+        if written > 0 {
+            self.shared.poll_rx.wake();
+            self.shared.reader.notify(POLL_IN, None);
+        }
+        Ok(written)
+    }
+}
+
 impl FileLike for Pipe {
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
         if !self.is_read() {
@@ -161,28 +292,27 @@ impl FileLike for Pipe {
             return Ok(0);
         }
 
-        block_on(poll_io(self, IoEvents::IN, self.nonblocking(), || {
-            let cons = self.shared.buffer.lock();
-            let (left, right) = cons.as_slices();
-            let mut count = dst.write(left)?;
-            if count >= left.len() {
-                count += dst.write(right)?;
-            }
-            // Check closure under the buffer lock so a writer cannot enqueue
-            // its last bytes and close between the empty read and the EOF check.
-            if count == 0 {
-                return if self.closed() {
-                    Ok(0)
-                } else {
-                    Err(AxError::WouldBlock)
-                };
-            }
-            unsafe { cons.advance_read_index(count) };
-            drop(cons);
-            self.shared.poll_tx.wake();
-            self.shared.writer.notify(POLL_OUT, None);
-            Ok(count)
-        }))
+        // Fast path: data or EOF is already available; skip the block_on future
+        // and its per-call waker allocation.
+        match self.try_read(dst) {
+            Ok(count) => return Ok(count),
+            Err(AxError::WouldBlock) => {}
+            Err(err) => return Err(err),
+        }
+        if self.nonblocking() {
+            return Err(AxError::WouldBlock);
+        }
+
+        // Optimistically let a runnable peer produce data before building the
+        // full blocking wait state; fall back to sleeping if it is not ready.
+        axtask::yield_now();
+        match self.try_read(dst) {
+            Ok(count) => return Ok(count),
+            Err(AxError::WouldBlock) => {}
+            Err(err) => return Err(err),
+        }
+
+        block_on(poll_io(self, IoEvents::IN, false, || self.try_read(dst)))
     }
 
     fn write(&self, src: &mut IoSrc) -> AxResult<usize> {
@@ -196,39 +326,49 @@ impl FileLike for Pipe {
 
         let atomic = size <= PIPE_BUF as usize;
 
-        let mut total_written = 0;
-
-        block_on(poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-            if self.closed() {
-                raise_pipe();
-                return Err(AxError::BrokenPipe);
-            }
-
-            let written = {
-                let mut prod = self.shared.buffer.lock();
-                let available = prod.vacant_len();
-                if available == 0 || (atomic && available < size) {
-                    0
-                } else {
-                    let (left, right) = prod.vacant_slices_mut();
-                    let mut count = src.read(unsafe { left.assume_init_mut() })?;
-                    if count >= left.len() {
-                        count += src.read(unsafe { right.assume_init_mut() })?;
-                    }
-                    unsafe { prod.advance_write_index(count) };
-                    count
-                }
+        // Fast path: space is already available; skip the block_on future and
+        // its per-call waker allocation.
+        let written = self.try_write(src, size, atomic)?;
+        if written == size {
+            return Ok(written);
+        }
+        if self.nonblocking() {
+            return if written > 0 {
+                Ok(written)
+            } else {
+                Err(AxError::WouldBlock)
             };
-            if written > 0 {
-                self.shared.poll_rx.wake();
-                self.shared.reader.notify(POLL_IN, None);
-                total_written += written;
+        }
+
+        let mut total_written = written;
+        // Optimistically give a runnable reader a chance to free space before
+        // building the full blocking wait state.
+        axtask::yield_now();
+        match self.try_write(src, size, atomic) {
+            Ok(0) => {}
+            Ok(count) => {
+                total_written += count;
                 if total_written == size || self.nonblocking() {
                     return Ok(total_written);
                 }
             }
-            Err(AxError::WouldBlock)
-        }))
+            Err(err) => return Err(err),
+        }
+        block_on(poll_io(self, IoEvents::OUT, false, || {
+            match self.try_write(src, size, atomic) {
+                Ok(0) => Err(AxError::WouldBlock),
+                Ok(count) => {
+                    total_written += count;
+                    if total_written == size || self.nonblocking() {
+                        Ok(())
+                    } else {
+                        Err(AxError::WouldBlock)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }))?;
+        Ok(total_written)
     }
 
     fn stat(&self) -> AxResult<Kstat> {
