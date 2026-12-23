@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, collections::vec_deque::VecDeque};
-use core::array;
+use core::{array, mem::MaybeUninit};
 
 use crate::{SignalInfo, SignalSet};
 
@@ -15,6 +15,10 @@ pub struct PendingSignals {
 
     /// Signal info of standard signals (1-31).
     info_std: [Option<Box<SignalInfo>>; 32],
+    /// Inline storage for the first pending standard signal.
+    inline_std: MaybeUninit<SignalInfo>,
+    /// Signal number stored in `inline_std`, or zero when unused.
+    inline_std_signo: u8,
     /// Signal info queue for real-time signals.
     info_rt: [VecDeque<SignalInfo>; 33],
 }
@@ -24,6 +28,8 @@ impl Default for PendingSignals {
         Self {
             set: SignalSet::default(),
             info_std: Default::default(),
+            inline_std: MaybeUninit::uninit(),
+            inline_std_signo: 0,
             info_rt: array::from_fn(|_| VecDeque::new()),
         }
     }
@@ -45,7 +51,12 @@ impl PendingSignals {
                 // At most one standard signal can be pending.
                 return false;
             }
-            self.info_std[signo as usize] = Some(Box::new(sig));
+            if self.inline_std_signo == 0 {
+                self.inline_std.write(sig);
+                self.inline_std_signo = signo as u8;
+            } else {
+                self.info_std[signo as usize] = Some(Box::new(sig));
+            }
         }
         true
     }
@@ -68,6 +79,12 @@ impl PendingSignals {
                     self.set.remove(signo);
                 }
             }
+        } else if self.inline_std_signo == signo as u8 {
+            // SAFETY: the signo tag is set only after the slot is initialized.
+            if matches(unsafe { self.inline_std.assume_init_ref() }) {
+                self.inline_std_signo = 0;
+                self.set.remove(signo);
+            }
         } else {
             let slot = &mut self.info_std[signo as usize];
             if slot.as_deref().is_some_and(matches) {
@@ -87,6 +104,10 @@ impl PendingSignals {
                     self.set.add(signo);
                 }
                 result
+            } else if self.inline_std_signo == signo as u8 {
+                self.inline_std_signo = 0;
+                // SAFETY: the signo tag marks an initialized inline slot.
+                Some(unsafe { self.inline_std.assume_init_read() })
             } else {
                 self.info_std[signo as usize].take().map(|boxed| *boxed)
             }

@@ -15,6 +15,20 @@ signal_trampoline:
 "
 );
 
+/// Saved trap state not exposed in the user-visible `UContext`.
+#[derive(Clone, Copy)]
+pub struct SavedContext(usize);
+
+impl SavedContext {
+    pub fn capture(uctx: &UserContext) -> Self {
+        Self(uctx.prmd)
+    }
+
+    pub fn restore(&self, uctx: &mut UserContext) {
+        uctx.prmd = self.0;
+    }
+}
+
 #[repr(C, align(16))]
 #[derive(Clone)]
 pub struct MContext {

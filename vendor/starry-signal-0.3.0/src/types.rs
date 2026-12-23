@@ -129,6 +129,14 @@ impl SignalSet {
         1 << (signo as u8 - 1)
     }
 
+    pub(crate) const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    pub(crate) const fn bits(self) -> u64 {
+        self.0
+    }
+
     /// Adds a signal to the set.
     pub fn add(&mut self, signal: Signo) -> bool {
         let bit = Self::signo_bit(signal);

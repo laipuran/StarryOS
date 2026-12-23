@@ -88,28 +88,28 @@ pub struct SignalAction {
 
 impl From<SignalAction> for kernel_sigaction {
     fn from(value: SignalAction) -> Self {
-        // FIXME: Zeroable
-        let mut result: kernel_sigaction = unsafe { core::mem::zeroed() };
-
-        result.sa_flags = value.flags.bits() as _;
-        result.sa_mask = value.mask.into();
-        match &value.disposition {
-            SignalDisposition::Default => {
-                result.sa_handler_kernel = None;
-            }
-            SignalDisposition::Ignore => {
-                result.sa_handler_kernel = sig_ign();
-            }
-            SignalDisposition::Handler(handler) => {
-                result.sa_handler_kernel = Some(*handler);
-            }
-        }
+        let sa_handler_kernel = match &value.disposition {
+            SignalDisposition::Default => None,
+            SignalDisposition::Ignore => sig_ign(),
+            SignalDisposition::Handler(handler) => Some(*handler),
+        };
         #[cfg(sa_restorer)]
         {
-            result.sa_restorer = value.restorer;
+            kernel_sigaction {
+                sa_handler_kernel,
+                sa_flags: value.flags.bits() as _,
+                sa_restorer: value.restorer,
+                sa_mask: value.mask.into(),
+            }
         }
-
-        result
+        #[cfg(not(sa_restorer))]
+        {
+            kernel_sigaction {
+                sa_handler_kernel,
+                sa_flags: value.flags.bits() as _,
+                sa_mask: value.mask.into(),
+            }
+        }
     }
 }
 
