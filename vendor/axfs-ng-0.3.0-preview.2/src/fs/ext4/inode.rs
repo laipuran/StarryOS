@@ -86,7 +86,9 @@ impl Inode {
             ino.update_ctime();
             Ok(())
         })
-        .map_err(into_vfs_err)
+        .map_err(into_vfs_err)?;
+        self.fs.invalidate_metadata_for_inode(ino);
+        Ok(())
     }
 }
 
@@ -96,13 +98,13 @@ impl NodeOps for Inode {
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
-        let epoch = self.fs.metadata_epoch();
-        if let Some(metadata) = self.cache.cached_metadata(epoch) {
+        if let Some(metadata) = self.cache.cached_metadata() {
             return Ok(metadata);
         }
-
         let mut fs = self.fs.lock();
-        let epoch = self.fs.metadata_epoch();
+        if let Some(metadata) = self.cache.cached_metadata() {
+            return Ok(metadata);
+        }
         let mut attr = FileAttr::default();
         fs.get_attr(self.ino, &mut attr).map_err(into_vfs_err)?;
         let metadata = Metadata {
@@ -121,31 +123,32 @@ impl NodeOps for Inode {
             mtime: attr.mtime,
             ctime: attr.ctime,
         };
-        self.cache
-            .set_cached_metadata(epoch, metadata.clone());
+        self.cache.set_cached_metadata(metadata.clone());
         Ok(metadata)
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
         let mut fs = self.fs.lock();
-        fs.with_inode_ref(self.ino, |inode| {
-            if let Some(mode) = update.mode {
-                inode.set_mode((inode.mode() & !0xfff) | (mode.bits() as u32));
-            }
-            if let Some((uid, gid)) = update.owner {
-                inode.set_owner(uid as _, gid as _);
-            }
-            if let Some(atime) = update.atime {
-                inode.set_atime(&atime);
-            }
-            if let Some(mtime) = update.mtime {
-                inode.set_mtime(&mtime);
-            }
-            inode.update_ctime();
-            Ok(())
-        })
-        .map_err(into_vfs_err)?;
-        Ok(())
+        let result = fs
+            .with_inode_ref(self.ino, |inode| {
+                if let Some(mode) = update.mode {
+                    inode.set_mode((inode.mode() & !0xfff) | (mode.bits() as u32));
+                }
+                if let Some((uid, gid)) = update.owner {
+                    inode.set_owner(uid as _, gid as _);
+                }
+                if let Some(atime) = update.atime {
+                    inode.set_atime(&atime);
+                }
+                if let Some(mtime) = update.mtime {
+                    inode.set_mtime(&mtime);
+                }
+                inode.update_ctime();
+                Ok(())
+            })
+            .map_err(into_vfs_err);
+        self.cache.invalidate_metadata();
+        result
     }
 
     fn len(&self) -> VfsResult<u64> {
@@ -205,6 +208,7 @@ impl FileNodeOps for Inode {
         let result = fs.write_at(self.ino, buf, offset);
         self.fs
             .invalidate_other_inode_length(self.ino, &self.cache);
+        self.cache.invalidate_metadata();
         match &result {
             Ok(written) => {
                 if let Some(old_len) = old_len {
@@ -225,6 +229,7 @@ impl FileNodeOps for Inode {
         let result = fs.write_at(self.ino, buf, length);
         self.fs
             .invalidate_other_inode_length(self.ino, &self.cache);
+        self.cache.invalidate_metadata();
         match &result {
             Ok(written) => self
                 .cache
@@ -240,6 +245,7 @@ impl FileNodeOps for Inode {
         let result = fs.set_len(self.ino, len);
         self.fs
             .invalidate_other_inode_length(self.ino, &self.cache);
+        self.cache.invalidate_metadata();
         match &result {
             Ok(()) => self.cache.set_cached_len(len),
             Err(_) => self.cache.clear_cached_len(),
@@ -251,7 +257,9 @@ impl FileNodeOps for Inode {
         self.fs
             .lock()
             .set_symlink(self.ino, target.as_bytes())
-            .map_err(into_vfs_err)
+            .map_err(into_vfs_err)?;
+        self.cache.invalidate_metadata();
+        Ok(())
     }
 }
 
@@ -315,6 +323,7 @@ impl DirNodeOps for Inode {
             .map_err(into_vfs_err)?;
         self.fs.reset_inode_cache(ino);
         self.update_ctime_locked(&mut fs, ino)?;
+        self.cache.invalidate_metadata();
 
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
@@ -346,6 +355,7 @@ impl DirNodeOps for Inode {
         fs.link(self.ino, name, node.inode() as _)
             .map_err(into_vfs_err)?;
         self.update_ctime_locked(&mut fs, node.inode() as _)?;
+        self.cache.invalidate_metadata();
         self.lookup_locked(&mut fs, name)
     }
 
@@ -360,10 +370,12 @@ impl DirNodeOps for Inode {
             .with_inode_ref(child_ino, |inode| Ok((inode.nlink(), inode.is_dir())))
             .map_err(into_vfs_err)?;
         fs.unlink(self.ino, name).map_err(into_vfs_err)?;
+        self.cache.invalidate_metadata();
         if is_dir || nlink <= 1 {
             self.fs.reset_inode_cache(child_ino);
         } else {
             self.fs.invalidate_inode_cache(child_ino);
+            self.fs.invalidate_metadata_for_inode(child_ino);
         }
         Ok(())
     }
@@ -388,6 +400,9 @@ impl DirNodeOps for Inode {
         };
         fs.rename(self.ino, src_name, dst_dir.ino, dst_name)
             .map_err(into_vfs_err)?;
+        self.cache.invalidate_metadata();
+        dst_dir.cache.invalidate_metadata();
+        self.fs.invalidate_metadata_for_inode(src_ino);
         if let Some((dst_ino, nlink, is_dir)) = dst
             && dst_ino != src_ino
         {
@@ -395,6 +410,7 @@ impl DirNodeOps for Inode {
                 self.fs.reset_inode_cache(dst_ino);
             } else {
                 self.fs.invalidate_inode_cache(dst_ino);
+                self.fs.invalidate_metadata_for_inode(dst_ino);
             }
         }
         Ok(())

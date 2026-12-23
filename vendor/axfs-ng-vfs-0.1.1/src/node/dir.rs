@@ -181,17 +181,14 @@ impl DirNode {
     }
 
     fn lookup_locked(&self, name: &str, children: &mut DirChildren) -> VfsResult<DirEntry> {
-        use hashbrown::hash_map::Entry;
-        match children.entry(name.to_owned()) {
-            Entry::Occupied(e) => Ok(e.get().clone()),
-            Entry::Vacant(e) => {
-                let node = self.ops.lookup(name)?;
-                if self.ops.is_cacheable() {
-                    e.insert(node.clone());
-                }
-                Ok(node)
-            }
+        if let Some(entry) = children.get(name) {
+            return Ok(entry.clone());
         }
+        let node = self.ops.lookup(name)?;
+        if self.ops.is_cacheable() {
+            children.insert(name.to_owned(), node.clone());
+        }
+        Ok(node)
     }
 
     /// Looks up a directory entry by name.
