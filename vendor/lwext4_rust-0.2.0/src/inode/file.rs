@@ -216,7 +216,16 @@ impl<Hal: SystemHal> InodeRef<Hal> {
             assert!(buf.len() < block_size as usize);
             if !buf.is_empty() {
                 let fblock = get_fblock(self, block_end)?;
-                self.write_bytes(fblock * block_size as u64, buf)?;
+                if block_end >= block_count {
+                    // Newly appended block: zero-fill the tail instead of
+                    // reading an unused block from the device first.
+                    let mut block = alloc::vec![0u8; block_size as usize];
+                    block[..buf.len()].copy_from_slice(buf);
+                    ext4_blocks_set_direct(bdev, block.as_ptr() as _, fblock, 1)
+                        .context("ext4_blocks_set_direct")?;
+                } else {
+                    self.write_bytes(fblock * block_size as u64, buf)?;
+                }
             }
 
             let end = pos + to_be_written as u64;

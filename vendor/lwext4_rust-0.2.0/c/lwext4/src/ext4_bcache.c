@@ -185,6 +185,7 @@ void ext4_bcache_invalidate_buf(struct ext4_bcache *bc,
 	buf->end_write_arg = NULL;
 	ext4_bcache_clear_flag(buf, BC_CSUM_VALID);
 	buf->inode_csum_valid = 0;
+	buf->dir_csum_pending = 0;
 
 	/* Clear both dirty and up-to-date flags. */
 	if (ext4_bcache_test_flag(buf, BC_DIRTY))

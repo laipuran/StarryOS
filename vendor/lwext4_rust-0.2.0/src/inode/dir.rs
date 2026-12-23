@@ -89,6 +89,15 @@ impl<Hal: SystemHal> DirLookupResult<Hal> {
             sb: self.parent.superblock(),
         }
     }
+
+    pub(crate) fn remove_entry_found(&mut self, child: &mut InodeRef<Hal>) -> Ext4Result<()> {
+        unsafe {
+            ext4_dir_remove_found_entry(self.parent.inner.as_mut(), &mut self.inner)
+                .context("ext4_dir_remove_found_entry")?;
+        }
+        child.dec_nlink();
+        Ok(())
+    }
 }
 impl<Hal: SystemHal> Drop for DirLookupResult<Hal> {
     fn drop(&mut self) {
