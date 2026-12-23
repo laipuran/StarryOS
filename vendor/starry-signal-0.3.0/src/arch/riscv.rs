@@ -64,6 +64,29 @@ impl MContext {
     }
 }
 
+/// Register state stored in the compact handler frame used when the handler
+/// does not request `SA_SIGINFO`.
+#[repr(C)]
+#[derive(Clone)]
+pub struct CompactMContext {
+    pc: usize,
+    regs: GeneralRegisters,
+}
+
+impl CompactMContext {
+    pub fn new(uctx: &UserContext) -> Self {
+        Self {
+            pc: uctx.sepc,
+            regs: uctx.regs,
+        }
+    }
+
+    pub fn restore(&self, uctx: &mut UserContext) {
+        uctx.sepc = self.pc;
+        uctx.regs = self.regs;
+    }
+}
+
 #[repr(C)]
 #[derive(Clone)]
 pub struct UContext {

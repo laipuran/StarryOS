@@ -5,7 +5,9 @@ use core::{
 };
 
 use axerrno::{AxError, AxResult, LinuxError};
-use axhal::{asm::user_copy, uspace::UserContext};
+#[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+use axhal::asm::user_copy;
+use axhal::uspace::UserContext;
 use axtask::{
     current,
     future::{self, block_on},
@@ -15,7 +17,7 @@ use linux_raw_sys::general::{
     timespec,
 };
 use starry_process::Pid;
-use starry_signal::{SignalAction, SignalInfo, SignalSet, SignalStack, Signo};
+use starry_signal::{SignalAction, SignalActionFlags, SignalInfo, SignalSet, SignalStack, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::{
@@ -35,7 +37,8 @@ pub(crate) fn check_sigset_size(size: usize) -> AxResult<()> {
 }
 
 fn parse_signo(signo: u32) -> AxResult<Signo> {
-    Signo::from_repr(signo as u8).ok_or(AxError::InvalidInput)
+    let signo = u8::try_from(signo).map_err(|_| AxError::InvalidInput)?;
+    Signo::from_repr(signo).ok_or(AxError::InvalidInput)
 }
 
 pub fn sys_rt_sigprocmask(
@@ -76,6 +79,89 @@ pub fn sys_rt_sigprocmask(
     Ok(0)
 }
 
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".section .text",
+    ".global __signal_copy_user_sigaction",
+    ".balign 4",
+    "__signal_copy_user_sigaction:",
+    "1: ld t0, 0(a1)",
+    "2: sd t0, 0(a0)",
+    "3: ld t1, 8(a1)",
+    "4: sd t1, 8(a0)",
+    "5: ld t0, 16(a1)",
+    "6: sd t0, 16(a0)",
+    "li a0, 0",
+    "ret",
+    ".Lsignal_copy_user_sigaction_fault:",
+    "li a0, 1",
+    "ret",
+    ".pushsection __ex_table, \"a\"",
+    ".balign 8",
+    ".quad 1b, .Lsignal_copy_user_sigaction_fault",
+    ".quad 2b, .Lsignal_copy_user_sigaction_fault",
+    ".quad 3b, .Lsignal_copy_user_sigaction_fault",
+    ".quad 4b, .Lsignal_copy_user_sigaction_fault",
+    ".quad 5b, .Lsignal_copy_user_sigaction_fault",
+    ".quad 6b, .Lsignal_copy_user_sigaction_fault",
+    ".popsection",
+);
+
+#[cfg(target_arch = "loongarch64")]
+core::arch::global_asm!(
+    ".section .text",
+    ".global __signal_copy_user_sigaction",
+    ".balign 4",
+    "__signal_copy_user_sigaction:",
+    "1: ld.d $t0, $a1, 0",
+    "2: st.d $t0, $a0, 0",
+    "3: ld.d $t1, $a1, 8",
+    "4: st.d $t1, $a0, 8",
+    "5: ld.d $t0, $a1, 16",
+    "6: st.d $t0, $a0, 16",
+    "li.w $a0, 0",
+    "jr $ra",
+    ".Lsignal_copy_user_sigaction_fault:",
+    "li.w $a0, 1",
+    "jr $ra",
+    ".pushsection __ex_table, \"a\"",
+    ".balign 8",
+    ".quad 1b, .Lsignal_copy_user_sigaction_fault",
+    ".quad 2b, .Lsignal_copy_user_sigaction_fault",
+    ".quad 3b, .Lsignal_copy_user_sigaction_fault",
+    ".quad 4b, .Lsignal_copy_user_sigaction_fault",
+    ".quad 5b, .Lsignal_copy_user_sigaction_fault",
+    ".quad 6b, .Lsignal_copy_user_sigaction_fault",
+    ".popsection",
+);
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+unsafe extern "C" {
+    fn __signal_copy_user_sigaction(dst: *mut u8, src: *const u8) -> usize;
+}
+
+#[inline(always)]
+fn try_copy_user_sigaction(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    {
+        let _ = len;
+        unsafe { __signal_copy_user_sigaction(dst, src) }
+    }
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    {
+        unsafe { user_copy(dst, src, len) }
+    }
+}
+
+#[inline(always)]
+fn copy_user_sigaction_bytes(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if try_copy_user_sigaction(dst, src, len) == 0 {
+        return true;
+    }
+    let failed = access_user_memory(|| try_copy_user_sigaction(dst, src, len));
+    failed == 0
+}
+
 fn read_user_sigaction(ptr: *const kernel_sigaction) -> AxResult<kernel_sigaction> {
     let start = ptr as usize;
     if start & (align_of::<kernel_sigaction>() - 1) != 0 {
@@ -84,18 +170,36 @@ fn read_user_sigaction(ptr: *const kernel_sigaction) -> AxResult<kernel_sigactio
     check_access(start, size_of::<kernel_sigaction>())?;
     let mut value = MaybeUninit::<kernel_sigaction>::uninit();
     // SAFETY: the region was checked above and the copy is bounded by its size.
-    let failed_at = unsafe {
-        user_copy(
-            value.as_mut_ptr().cast(),
-            start as _,
-            size_of::<kernel_sigaction>(),
-        )
-    };
-    if failed_at != 0 {
+    if !copy_user_sigaction_bytes(
+        value.as_mut_ptr().cast(),
+        start as _,
+        size_of::<kernel_sigaction>(),
+    ) {
         return Err(AxError::BadAddress);
     }
     // SAFETY: `kernel_sigaction` accepts any bit pattern.
     Ok(unsafe { value.assume_init() })
+}
+
+#[inline]
+fn kernel_sigaction_same(a: &kernel_sigaction, b: &kernel_sigaction) -> bool {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    {
+        let flags_mask = SignalActionFlags::all().bits() as core::ffi::c_ulong;
+        a.sa_handler_kernel.map_or(0, |f| f as usize)
+            == b.sa_handler_kernel.map_or(0, |f| f as usize)
+            && (a.sa_flags & flags_mask) == (b.sa_flags & flags_mask)
+            && a.sa_mask.sig[0] == b.sa_mask.sig[0]
+    }
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    {
+        let len = size_of::<kernel_sigaction>();
+        // SAFETY: `kernel_sigaction` is a plain C struct with one word per field.
+        unsafe {
+            core::slice::from_raw_parts((a as *const kernel_sigaction).cast::<u8>(), len)
+                == core::slice::from_raw_parts((b as *const kernel_sigaction).cast::<u8>(), len)
+        }
+    }
 }
 
 fn write_user_sigaction(ptr: *mut kernel_sigaction, value: &kernel_sigaction) -> AxResult<()> {
@@ -105,14 +209,11 @@ fn write_user_sigaction(ptr: *mut kernel_sigaction, value: &kernel_sigaction) ->
     }
     check_access(start, size_of::<kernel_sigaction>())?;
     // SAFETY: the region was checked above and the source is valid for its size.
-    let failed_at = unsafe {
-        user_copy(
-            start as _,
-            (value as *const kernel_sigaction).cast(),
-            size_of::<kernel_sigaction>(),
-        )
-    };
-    if failed_at != 0 {
+    if !copy_user_sigaction_bytes(
+        start as _,
+        (value as *const kernel_sigaction).cast(),
+        size_of::<kernel_sigaction>(),
+    ) {
         return Err(AxError::BadAddress);
     }
     Ok(())
@@ -132,23 +233,30 @@ pub fn sys_rt_sigaction(
     }
 
     let curr = current();
-    let mut actions = curr.as_thread().proc_data.signal.actions.lock();
-    let mut new_action = None;
-    let result = access_user_memory(|| -> AxResult<()> {
-        if let Some(oldact) = oldact.nullable() {
-            let old_action: kernel_sigaction = actions[signo].clone().into();
-            write_user_sigaction(oldact, &old_action)?;
+    let signal = &curr.as_thread().proc_data.signal;
+    let old_kaction = signal.fast_kernel_action(signo);
+    if let Some(oldact) = oldact.nullable() {
+        write_user_sigaction(oldact, &old_kaction)?;
+    }
+    let Some(act) = act.nullable() else {
+        return Ok(0);
+    };
+    let new_kaction = read_user_sigaction(act)?;
+    if kernel_sigaction_same(&new_kaction, &old_kaction) {
+        return Ok(0);
+    }
+
+    let action = SignalAction::from(new_kaction);
+    let mut actions = signal.actions.lock();
+    let current_old = actions[signo].clone();
+    if let Some(oldact) = oldact.nullable() {
+        let current_kaction: kernel_sigaction = (&current_old).into();
+        if !kernel_sigaction_same(&current_kaction, &old_kaction) {
+            write_user_sigaction(oldact, &current_kaction)?;
         }
-        if let Some(act) = act.nullable() {
-            let action = SignalAction::from(read_user_sigaction(act)?);
-            debug!("sys_rt_sigaction <= signo: {signo:?}, act: {action:?}");
-            new_action = Some(action);
-        }
-        Ok(())
-    });
-    result?;
-    if let Some(action) = new_action {
-        actions[signo] = action;
+    }
+    if !current_old.same(&action) {
+        actions.set_action(signo, action);
     }
     Ok(0)
 }
@@ -172,7 +280,37 @@ fn make_siginfo(signo: u32, code: i32) -> AxResult<Option<SignalInfo>> {
 }
 
 pub fn sys_kill(pid: i32, signo: u32) -> AxResult<isize> {
-    debug!("sys_kill: pid = {pid}, signo = {signo}");
+    if pid > 0 && signo != 0 {
+        let parsed = parse_signo(signo)?;
+        let curr = current();
+        let thr = curr.as_thread();
+        let proc_data = &thr.proc_data;
+        if pid as Pid == proc_data.proc.pid() && parsed != Signo::SIGCONT {
+            if proc_data.signal.fast_ignored(parsed) {
+                return Ok(0);
+            }
+            if !proc_data.proc.is_init()
+                && proc_data.signal.thread_count() == 1
+                && !thr.signal.signal_blocked(parsed)
+                && !thr.signal.may_have_pending()
+                && !proc_data.signal.may_have_pending()
+                && thr
+                    .signal
+                    .try_store_direct_signal(parsed, SI_USER as _, proc_data.proc.pid())
+            {
+                curr.interrupt();
+                return Ok(0);
+            }
+        }
+        let sig = Some(SignalInfo::new_user(
+            parsed,
+            SI_USER as _,
+            proc_data.proc.pid(),
+        ));
+        send_user_signal_to_process(pid as _, sig)?;
+        return Ok(0);
+    }
+
     let sig = make_siginfo(signo, SI_USER as _)?;
 
     match pid {

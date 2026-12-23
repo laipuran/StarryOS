@@ -78,6 +78,24 @@ pub enum SignalDisposition {
 }
 
 /// Signal action. Corresponds to `struct sigaction` in libc.
+impl SignalAction {
+    /// Returns whether two actions produce the same kernel-visible behavior.
+    pub fn same(&self, other: &Self) -> bool {
+        let disposition_same = match (&self.disposition, &other.disposition) {
+            (SignalDisposition::Default, SignalDisposition::Default) => true,
+            (SignalDisposition::Ignore, SignalDisposition::Ignore) => true,
+            (SignalDisposition::Handler(a), SignalDisposition::Handler(b)) => {
+                (*a as usize) == (*b as usize)
+            }
+            _ => false,
+        };
+        self.flags.bits() == other.flags.bits()
+            && self.mask.bits() == other.mask.bits()
+            && self.restorer.map(|f| f as usize) == other.restorer.map(|f| f as usize)
+            && disposition_same
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SignalAction {
     pub flags: SignalActionFlags,
@@ -86,8 +104,8 @@ pub struct SignalAction {
     pub restorer: __sigrestore_t,
 }
 
-impl From<SignalAction> for kernel_sigaction {
-    fn from(value: SignalAction) -> Self {
+impl From<&SignalAction> for kernel_sigaction {
+    fn from(value: &SignalAction) -> Self {
         let sa_handler_kernel = match &value.disposition {
             SignalDisposition::Default => None,
             SignalDisposition::Ignore => sig_ign(),
@@ -110,6 +128,12 @@ impl From<SignalAction> for kernel_sigaction {
                 sa_mask: value.mask.into(),
             }
         }
+    }
+}
+
+impl From<SignalAction> for kernel_sigaction {
+    fn from(value: SignalAction) -> Self {
+        (&value).into()
     }
 }
 
