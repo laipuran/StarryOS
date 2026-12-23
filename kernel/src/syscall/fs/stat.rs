@@ -1,4 +1,9 @@
-use core::ffi::{c_char, c_int};
+use alloc::{string::String, vec::Vec};
+use core::{
+    ffi::{c_char, c_int},
+    mem::MaybeUninit,
+    slice,
+};
 
 use axerrno::{AxError, AxResult};
 use axfs::FS_CONTEXT;
@@ -10,7 +15,7 @@ use linux_raw_sys::general::{
     statx,
 };
 use memory_addr::PAGE_SIZE_4K;
-use starry_vm::{VmMutPtr, VmPtr};
+use starry_vm::{VmMutPtr, VmPtr, vm_read_slice};
 
 use crate::{
     file::{Directory, File, Pipe, get_file_like, resolve_at, resolve_at_with_check},
@@ -19,6 +24,49 @@ use crate::{
 };
 
 const STAT_FLAGS: u32 = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE;
+
+/// Loads a NUL-terminated path argument without allocating for an empty path.
+///
+/// Reads are bounded to the next 32-byte boundary so a short string near the
+/// end of a page does not touch the following page.
+fn load_user_path(path: *const c_char) -> AxResult<Option<String>> {
+    let Some(path) = path.nullable() else {
+        return Ok(None);
+    };
+    const CHUNK_ALIGN: usize = 32;
+    const MAX_BYTES: usize = 131072;
+
+    let start = path as usize;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let cur = start.wrapping_add(offset);
+        let end = cur.wrapping_add(1).next_multiple_of(CHUNK_ALIGN);
+        let len = end.wrapping_sub(cur);
+        let mut buf = [MaybeUninit::<u8>::uninit(); CHUNK_ALIGN];
+        vm_read_slice(cur as *const u8, &mut buf[..len])?;
+        // SAFETY: `vm_read_slice` initialized the first `len` bytes.
+        let chunk = unsafe { slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+        if let Some(pos) = chunk.iter().position(|&b| b == 0) {
+            if offset == 0 && pos == 0 {
+                return Ok(Some(String::new()));
+            }
+            if offset + pos >= MAX_BYTES {
+                return Err(AxError::NameTooLong);
+            }
+            bytes.extend_from_slice(&chunk[..pos]);
+            break;
+        }
+        if offset + len >= MAX_BYTES {
+            return Err(AxError::NameTooLong);
+        }
+        bytes.extend_from_slice(chunk);
+        offset += len;
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| AxError::IllegalBytes)
+}
 
 /// Get the file metadata by `path` and write into `statbuf`.
 ///
@@ -34,7 +82,9 @@ pub fn sys_stat(path: *const c_char, statbuf: *mut stat) -> AxResult<isize> {
 ///
 /// Return 0 if success.
 pub fn sys_fstat(fd: i32, statbuf: *mut stat) -> AxResult<isize> {
-    sys_fstatat(fd, core::ptr::null(), statbuf, AT_EMPTY_PATH)
+    let file = get_file_like(fd)?;
+    statbuf.vm_write(file.stat()?.into())?;
+    Ok(0)
 }
 
 /// Get the metadata of the symbolic link and write into `buf`.
@@ -56,12 +106,20 @@ pub fn sys_fstatat(
     if flags & !STAT_FLAGS != 0 {
         return Err(AxError::InvalidInput);
     }
-    let path = path.nullable().map(vm_load_string).transpose()?;
+    let path = load_user_path(path)?;
 
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?;
-    statbuf.vm_write(loc.stat()?.into())?;
+    let kstat = match path.as_deref() {
+        None | Some("") => {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(AxError::NotFound);
+            }
+            get_file_like(dirfd)?.stat()?
+        }
+        Some(path) => resolve_at(dirfd, Some(path), flags)?.stat()?,
+    };
+    statbuf.vm_write(kstat.into())?;
 
     Ok(0)
 }
@@ -106,10 +164,19 @@ pub fn sys_statx(
     //        below), then the target file is the one referred to by the
     //        file descriptor dirfd.
 
-    let path = path.nullable().map(vm_load_string).transpose()?;
+    let path = load_user_path(path)?;
     debug!("sys_statx <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    statxbuf.vm_write(resolve_at(dirfd, path.as_deref(), flags)?.stat()?.into())?;
+    let kstat = match path.as_deref() {
+        None | Some("") => {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(AxError::NotFound);
+            }
+            get_file_like(dirfd)?.stat()?
+        }
+        Some(path) => resolve_at(dirfd, Some(path), flags)?.stat()?,
+    };
+    statxbuf.vm_write(kstat.into())?;
 
     Ok(0)
 }
@@ -126,7 +193,7 @@ pub fn sys_faccessat2(dirfd: c_int, path: *const c_char, mode: u32, flags: u32) 
         return Err(AxError::InvalidInput);
     }
 
-    let path = path.nullable().map(vm_load_string).transpose()?;
+    let path = load_user_path(path)?;
     debug!("sys_faccessat2 <= dirfd: {dirfd}, path: {path:?}, mode: {mode}, flags: {flags}");
 
     if mode & !(R_OK | W_OK | X_OK) != 0 {
