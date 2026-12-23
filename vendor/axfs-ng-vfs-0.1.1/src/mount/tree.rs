@@ -61,6 +61,7 @@ pub struct Mountpoint {
     superblock: Arc<Superblock>,
     attachment: Mutex<Option<Attachment>>,
     children: Mutex<HashMap<usize, Arc<Self>>>,
+    has_children: AtomicBool,
     propagation: Mutex<Propagation>,
     // All copies originating from one mount event have the same ID.
     event: AtomicU64,
@@ -80,6 +81,7 @@ impl Mountpoint {
             root,
             attachment: Mutex::new(None),
             children: Mutex::default(),
+            has_children: AtomicBool::new(false),
             propagation: Mutex::default(),
             event: AtomicU64::new(device),
         })
@@ -101,6 +103,7 @@ impl Mountpoint {
                 name: target.name(),
             })),
             children: Mutex::default(),
+            has_children: AtomicBool::new(false),
             propagation: Mutex::new(propagation),
             event: AtomicU64::new(event),
         })
@@ -147,7 +150,24 @@ impl Mountpoint {
     }
 
     pub(super) fn child(&self, entry: &DirEntry) -> Option<Arc<Self>> {
+        if !self.has_children.load(Ordering::Acquire) {
+            return None;
+        }
         self.children.lock().get(&entry.as_ptr()).cloned()
+    }
+
+    fn add_child(&self, entry: &DirEntry, mount: Arc<Self>) {
+        self.children.lock().insert(entry.as_ptr(), mount);
+        self.has_children.store(true, Ordering::Release);
+    }
+
+    fn remove_child(&self, entry: &DirEntry) -> Option<Arc<Self>> {
+        let mut children = self.children.lock();
+        let removed = children.remove(&entry.as_ptr());
+        if children.is_empty() {
+            self.has_children.store(false, Ordering::Release);
+        }
+        removed
     }
 
     fn namespace_root(self: &Arc<Self>) -> Arc<Self> {
@@ -205,11 +225,7 @@ impl Mountpoint {
 
     fn install(self: &Arc<Self>) {
         let target = self.location().unwrap();
-        target
-            .mountpoint
-            .children
-            .lock()
-            .insert(target.entry.as_ptr(), self.clone());
+        target.mountpoint.add_child(&target.entry, self.clone());
     }
 
     fn clone_submounts(self: &Arc<Self>, source: &Location) -> VfsResult<()> {
@@ -445,9 +461,7 @@ impl Location {
         }
         old_location
             .mountpoint
-            .children
-            .lock()
-            .remove(&old_location.entry.as_ptr());
+            .remove_child(&old_location.entry);
         let name = self.name();
         *old.attachment.lock() = Some(Attachment {
             parent: Arc::downgrade(&self.mountpoint),
@@ -537,11 +551,7 @@ impl Location {
         }
         for mount in &mounts {
             let target = mount.location().unwrap();
-            target
-                .mountpoint
-                .children
-                .lock()
-                .remove(&target.entry.as_ptr());
+            target.mountpoint.remove_child(&target.entry);
         }
         drop(tree);
         Ok(())
@@ -555,11 +565,7 @@ impl Location {
         let mounts = self.mountpoint.subtree();
         for mount in mounts.iter().rev() {
             if let Some(target) = mount.location() {
-                target
-                    .mountpoint
-                    .children
-                    .lock()
-                    .remove(&target.entry.as_ptr());
+                target.mountpoint.remove_child(&target.entry);
             }
         }
         drop(tree);

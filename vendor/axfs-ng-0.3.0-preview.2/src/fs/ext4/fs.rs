@@ -33,11 +33,6 @@ pub(crate) struct InodeCacheKey {
     pub(crate) generation: u64,
 }
 
-struct CachedMetadata {
-    epoch: u64,
-    metadata: Metadata,
-}
-
 /// State shared by every VFS node handle for the same live ext4 inode.
 pub(crate) struct InodeCacheState {
     key: InodeCacheKey,
@@ -45,7 +40,7 @@ pub(crate) struct InodeCacheState {
     invalidated: AtomicBool,
     version: AtomicU64,
     length: AtomicU64,
-    metadata: Mutex<Option<CachedMetadata>>,
+    metadata: Mutex<Option<Metadata>>,
 }
 
 impl InodeCacheState {
@@ -88,30 +83,27 @@ impl InodeCacheState {
         self.length.store(UNKNOWN_LENGTH, Ordering::Release);
     }
 
-    pub(crate) fn cached_metadata(&self, epoch: u64) -> Option<Metadata> {
+    pub(crate) fn cached_metadata(&self) -> Option<Metadata> {
         if !self.is_valid() {
             return None;
         }
-        let guard = self.metadata.lock();
-        let cached = guard.as_ref()?;
-        (cached.epoch == epoch).then(|| cached.metadata.clone())
+        self.metadata.lock().clone()
     }
 
-    pub(crate) fn set_cached_metadata(&self, epoch: u64, metadata: Metadata) {
-        if !self.is_valid() {
-            return;
+    pub(crate) fn set_cached_metadata(&self, metadata: Metadata) {
+        if self.is_valid() {
+            *self.metadata.lock() = Some(metadata);
         }
-        *self.metadata.lock() = Some(CachedMetadata { epoch, metadata });
     }
 
-    pub(crate) fn clear_cached_metadata(&self) {
+    pub(crate) fn invalidate_metadata(&self) {
         *self.metadata.lock() = None;
     }
 
     fn invalidate(&self) {
         self.invalidated.store(true, Ordering::Release);
         self.clear_cached_len();
-        self.clear_cached_metadata();
+        self.invalidate_metadata();
         self.mark_changed();
     }
 }
@@ -129,7 +121,6 @@ struct InodeCacheTable {
 pub struct Ext4Filesystem {
     id: u64,
     inner: Mutex<LwExt4Filesystem>,
-    metadata_epoch: AtomicU64,
     root_dir: OnceCell<DirEntry>,
     inode_cache: Mutex<InodeCacheTable>,
 }
@@ -142,7 +133,6 @@ impl Ext4Filesystem {
         let fs = Arc::new(Self {
             id: NEXT_FS_ID.fetch_add(1, Ordering::Relaxed),
             inner: Mutex::new(ext4),
-            metadata_epoch: AtomicU64::new(0),
             root_dir: OnceCell::new(),
             inode_cache: Mutex::new(InodeCacheTable {
                 next_generation: 1,
@@ -156,18 +146,8 @@ impl Ext4Filesystem {
         Ok(Filesystem::new(fs))
     }
 
-    /// Acquires the filesystem lock and advances the metadata epoch.
-    ///
-    /// Every lock acquisition may observe or change ext4 metadata, so
-    /// cached metadata from an older epoch must not be reused.
     pub(crate) fn lock(&self) -> MutexGuard<'_, LwExt4Filesystem> {
-        let guard = self.inner.lock();
-        self.metadata_epoch.fetch_add(1, Ordering::SeqCst);
-        guard
-    }
-
-    pub(crate) fn metadata_epoch(&self) -> u64 {
-        self.metadata_epoch.load(Ordering::SeqCst)
+        self.inner.lock()
     }
 
     pub(crate) fn inode_cache_state(&self, ino: u32) -> Arc<InodeCacheState> {
@@ -204,19 +184,38 @@ impl Ext4Filesystem {
         state
     }
 
+    /// Clears cached metadata for a live inode state, when still present.
+    pub(crate) fn invalidate_metadata_for_inode(&self, ino: u32) {
+        let state = {
+            let table = self.inode_cache.lock();
+            table
+                .entries
+                .get(&ino)
+                .and_then(|slot| slot.state.upgrade())
+        };
+        if let Some(state) = state {
+            state.invalidate_metadata();
+        }
+    }
+
     /// Clears the cached length of another live generation for the same inode number.
     pub(crate) fn invalidate_other_inode_length(
         &self,
         ino: u32,
         source: &Arc<InodeCacheState>,
     ) {
-        let table = self.inode_cache.lock();
-        if let Some(slot) = table.entries.get(&ino)
-            && let Some(state) = slot.state.upgrade()
+        let state = {
+            let table = self.inode_cache.lock();
+            table
+                .entries
+                .get(&ino)
+                .and_then(|slot| slot.state.upgrade())
+        };
+        if let Some(state) = state
             && !Arc::ptr_eq(&state, source)
         {
             state.clear_cached_len();
-            state.clear_cached_metadata();
+            state.invalidate_metadata();
         }
     }
 

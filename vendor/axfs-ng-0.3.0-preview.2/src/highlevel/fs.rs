@@ -95,11 +95,12 @@ impl FsContext {
         loc: Location,
         follow_count: &mut usize,
     ) -> VfsResult<Location> {
-        self.try_resolve_symlink_with_check(loc, follow_count, &mut |_| Ok(()))
+        self.follow_symlink_from(&self.current_dir, loc, follow_count, &mut |_| Ok(()))
     }
 
-    fn try_resolve_symlink_with_check(
+    fn follow_symlink_from(
         &self,
+        base_dir: &Location,
         loc: Location,
         follow_count: &mut usize,
         check_dir: &mut impl FnMut(&Location) -> VfsResult<()>,
@@ -115,7 +116,8 @@ impl FsContext {
         if target.is_empty() {
             return Err(VfsError::NotFound);
         }
-        self.resolve_components_with_check(
+        self.resolve_components_from_with_check(
+            base_dir.clone(),
             PathBuf::from(target).components(),
             follow_count,
             check_dir,
@@ -124,8 +126,7 @@ impl FsContext {
 
     fn lookup(&self, dir: &Location, name: &str, follow_count: &mut usize) -> VfsResult<Location> {
         let loc = dir.lookup_no_follow(name)?;
-        self.with_current_dir(dir.clone())?
-            .try_resolve_symlink(loc, follow_count)
+        self.follow_symlink_from(dir, loc, follow_count, &mut |_| Ok(()))
     }
 
     fn lookup_with_check(
@@ -137,8 +138,7 @@ impl FsContext {
     ) -> VfsResult<Location> {
         check_dir(dir)?;
         let loc = dir.lookup_no_follow(name)?;
-        self.with_current_dir(dir.clone())?
-            .try_resolve_symlink_with_check(loc, follow_count, check_dir)
+        self.follow_symlink_from(dir, loc, follow_count, check_dir)
     }
 
     fn resolve_components_with_check(
@@ -147,7 +147,21 @@ impl FsContext {
         follow_count: &mut usize,
         check_dir: &mut impl FnMut(&Location) -> VfsResult<()>,
     ) -> VfsResult<Location> {
-        let mut dir = self.current_dir.clone();
+        self.resolve_components_from_with_check(
+            self.current_dir.clone(),
+            components,
+            follow_count,
+            check_dir,
+        )
+    }
+
+    fn resolve_components_from_with_check(
+        &self,
+        mut dir: Location,
+        components: Components,
+        follow_count: &mut usize,
+        check_dir: &mut impl FnMut(&Location) -> VfsResult<()>,
+    ) -> VfsResult<Location> {
         for comp in components {
             match comp {
                 Component::CurDir => {}
