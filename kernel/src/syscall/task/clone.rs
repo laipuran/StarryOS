@@ -14,7 +14,7 @@ use starry_vm::VmMutPtr;
 
 use crate::{
     file::{FileLike, PidFd, close_file_like},
-    mm::copy_from_kernel,
+    mm::copy_from_kernel_inactive,
     task::{
         AsThread, ProcessData, Thread, add_task_to_table, alloc_tid, new_user_task, release_pid,
     },
@@ -232,7 +232,7 @@ impl CloneArgs {
             } else {
                 let mut aspace = old_proc_data.aspace.lock();
                 let aspace = aspace.try_clone()?;
-                copy_from_kernel(&mut aspace.lock())?;
+                copy_from_kernel_inactive(&mut aspace.lock())?;
                 aspace
             };
             new_task
