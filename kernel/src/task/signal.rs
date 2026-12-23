@@ -2,7 +2,7 @@ use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use axerrno::{AxError, AxResult};
-use axhal::uspace::UserContext;
+use axhal::{asm::user_copy, uspace::UserContext};
 use axtask::{TaskInner, current};
 use linux_raw_sys::general::CAP_KILL;
 use spin::RwLock;
@@ -15,6 +15,7 @@ use super::{
     AsThread, CredentialIds, ProcessData, Thread, do_exit, get_process_data, get_process_group,
     get_task,
 };
+use crate::mm::{access_user_memory, check_access};
 
 #[derive(Clone, Copy)]
 struct ZombieSignalInfo {
@@ -45,13 +46,29 @@ pub fn check_signals(
     uctx: &mut UserContext,
     restore_blocked: Option<SignalSet>,
 ) -> bool {
-    let Some((sig, os_action)) = thr.signal.check_signals(uctx, restore_blocked, |sig| {
-        super::posix::delivered(thr, sig)
-    }) else {
+    let mut write_user = |addr: usize, buf: &[u8]| -> bool {
+        if check_access(addr, buf.len()).is_err() {
+            return false;
+        }
+        let failed = unsafe { user_copy(addr as _, buf.as_ptr() as *const _, buf.len()) };
+        if failed == 0 {
+            return true;
+        }
+        let failed = access_user_memory(|| unsafe {
+            user_copy(addr as _, buf.as_ptr() as *const _, buf.len())
+        });
+        failed == 0
+    };
+
+    let Some((signo, os_action)) = thr.signal.check_signals_signo(
+        uctx,
+        restore_blocked,
+        |sig| super::posix::delivered(thr, sig),
+        &mut write_user,
+    ) else {
         return false;
     };
 
-    let signo = sig.signo();
     match os_action {
         SignalOSAction::Terminate => {
             do_exit(signo as i32, true);
@@ -122,11 +139,11 @@ pub fn should_restart_syscall() -> bool {
 static BLOCK_NEXT_SIGNAL_CHECK: AtomicBool = AtomicBool::new(false);
 
 pub fn block_next_signal() {
-    BLOCK_NEXT_SIGNAL_CHECK.store(true, Ordering::SeqCst);
+    BLOCK_NEXT_SIGNAL_CHECK.store(true, Ordering::Relaxed);
 }
 
 pub fn unblock_next_signal() -> bool {
-    BLOCK_NEXT_SIGNAL_CHECK.swap(false, Ordering::SeqCst)
+    BLOCK_NEXT_SIGNAL_CHECK.swap(false, Ordering::Relaxed)
 }
 
 pub fn with_blocked_signals<R>(

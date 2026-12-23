@@ -64,6 +64,24 @@ impl MContext {
     }
 }
 
+/// Register state stored in the compact handler frame.
+#[derive(Clone)]
+pub struct CompactMContext {
+    mcontext: MContext,
+}
+
+impl CompactMContext {
+    pub fn new(uctx: &UserContext) -> Self {
+        Self {
+            mcontext: MContext::new(uctx),
+        }
+    }
+
+    pub fn restore(&self, uctx: &mut UserContext) {
+        self.mcontext.restore(uctx);
+    }
+}
+
 #[repr(C)]
 #[derive(Clone)]
 pub struct UContext {
