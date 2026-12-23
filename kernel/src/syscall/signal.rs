@@ -1,7 +1,11 @@
-use core::{future::poll_fn, task::Poll};
+use core::{
+    future::poll_fn,
+    mem::{MaybeUninit, align_of, size_of},
+    task::Poll,
+};
 
 use axerrno::{AxError, AxResult, LinuxError};
-use axhal::uspace::UserContext;
+use axhal::{asm::user_copy, uspace::UserContext};
 use axtask::{
     current,
     future::{self, block_on},
@@ -11,10 +15,11 @@ use linux_raw_sys::general::{
     timespec,
 };
 use starry_process::Pid;
-use starry_signal::{SignalInfo, SignalSet, SignalStack, Signo};
+use starry_signal::{SignalAction, SignalInfo, SignalSet, SignalStack, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::{
+    mm::{access_user_memory, check_access},
     task::{
         AsThread, block_next_signal, check_signals, processes, send_user_signal_to_process,
         send_user_signal_to_process_group, send_user_signal_to_thread,
@@ -71,6 +76,48 @@ pub fn sys_rt_sigprocmask(
     Ok(0)
 }
 
+fn read_user_sigaction(ptr: *const kernel_sigaction) -> AxResult<kernel_sigaction> {
+    let start = ptr as usize;
+    if start & (align_of::<kernel_sigaction>() - 1) != 0 {
+        return Err(AxError::BadAddress);
+    }
+    check_access(start, size_of::<kernel_sigaction>())?;
+    let mut value = MaybeUninit::<kernel_sigaction>::uninit();
+    // SAFETY: the region was checked above and the copy is bounded by its size.
+    let failed_at = unsafe {
+        user_copy(
+            value.as_mut_ptr().cast(),
+            start as _,
+            size_of::<kernel_sigaction>(),
+        )
+    };
+    if failed_at != 0 {
+        return Err(AxError::BadAddress);
+    }
+    // SAFETY: `kernel_sigaction` accepts any bit pattern.
+    Ok(unsafe { value.assume_init() })
+}
+
+fn write_user_sigaction(ptr: *mut kernel_sigaction, value: &kernel_sigaction) -> AxResult<()> {
+    let start = ptr as usize;
+    if start & (align_of::<kernel_sigaction>() - 1) != 0 {
+        return Err(AxError::BadAddress);
+    }
+    check_access(start, size_of::<kernel_sigaction>())?;
+    // SAFETY: the region was checked above and the source is valid for its size.
+    let failed_at = unsafe {
+        user_copy(
+            start as _,
+            (value as *const kernel_sigaction).cast(),
+            size_of::<kernel_sigaction>(),
+        )
+    };
+    if failed_at != 0 {
+        return Err(AxError::BadAddress);
+    }
+    Ok(())
+}
+
 pub fn sys_rt_sigaction(
     signo: u32,
     act: *const kernel_sigaction,
@@ -86,13 +133,22 @@ pub fn sys_rt_sigaction(
 
     let curr = current();
     let mut actions = curr.as_thread().proc_data.signal.actions.lock();
-    if let Some(oldact) = oldact.nullable() {
-        oldact.vm_write(actions[signo].clone().into())?;
-    }
-    if let Some(act) = act.nullable() {
-        let act = unsafe { act.vm_read_uninit()?.assume_init() }.into();
-        debug!("sys_rt_sigaction <= signo: {signo:?}, act: {act:?}");
-        actions[signo] = act;
+    let mut new_action = None;
+    let result = access_user_memory(|| -> AxResult<()> {
+        if let Some(oldact) = oldact.nullable() {
+            let old_action: kernel_sigaction = actions[signo].clone().into();
+            write_user_sigaction(oldact, &old_action)?;
+        }
+        if let Some(act) = act.nullable() {
+            let action = SignalAction::from(read_user_sigaction(act)?);
+            debug!("sys_rt_sigaction <= signo: {signo:?}, act: {action:?}");
+            new_action = Some(action);
+        }
+        Ok(())
+    });
+    result?;
+    if let Some(action) = new_action {
+        actions[signo] = action;
     }
     Ok(0)
 }

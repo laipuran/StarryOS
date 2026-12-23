@@ -5,7 +5,7 @@ use alloc::{
 use core::{
     array,
     ops::{Index, IndexMut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use kspin::SpinNoIrq;
@@ -53,6 +53,9 @@ pub struct ProcessSignalManager {
     /// Thread-level signal managers.
     pub(crate) children: SpinNoIrq<Vec<(u32, Weak<ThreadSignalManager>)>>,
 
+    /// Number of live thread signal managers.
+    pub(crate) thread_count: AtomicUsize,
+
     pub(crate) possibly_has_signal: AtomicBool,
 }
 
@@ -64,6 +67,7 @@ impl ProcessSignalManager {
             actions,
             default_restorer,
             children: SpinNoIrq::new(Vec::new()),
+            thread_count: AtomicUsize::new(0),
             possibly_has_signal: AtomicBool::new(false),
         }
     }
@@ -95,6 +99,34 @@ impl ProcessSignalManager {
             .contains(SignalActionFlags::RESTART)
     }
 
+    fn enqueue_pending(&self, sig: SignalInfo) -> Option<bool> {
+        let signo = sig.signo();
+        if self.signal_ignored(signo) {
+            return None;
+        }
+
+        let enqueued = self.pending.lock().put_signal(sig);
+        if enqueued {
+            self.possibly_has_signal.store(true, Ordering::Release);
+        }
+        Some(enqueued)
+    }
+
+    /// Enqueues a signal to the process without looking for a thread to wake.
+    ///
+    /// Returns `None` when the signal is ignored, or `Some(enqueued)` matching
+    /// the pending-queue insertion result. The caller remains responsible for
+    /// issuing any wakeup required for an unblocked target.
+    #[must_use]
+    pub fn enqueue_signal_nowake(&self, sig: SignalInfo) -> Option<bool> {
+        self.enqueue_pending(sig)
+    }
+
+    /// Gets the number of live threads in the process.
+    pub fn thread_count(&self) -> usize {
+        self.thread_count.load(Ordering::Acquire)
+    }
+
     /// Enqueues a signal to the process.
     ///
     /// Returns whether the signal was added to the pending queue and, if the
@@ -104,14 +136,9 @@ impl ProcessSignalManager {
     #[must_use]
     pub fn enqueue_signal(&self, sig: SignalInfo) -> (bool, Option<u32>) {
         let signo = sig.signo();
-        if self.signal_ignored(signo) {
+        let Some(enqueued) = self.enqueue_pending(sig) else {
             return (false, None);
-        }
-
-        let enqueued = self.pending.lock().put_signal(sig);
-        if enqueued {
-            self.possibly_has_signal.store(true, Ordering::Release);
-        }
+        };
         let mut result = None;
         self.children.lock().retain(|(tid, thread)| {
             if let Some(thread) = thread.upgrade() {

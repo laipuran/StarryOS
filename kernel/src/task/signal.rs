@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use axerrno::{AxError, AxResult};
@@ -187,13 +187,10 @@ fn check_user_signal_permission_creds(
     Err(AxError::OperationNotPermitted)
 }
 
-fn check_user_signal_permission(
-    target: &Arc<ProcessData>,
-    sig: Option<&SignalInfo>,
-) -> AxResult<()> {
+fn check_user_signal_permission(target: &ProcessData, sig: Option<&SignalInfo>) -> AxResult<()> {
     let curr = current();
     let caller = &curr.as_thread().proc_data;
-    if Arc::ptr_eq(caller, target) {
+    if core::ptr::eq(caller.as_ref(), target) {
         return Ok(());
     }
     check_user_signal_permission_creds(
@@ -255,11 +252,65 @@ pub fn send_user_signal_to_process(pid: Pid, sig: Option<SignalInfo>) -> AxResul
     send_signal_to_process_with_policy(pid, sig, true)
 }
 
+fn deliver_signal_to_process(
+    proc_data: &ProcessData,
+    pid: Pid,
+    sig: Option<SignalInfo>,
+    protect_init: bool,
+    self_send: bool,
+) -> AxResult<()> {
+    if protect_init && !self_send {
+        check_user_signal_permission(proc_data, sig.as_ref())?;
+    }
+    let Some(sig) = sig else {
+        return Ok(());
+    };
+    if protect_init && should_ignore_init_signal(proc_data, &sig) {
+        return Ok(());
+    }
+    let signo = sig.signo();
+    info!("Send signal {signo:?} to process {pid}");
+    if signo == Signo::SIGCONT {
+        proc_data.continue_process();
+    }
+    if self_send && proc_data.signal.thread_count() == 1 {
+        // Avoid the process table and child scan, but preserve the exact wake
+        // decision: an ignored or blocked signal must not interrupt, while an
+        // unblocked self signal must still mark the current task interrupted
+        // so a syscall that blocks after the enqueue observes it.
+        if proc_data.signal.enqueue_signal_nowake(sig).is_none() {
+            return Ok(());
+        }
+        let curr = current();
+        if !curr.as_thread().signal.signal_blocked(signo) {
+            curr.interrupt();
+        }
+        return Ok(());
+    }
+    if let Some(tid) = proc_data.signal.send_signal(sig) {
+        let curr = current();
+        if tid == curr.as_thread().tid() {
+            curr.interrupt();
+        } else if let Ok(task) = get_task(tid) {
+            task.interrupt();
+        }
+    }
+
+    Ok(())
+}
+
 fn send_signal_to_process_with_policy(
     pid: Pid,
     sig: Option<SignalInfo>,
     protect_init: bool,
 ) -> AxResult<()> {
+    let curr = current();
+    {
+        let thr = curr.as_thread();
+        if pid == thr.proc_data.proc.pid() {
+            return deliver_signal_to_process(&thr.proc_data, pid, sig, protect_init, true);
+        }
+    }
     let proc_data = match get_process_data(pid) {
         Ok(data) if !data.proc.is_reaped() => data,
         Ok(_) => return Err(AxError::NoSuchProcess),
@@ -279,27 +330,7 @@ fn send_signal_to_process_with_policy(
             return Ok(());
         }
     };
-
-    if protect_init {
-        check_user_signal_permission(&proc_data, sig.as_ref())?;
-    }
-    if let Some(sig) = sig {
-        if protect_init && should_ignore_init_signal(&proc_data, &sig) {
-            return Ok(());
-        }
-        let signo = sig.signo();
-        info!("Send signal {signo:?} to process {pid}");
-        if signo == Signo::SIGCONT {
-            proc_data.continue_process();
-        }
-        if let Some(tid) = proc_data.signal.send_signal(sig)
-            && let Ok(task) = get_task(tid)
-        {
-            task.interrupt();
-        }
-    }
-
-    Ok(())
+    deliver_signal_to_process(&proc_data, pid, sig, protect_init, false)
 }
 
 /// Sends a user-requested signal to a process group, protecting the global

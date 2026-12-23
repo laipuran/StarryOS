@@ -15,6 +15,32 @@ signal_trampoline:
 "
 );
 
+/// Saved trap state not exposed in the user-visible `UContext`.
+#[derive(Clone, Copy)]
+pub struct SavedContext(usize);
+
+impl SavedContext {
+    pub fn capture(uctx: &UserContext) -> Self {
+        debug_assert_eq!(
+            core::mem::size_of_val(&uctx.sstatus),
+            core::mem::size_of::<usize>()
+        );
+        Self(uctx.sstatus.bits())
+    }
+
+    pub fn restore(&self, uctx: &mut UserContext) {
+        // SAFETY: `sstatus::Sstatus` is `#[repr(C)]` with a single `usize`
+        // field; capture verifies the size and `bits()`/pointer write preserve
+        // the raw register value.
+        unsafe {
+            core::ptr::write(
+                core::ptr::addr_of_mut!(uctx.sstatus).cast::<usize>(),
+                self.0,
+            );
+        }
+    }
+}
+
 #[repr(C, align(16))]
 #[derive(Clone)]
 pub struct MContext {

@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use core::{
     alloc::Layout,
     mem::offset_of,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use axcpu::uspace::UserContext;
@@ -12,13 +12,13 @@ use starry_vm::VmMutPtr;
 use super::ProcessSignalManager;
 use crate::{
     DefaultSignalAction, PendingSignals, SignalAction, SignalActionFlags, SignalDisposition,
-    SignalInfo, SignalOSAction, SignalSet, SignalStack, Signo, arch::UContext,
+    SignalInfo, SignalOSAction, SignalSet, SignalStack, Signo, arch::{SavedContext, UContext},
 };
 
 struct SignalFrame {
     ucontext: UContext,
     siginfo: SignalInfo,
-    uctx: UserContext,
+    saved: SavedContext,
 }
 
 /// Thread-level signal manager.
@@ -29,7 +29,7 @@ pub struct ThreadSignalManager {
     /// The pending signals
     pending: SpinNoIrq<PendingSignals>,
     /// The set of signals currently blocked from delivery.
-    blocked: SpinNoIrq<SignalSet>,
+    blocked: AtomicU64,
     /// The stack used by signal handlers
     stack: SpinNoIrq<SignalStack>,
 
@@ -42,12 +42,13 @@ impl ThreadSignalManager {
             proc: proc.clone(),
 
             pending: SpinNoIrq::new(PendingSignals::default()),
-            blocked: SpinNoIrq::new(SignalSet::default()),
+            blocked: AtomicU64::new(0),
             stack: SpinNoIrq::new(SignalStack::default()),
 
             possibly_has_signal: AtomicBool::new(false),
         });
         proc.children.lock().push((tid, Arc::downgrade(&this)));
+        proc.thread_count.fetch_add(1, Ordering::AcqRel);
         this
     }
 
@@ -84,13 +85,16 @@ impl ThreadSignalManager {
             SignalDisposition::Ignore => None,
             SignalDisposition::Handler(handler) => {
                 let layout = Layout::new::<SignalFrame>();
-                let stack = self.stack.lock();
-                let sp = if stack.disabled() || !action.flags.contains(SignalActionFlags::ONSTACK) {
-                    uctx.sp()
+                let sp = if action.flags.contains(SignalActionFlags::ONSTACK) {
+                    let stack = self.stack.lock();
+                    if stack.disabled() {
+                        uctx.sp()
+                    } else {
+                        stack.sp + stack.size
+                    }
                 } else {
-                    stack.sp + stack.size
+                    uctx.sp()
                 };
-                drop(stack);
 
                 let aligned_sp = (sp - layout.size()) & !(layout.align() - 1);
 
@@ -99,7 +103,7 @@ impl ThreadSignalManager {
                     .vm_write(SignalFrame {
                         ucontext: UContext::new(uctx, restore_blocked),
                         siginfo: sig.clone(),
-                        uctx: *uctx,
+                        saved: SavedContext::capture(uctx),
                     })
                     .is_err()
                 {
@@ -134,7 +138,8 @@ impl ThreadSignalManager {
                 if action.flags.contains(SignalActionFlags::RESETHAND) {
                     self.proc.actions.lock()[signo] = SignalAction::default();
                 }
-                *self.blocked.lock() |= add_blocked;
+                self.blocked
+                    .fetch_or(add_blocked.bits(), Ordering::AcqRel);
                 Some(SignalOSAction::Handler)
             }
         }
@@ -147,13 +152,12 @@ impl ThreadSignalManager {
         restore_blocked: Option<SignalSet>,
         delivered: &mut impl FnMut(&mut SignalInfo) -> bool,
     ) -> Option<(SignalInfo, SignalOSAction)> {
-        let blocked = self.blocked.lock();
-        let mask = !*blocked;
-        let restore_blocked = restore_blocked.unwrap_or_else(|| *blocked);
-        drop(blocked);
+        let blocked = SignalSet::from_bits(self.blocked.load(Ordering::Acquire));
+        let mask = !blocked;
+        let restore_blocked = restore_blocked.unwrap_or(blocked);
 
         loop {
-            let sig = {
+            let sig = if self.possibly_has_signal.load(Ordering::Acquire) {
                 let mut pending = self.pending.lock();
                 let sig = pending.dequeue_signal(&mask);
                 if sig.is_none() {
@@ -161,6 +165,8 @@ impl ThreadSignalManager {
                     self.possibly_has_signal.store(false, Ordering::Release);
                 }
                 sig
+            } else {
+                None
             };
             let mut sig = sig.or_else(|| self.proc.dequeue_signal(&mask))?;
             if !delivered(&mut sig) {
@@ -202,10 +208,11 @@ impl ThreadSignalManager {
         // FIXME: remove this `unsafe`
         let frame = unsafe { &*frame_ptr };
 
-        *uctx = frame.uctx;
+        frame.saved.restore(uctx);
         frame.ucontext.mcontext.restore(uctx);
 
-        *self.blocked.lock() = frame.ucontext.sigmask;
+        self.blocked
+            .store(frame.ucontext.sigmask.bits(), Ordering::Release);
         self.possibly_has_signal.store(true, Ordering::Release);
     }
 
@@ -247,7 +254,7 @@ impl ThreadSignalManager {
 
     /// Gets the blocked signals.
     pub fn blocked(&self) -> SignalSet {
-        *self.blocked.lock()
+        SignalSet::from_bits(self.blocked.load(Ordering::Acquire))
     }
 
     /// Sets the blocked signals. Return the old value.
@@ -255,15 +262,12 @@ impl ThreadSignalManager {
         set.remove(Signo::SIGKILL);
         set.remove(Signo::SIGSTOP);
         self.possibly_has_signal.store(true, Ordering::Release);
-        let mut guard = self.blocked.lock();
-        let old = *guard;
-        *guard = set;
-        old
+        SignalSet::from_bits(self.blocked.swap(set.bits(), Ordering::AcqRel))
     }
 
     /// Checks if a signal is blocked.
     pub fn signal_blocked(&self, signo: Signo) -> bool {
-        self.blocked.lock().has(signo)
+        SignalSet::from_bits(self.blocked.load(Ordering::Acquire)).has(signo)
     }
 
     /// Gets the signal stack.
@@ -279,5 +283,11 @@ impl ThreadSignalManager {
     /// Gets current pending signals.
     pub fn pending(&self) -> SignalSet {
         self.pending.lock().set | self.proc.pending()
+    }
+}
+
+impl Drop for ThreadSignalManager {
+    fn drop(&mut self) {
+        self.proc.thread_count.fetch_sub(1, Ordering::AcqRel);
     }
 }
