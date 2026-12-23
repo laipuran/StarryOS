@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::{fmt, ops::DerefMut};
+use core::{fmt, mem, ops::DerefMut};
 
 use axerrno::{AxError, AxResult, ax_bail};
 use axhal::{
@@ -22,6 +22,26 @@ pub struct AddrSpace {
     va_range: VirtAddrRange,
     areas: MemorySet<Backend>,
     pt: PageTable,
+}
+
+/// Copies the kernel half into a newly created address space that has never
+/// been activated on a CPU.
+///
+/// Such a page table cannot have cached translations, so the cursor's TLB
+/// flush is skipped.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "loongarch64")))]
+pub fn copy_from_kernel_inactive(aspace: &mut AddrSpace) -> AxResult<()> {
+    let kspace = axmm::kernel_aspace().lock();
+    let mut pt = aspace.page_table_mut().cursor();
+    pt.copy_from(kspace.page_table(), kspace.base(), kspace.size());
+    mem::forget(pt);
+    Ok(())
+}
+
+/// ARMv8 and LoongArch64 use separate user page tables and need no kernel copy.
+#[cfg(any(target_arch = "aarch64", target_arch = "loongarch64"))]
+pub fn copy_from_kernel_inactive(_aspace: &mut AddrSpace) -> AxResult<()> {
+    Ok(())
 }
 
 impl AddrSpace {
@@ -271,7 +291,23 @@ impl AddrSpace {
 
     /// Removes all mappings in the address space.
     pub fn clear(&mut self) {
-        self.areas.clear(&mut self.pt).unwrap();
+        // Detach the areas and unmap them through one cursor so the whole
+        // teardown shares a single TLB flush.
+        let areas = mem::replace(&mut self.areas, MemorySet::new());
+        let root = self.pt.root_paddr();
+        let mut pt = self.pt.cursor();
+        for area in areas.iter() {
+            if let Err(err) = area.backend().unmap(area.va_range(), &mut pt) {
+                crate::taint::mark_warning();
+                warn!("Failed to unmap area {:?}: {err:?}", area.va_range());
+            }
+        }
+        // Only the active user page table can have cached translations. Other
+        // address spaces are flushed when a context switch activates them.
+        if axhal::asm::read_user_page_table() == root {
+            pt.flush();
+        }
+        mem::forget(pt);
     }
 
     /// Checks whether an access to the specified memory region is valid.
@@ -364,13 +400,20 @@ impl AddrSpace {
 
         let mut self_modify = self.pt.cursor();
         for area in self.areas.iter() {
-            let new_backend = area.backend().clone_map(
-                area.va_range(),
-                area.flags(),
-                &mut self_modify,
-                &mut guard.pt.cursor(),
-                &new_aspace_clone,
-            )?;
+            let new_backend = {
+                let mut new_pt = guard.pt.cursor();
+                let new_backend = area.backend().clone_map(
+                    area.va_range(),
+                    area.flags(),
+                    &mut self_modify,
+                    &mut new_pt,
+                    &new_aspace_clone,
+                )?;
+                // The new address space has never been active, so no CPU can
+                // have cached a translation for it. Skip the cursor's TLB flush.
+                mem::forget(new_pt);
+                new_backend
+            };
 
             let new_area = MemoryArea::new(area.start(), area.size(), area.flags(), new_backend);
             let aspace = guard.deref_mut();

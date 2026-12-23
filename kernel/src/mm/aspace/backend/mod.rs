@@ -64,6 +64,13 @@ where
     let step = align as usize;
     let mut next = range.start;
     while next < range.end {
+        // Dense areas hit the direct query path. Only sparse holes pay for a
+        // tree search to skip unmapped subtrees.
+        if pt.query(next).is_ok() {
+            f(pt, next)?;
+            next += step;
+            continue;
+        }
         let Some(addr) = pt.next_leaf(next, range.end) else {
             break;
         };
