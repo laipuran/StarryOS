@@ -78,10 +78,9 @@ pub fn resolve_at(dirfd: c_int, path: Option<&str>, flags: u32) -> AxResult<Reso
                 return Err(AxError::NotFound);
             }
             let file_like = get_file_like(dirfd)?;
-            let f = file_like.clone();
-            Ok(if let Some(file) = f.downcast_ref::<File>() {
+            Ok(if let Some(file) = file_like.downcast_ref::<File>() {
                 ResolveAtResult::File(file.inner().backend()?.location().clone())
-            } else if let Some(dir) = f.downcast_ref::<Directory>() {
+            } else if let Some(dir) = file_like.downcast_ref::<Directory>() {
                 ResolveAtResult::File(dir.inner().clone())
             } else {
                 ResolveAtResult::Other(file_like)
@@ -115,10 +114,9 @@ pub fn resolve_at_with_check(
                 return Err(AxError::NotFound);
             }
             let file_like = get_file_like(dirfd)?;
-            let f = file_like.clone();
-            Ok(if let Some(file) = f.downcast_ref::<File>() {
+            Ok(if let Some(file) = file_like.downcast_ref::<File>() {
                 ResolveAtResult::File(file.inner().backend()?.location().clone())
-            } else if let Some(dir) = f.downcast_ref::<Directory>() {
+            } else if let Some(dir) = file_like.downcast_ref::<Directory>() {
                 ResolveAtResult::File(dir.inner().clone())
             } else {
                 ResolveAtResult::Other(file_like)

@@ -96,12 +96,16 @@ impl NodeOps for Inode {
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {
+        let epoch = self.fs.metadata_epoch();
+        if let Some(metadata) = self.cache.cached_metadata(epoch) {
+            return Ok(metadata);
+        }
+
+        let mut fs = self.fs.lock();
+        let epoch = self.fs.metadata_epoch();
         let mut attr = FileAttr::default();
-        self.fs
-            .lock()
-            .get_attr(self.ino, &mut attr)
-            .map_err(into_vfs_err)?;
-        Ok(Metadata {
+        fs.get_attr(self.ino, &mut attr).map_err(into_vfs_err)?;
+        let metadata = Metadata {
             inode: self.ino as _,
             device: attr.device,
             nlink: attr.nlink,
@@ -116,7 +120,10 @@ impl NodeOps for Inode {
             atime: attr.atime,
             mtime: attr.mtime,
             ctime: attr.ctime,
-        })
+        };
+        self.cache
+            .set_cached_metadata(epoch, metadata.clone());
+        Ok(metadata)
     }
 
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {

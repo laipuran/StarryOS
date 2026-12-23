@@ -9,8 +9,8 @@ use core::{
 
 use axdriver::AxBlockDevice;
 use axfs_ng_vfs::{
-    DirEntry, DirNode, Filesystem, FilesystemOps, NodeUserData, Reference, StatFs, TypeMap,
-    VfsResult, path::MAX_NAME_LEN,
+    DirEntry, DirNode, Filesystem, FilesystemOps, Metadata, NodeUserData, Reference, StatFs,
+    TypeMap, VfsResult, path::MAX_NAME_LEN,
 };
 use kspin::{SpinNoPreempt as Mutex, SpinNoPreemptGuard as MutexGuard};
 use lwext4_rust::{FsConfig, ffi::EXT4_ROOT_INO};
@@ -33,6 +33,11 @@ pub(crate) struct InodeCacheKey {
     pub(crate) generation: u64,
 }
 
+struct CachedMetadata {
+    epoch: u64,
+    metadata: Metadata,
+}
+
 /// State shared by every VFS node handle for the same live ext4 inode.
 pub(crate) struct InodeCacheState {
     key: InodeCacheKey,
@@ -40,6 +45,7 @@ pub(crate) struct InodeCacheState {
     invalidated: AtomicBool,
     version: AtomicU64,
     length: AtomicU64,
+    metadata: Mutex<Option<CachedMetadata>>,
 }
 
 impl InodeCacheState {
@@ -82,9 +88,30 @@ impl InodeCacheState {
         self.length.store(UNKNOWN_LENGTH, Ordering::Release);
     }
 
+    pub(crate) fn cached_metadata(&self, epoch: u64) -> Option<Metadata> {
+        if !self.is_valid() {
+            return None;
+        }
+        let guard = self.metadata.lock();
+        let cached = guard.as_ref()?;
+        (cached.epoch == epoch).then(|| cached.metadata.clone())
+    }
+
+    pub(crate) fn set_cached_metadata(&self, epoch: u64, metadata: Metadata) {
+        if !self.is_valid() {
+            return;
+        }
+        *self.metadata.lock() = Some(CachedMetadata { epoch, metadata });
+    }
+
+    pub(crate) fn clear_cached_metadata(&self) {
+        *self.metadata.lock() = None;
+    }
+
     fn invalidate(&self) {
         self.invalidated.store(true, Ordering::Release);
         self.clear_cached_len();
+        self.clear_cached_metadata();
         self.mark_changed();
     }
 }
@@ -102,6 +129,7 @@ struct InodeCacheTable {
 pub struct Ext4Filesystem {
     id: u64,
     inner: Mutex<LwExt4Filesystem>,
+    metadata_epoch: AtomicU64,
     root_dir: OnceCell<DirEntry>,
     inode_cache: Mutex<InodeCacheTable>,
 }
@@ -114,6 +142,7 @@ impl Ext4Filesystem {
         let fs = Arc::new(Self {
             id: NEXT_FS_ID.fetch_add(1, Ordering::Relaxed),
             inner: Mutex::new(ext4),
+            metadata_epoch: AtomicU64::new(0),
             root_dir: OnceCell::new(),
             inode_cache: Mutex::new(InodeCacheTable {
                 next_generation: 1,
@@ -127,8 +156,18 @@ impl Ext4Filesystem {
         Ok(Filesystem::new(fs))
     }
 
+    /// Acquires the filesystem lock and advances the metadata epoch.
+    ///
+    /// Every lock acquisition may observe or change ext4 metadata, so
+    /// cached metadata from an older epoch must not be reused.
     pub(crate) fn lock(&self) -> MutexGuard<'_, LwExt4Filesystem> {
-        self.inner.lock()
+        let guard = self.inner.lock();
+        self.metadata_epoch.fetch_add(1, Ordering::SeqCst);
+        guard
+    }
+
+    pub(crate) fn metadata_epoch(&self) -> u64 {
+        self.metadata_epoch.load(Ordering::SeqCst)
     }
 
     pub(crate) fn inode_cache_state(&self, ino: u32) -> Arc<InodeCacheState> {
@@ -153,6 +192,7 @@ impl Ext4Filesystem {
             invalidated: AtomicBool::new(false),
             version: AtomicU64::new(0),
             length: AtomicU64::new(UNKNOWN_LENGTH),
+            metadata: Mutex::new(None),
         });
         table.entries.insert(
             ino,
@@ -176,6 +216,7 @@ impl Ext4Filesystem {
             && !Arc::ptr_eq(&state, source)
         {
             state.clear_cached_len();
+            state.clear_cached_metadata();
         }
     }
 
