@@ -54,7 +54,9 @@ pub struct Thread {
     pub signal: Arc<ThreadSignalManager>,
 
     /// Time accounting and timers, also read from other tasks through procfs.
-    pub time: SpinNoIrq<TimeManager>,
+    /// IRQ masking protects local accounting. Timer renewal also needs a
+    /// preemption guard because it can wake the alarm worker.
+    time: kspin::BaseSpinLock<kernel_guard::IrqSave, TimeManager>,
 
     /// The OOM score adjustment value.
     oom_score_adj: AtomicI32,
@@ -80,7 +82,7 @@ impl Thread {
             clear_child_tid: AtomicUsize::new(0),
             robust_list_head: AtomicUsize::new(0),
             pdeath_signal: AtomicU32::new(0),
-            time: SpinNoIrq::new(TimeManager::new()),
+            time: kspin::BaseSpinLock::new(TimeManager::new()),
             exit: Arc::new(AtomicBool::new(false)),
             oom_score_adj: AtomicI32::new(200),
             accessing_user_memory: AtomicBool::new(false),

@@ -383,23 +383,23 @@ impl TaskInner {
     #[inline]
     #[cfg(feature = "preempt")]
     pub(crate) fn enable_preempt(&self, resched: bool) {
-        if self.preempt_disable_count.fetch_sub(1, Ordering::Release) == 1 && resched {
-            // If current task is pending to be preempted, do rescheduling.
-            Self::current_check_preempt_pending();
+        if self.preempt_disable_count.fetch_sub(1, Ordering::Release) == 1
+            && resched
+            && self.need_resched.load(Ordering::Acquire)
+            && self.can_preempt(0)
+        {
+            self.preempt_if_pending();
         }
     }
 
     #[cfg(feature = "preempt")]
-    fn current_check_preempt_pending() {
+    #[cold]
+    fn preempt_if_pending(&self) {
         use kernel_guard::NoPreemptIrqSave;
-        let curr = crate::current();
-        if curr.need_resched.load(Ordering::Acquire) && curr.can_preempt(0) {
-            // Note: if we want to print log msg during `preempt_resched`, we have to
-            // disable preemption here, because the axlog may cause preemption.
-            let mut rq = crate::current_run_queue::<NoPreemptIrqSave>();
-            if curr.need_resched.load(Ordering::Acquire) {
-                rq.preempt_resched()
-            }
+        // Recheck under the run queue guard: acquiring it disables preemption.
+        let mut rq = crate::current_run_queue::<NoPreemptIrqSave>();
+        if self.need_resched.load(Ordering::Acquire) {
+            rq.preempt_resched()
         }
     }
 

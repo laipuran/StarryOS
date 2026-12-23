@@ -168,7 +168,7 @@ impl Timer {
             Clock::Tai if self.absolute => crate::syscall::tai_time(),
             Clock::Process => process.unwrap().cpu.total(),
             Clock::Thread(task) => task.upgrade().map_or(Duration::ZERO, |task| {
-                let (u, s) = task.as_thread().time.lock().output();
+                let (u, s) = task.as_thread().cpu_times();
                 u + s
             }),
             _ => monotonic_time(),
@@ -242,6 +242,11 @@ pub(super) fn poll_cpu(thread: &Thread) {
     if process.cpu.cpu_timers.load(Ordering::Relaxed) == 0 {
         return;
     }
+    poll_active_cpu_timers(process);
+}
+
+#[cold]
+fn poll_active_cpu_timers(process: &ProcessData) {
     let pid = process.proc.pid();
     let mut timers = TIMERS.lock();
     for (&key, timer) in timers.entries.range_mut((pid, i32::MIN)..=(pid, i32::MAX)) {

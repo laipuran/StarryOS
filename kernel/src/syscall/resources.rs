@@ -97,7 +97,7 @@ struct Rusage {
 
 impl Rusage {
     fn from_thread(thread: &Thread) -> Self {
-        let (utime, stime) = thread.time.lock().output();
+        let (utime, stime) = thread.cpu_times();
         Self { utime, stime }
     }
 

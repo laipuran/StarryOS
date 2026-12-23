@@ -82,6 +82,24 @@ __attribute__((weak))
 void *memset(void *s, int c, size_t n)
 {
         register unsigned char *p = (unsigned char *)s;
+#ifdef __GNUC__
+        typedef size_t __attribute__((__may_alias__)) word;
+        if (n >= ALIGN)
+        {
+                const word fill = ONES * (unsigned char)c;
+                while ((uintptr_t)p % ALIGN)
+                {
+                        *p++ = (unsigned char)c;
+                        --n;
+                }
+                while (n >= ALIGN)
+                {
+                        *(word *)p = fill;
+                        p += ALIGN;
+                        n -= ALIGN;
+                }
+        }
+#endif
         while (n)
         {
                 *p++ = (unsigned char)c;

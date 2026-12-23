@@ -26,7 +26,7 @@ fn clock_source(clock_id: __kernel_clockid_t) -> AxResult<fn() -> TimeValue> {
         CLOCK_TAI => tai_time,
         CLOCK_PROCESS_CPUTIME_ID => || current().as_thread().proc_data.cpu.total(),
         CLOCK_THREAD_CPUTIME_ID => || {
-            let (utime, stime) = current().as_thread().time.lock().output();
+            let (utime, stime) = current().as_thread().cpu_times();
             utime + stime
         },
         _ => return Err(AxError::InvalidInput),
@@ -87,7 +87,7 @@ pub struct Tms {
 }
 
 pub fn sys_times(tms: *mut Tms) -> AxResult<isize> {
-    let (utime, stime) = current().as_thread().time.lock().output();
+    let (utime, stime) = current().as_thread().cpu_times();
     let utime = utime.as_micros() as usize;
     let stime = stime.as_micros() as usize;
     tms.vm_write(Tms {
@@ -101,7 +101,7 @@ pub fn sys_times(tms: *mut Tms) -> AxResult<isize> {
 
 pub fn sys_getitimer(which: i32, value: *mut itimerval) -> AxResult<isize> {
     let ty = ITimerType::from_repr(which).ok_or(AxError::InvalidInput)?;
-    let (it_interval, it_value) = current().as_thread().time.lock().get_itimer(ty);
+    let (it_interval, it_value) = current().as_thread().get_itimer(ty);
 
     value.vm_write(itimerval {
         it_interval: timeval::from_time_value(it_interval),
@@ -132,11 +132,7 @@ pub fn sys_setitimer(
 
     debug!("sys_setitimer <= type: {ty:?}, interval: {interval:?}, remained: {remained:?}");
 
-    let old = curr
-        .as_thread()
-        .time
-        .lock()
-        .set_itimer(ty, interval, remained);
+    let old = curr.as_thread().set_itimer(ty, interval, remained);
 
     if let Some(old_value) = old_value.nullable() {
         old_value.vm_write(itimerval {

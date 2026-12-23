@@ -100,7 +100,9 @@ axfs-ng-vfs = { path = "vendor/axfs-ng-vfs-0.1.1" }
 axnet-ng = { path = "vendor/axnet-ng-0.3.0-preview.2" }
 axplat-loongarch64-qemu-virt = { path = "vendor/axplat-loongarch64-qemu-virt-0.3.1-pre.6" }
 axruntime = { path = "vendor/axruntime-0.3.0-preview.2" }
+axsync = { path = "vendor/axsync-0.3.0-preview.2" }
 axtask = { path = "vendor/axtask-0.3.0-preview.2" }
+flatten_objects = { path = "vendor/flatten_objects-0.2.4" }
 starry-process = { path = "vendor/starry-process-0.2.0" }
 starry-signal = { path = "vendor/starry-signal-0.3.0" }
 starry-smoltcp = { path = "vendor/starry-smoltcp-0.12.1-preview.1" }
