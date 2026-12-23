@@ -47,6 +47,10 @@ impl ProcessTime {
         let (user, system) = self.times();
         user + system
     }
+
+    pub(crate) fn has_active_cpu_timers(&self) -> bool {
+        self.cpu_timers.load(Ordering::Relaxed) != 0
+    }
 }
 
 enum Clock {

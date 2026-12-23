@@ -1,12 +1,16 @@
-use axhal::uspace::{ExceptionKind, ReturnReason, UserContext};
+use axhal::{
+    time::monotonic_time_nanos,
+    uspace::{ExceptionKind, ReturnReason, UserContext},
+};
 use axtask::TaskInner;
 use starry_process::Pid;
 use starry_signal::{SignalInfo, Signo};
 use starry_vm::{VmMutPtr, VmPtr};
+use syscalls::Sysno;
 
 use super::{
     AsThread, TimerState, check_signals, raise_signal_fatal, set_thread_timer_state,
-    unblock_next_signal,
+    set_thread_timer_state_deferred, unblock_next_signal,
 };
 use crate::syscall::handle_syscall;
 
@@ -24,10 +28,18 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
             info!("Enter user space: ip={:#x}, sp={:#x}", uctx.ip(), uctx.sp());
 
             set_thread_timer_state(&curr, thr, TimerState::User);
+            let mut deferred_user_end = None;
             while !thr.pending_exit() {
                 let reason = uctx.run();
+                // Only rt_sigreturn marks the next signal check to be skipped.
+                let is_sigreturn = matches!(reason, ReturnReason::Syscall)
+                    && uctx.sysno() == Sysno::rt_sigreturn as usize;
 
-                set_thread_timer_state(&curr, thr, TimerState::Kernel);
+                if let Some(user_end_ns) = deferred_user_end.take() {
+                    set_thread_timer_state_deferred(&curr, thr, user_end_ns);
+                } else {
+                    set_thread_timer_state(&curr, thr, TimerState::Kernel);
+                }
 
                 match reason {
                     ReturnReason::Syscall => handle_syscall(&mut uctx),
@@ -67,7 +79,7 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
                     }
                 }
 
-                if !unblock_next_signal() {
+                if !is_sigreturn || !unblock_next_signal() {
                     // A group exit may have queued SIGKILL while this thread
                     // woke its joiner. Never re-enter do_exit after teardown.
                     while !thr.pending_exit() && check_signals(thr, &mut uctx, None) {}
@@ -76,8 +88,15 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
                     break;
                 }
 
-                set_thread_timer_state(&curr, thr, TimerState::User);
+                if super::timer::itimers_armed() || thr.proc_data.cpu.has_active_cpu_timers() {
+                    set_thread_timer_state(&curr, thr, TimerState::User);
+                } else {
+                    deferred_user_end = Some(monotonic_time_nanos() as usize);
+                }
                 curr.clear_interrupt();
+            }
+            if let Some(user_end_ns) = deferred_user_end {
+                set_thread_timer_state_deferred(&curr, thr, user_end_ns);
             }
         },
         name.into(),

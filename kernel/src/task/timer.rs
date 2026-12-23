@@ -1,7 +1,11 @@
 //! Time management module.
 
 use alloc::{borrow::ToOwned, collections::binary_heap::BinaryHeap, sync::Arc};
-use core::{mem, time::Duration};
+use core::{
+    mem,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use axhal::time::{NANOS_PER_SEC, TimeValue, monotonic_time_nanos, wall_time};
 use axtask::{
@@ -60,6 +64,16 @@ pub enum ITimerType {
     Virtual = 1,
     /// 统计进程的所有用户态/内核态运行时间
     Prof    = 2,
+}
+
+/// Number of threads with an armed interval timer. Trap accounting reads this
+/// lock-free gate to decide whether an idle thread can defer the kernel half
+/// of its accounting to the next trap.
+static ARMED_ITIMERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns whether any thread currently has an armed interval timer.
+pub(super) fn itimers_armed() -> bool {
+    ARMED_ITIMERS.load(Ordering::Relaxed) != 0
 }
 
 impl ITimerType {
@@ -150,6 +164,14 @@ impl Default for TimeManager {
     }
 }
 
+impl Drop for TimeManager {
+    fn drop(&mut self) {
+        if self.itimers_active {
+            ARMED_ITIMERS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 impl TimeManager {
     pub(crate) fn new() -> Self {
         Self {
@@ -208,6 +230,50 @@ impl TimeManager {
         charged
     }
 
+    /// Accounts a trap span whose exit half was deferred to the next trap
+    /// entry. The span before `user_end_ns` ran with the stored state, and
+    /// the span after it ran in user space. Leaves the state in kernel mode
+    /// for the trap being entered.
+    fn poll_deferred(&mut self, user_end_ns: usize, emitter: impl FnMut(Signo)) -> (usize, usize) {
+        let now_ns = monotonic_time_nanos() as usize;
+        // The real-time alarm worker may also sample a sleeping thread.
+        if let Some(start) = &mut self.paused_at {
+            self.off_cpu_ns += now_ns - mem::replace(start, now_ns);
+        }
+        let elapsed = now_ns.saturating_sub(self.last_wall_ns);
+        let delta = elapsed.saturating_sub(mem::take(&mut self.off_cpu_ns));
+        // Time from leaving the kernel to this trap ran in user mode. Any
+        // off-CPU time happened while the kernel span was still open (a
+        // blocking syscall or scheduler preemption), so it is already removed
+        // from `delta`; clamping keeps the split consistent under preemption.
+        let user_span = now_ns.saturating_sub(user_end_ns).min(elapsed);
+        let charged = match self.state {
+            TimerState::User => {
+                self.utime_ns += delta;
+                (delta, 0)
+            }
+            TimerState::None => (0, 0),
+            TimerState::Kernel => {
+                let user = user_span.min(delta);
+                let kernel = delta - user;
+                self.utime_ns += user;
+                self.stime_ns += kernel;
+                (user, kernel)
+            }
+        };
+        if self.itimers_active {
+            if matches!(self.state, TimerState::Kernel) {
+                let kernel_wall = elapsed.saturating_sub(user_span);
+                self.poll_itimers(charged.1, kernel_wall, emitter);
+            } else {
+                self.poll_itimers(charged.0, elapsed, emitter);
+            }
+        }
+        self.state = TimerState::Kernel;
+        self.last_wall_ns = now_ns;
+        charged
+    }
+
     #[cold]
     fn poll_itimers(&mut self, delta: usize, elapsed: usize, mut emitter: impl FnMut(Signo)) {
         if matches!(self.state, TimerState::User) {
@@ -236,7 +302,7 @@ impl TimeManager {
             &mut self.itimers[ty as usize],
             ITimer::new(interval_ns, remained_ns),
         );
-        self.itimers_active = self.itimers.iter().any(|timer| timer.remained_ns != 0);
+        self.refresh_active();
         (
             time_value_from_nanos(old.interval_ns),
             time_value_from_nanos(old.remained_ns),
@@ -252,11 +318,23 @@ impl TimeManager {
         )
     }
 
+    fn refresh_active(&mut self) {
+        let active = self.itimers.iter().any(|timer| timer.remained_ns != 0);
+        if active != self.itimers_active {
+            self.itimers_active = active;
+            if active {
+                ARMED_ITIMERS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                ARMED_ITIMERS.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn update_itimer(&mut self, ty: ITimerType, delta: usize, mut emitter: impl FnMut(Signo)) {
         let index = ty as usize;
         if self.itimers[index].update(delta) {
             if self.itimers[index].remained_ns == 0 {
-                self.itimers_active = self.itimers.iter().any(|timer| timer.remained_ns != 0);
+                self.refresh_active();
             }
             emitter(ty.signo());
         }
@@ -283,6 +361,10 @@ impl Thread {
         time.set_itimer(ty, interval_ns, remained_ns)
     }
 
+    pub(crate) fn has_active_itimers(&self) -> bool {
+        self.time.lock().itimers_active
+    }
+
     #[inline(always)]
     pub(super) fn account_time(&self, state: Option<TimerState>, expired: &mut SignalSet) {
         // Declare this first so a pending reschedule runs only after unlock.
@@ -298,6 +380,20 @@ impl Thread {
         if let Some(state) = state {
             time.set_state(state);
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn account_time_deferred(&self, user_end_ns: usize, expired: &mut SignalSet) {
+        // Declare this first so a pending reschedule runs only after unlock.
+        let _preempt;
+        let mut time = self.time.lock();
+        if time.itimers_active {
+            _preempt = kernel_guard::NoPreempt::new();
+        }
+        let (user, system) = time.poll_deferred(user_end_ns, |signo| {
+            expired.add(signo);
+        });
+        self.proc_data.cpu.add(user, system);
     }
 }
 

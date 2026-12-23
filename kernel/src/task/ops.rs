@@ -177,7 +177,11 @@ pub fn get_process_group(pgid: Pid) -> AxResult<Arc<ProcessGroup>> {
 /// Poll the timer.
 pub fn poll_timer(task: &TaskInner) {
     if let Some(thr) = task.try_as_thread() {
-        update_timer(task, thr, None);
+        // Disarmed timers may leave stale alarm entries behind; do not let
+        // them sample time accounting or disturb a deferred trap span.
+        if thr.has_active_itimers() {
+            update_timer(task, thr, None);
+        }
     }
 }
 
@@ -191,6 +195,19 @@ pub fn set_timer_state(task: &TaskInner, state: TimerState) {
 /// Sets the timer state for the current thread without re-fetching its task data.
 pub(crate) fn set_thread_timer_state(task: &TaskInner, thr: &Thread, state: TimerState) {
     update_timer(task, thr, Some(state));
+}
+
+/// Charges the deferred kernel span and the following user span at trap entry.
+#[inline(always)]
+pub(crate) fn set_thread_timer_state_deferred(task: &TaskInner, thr: &Thread, user_end_ns: usize) {
+    let mut expired = SignalSet::default();
+    thr.account_time_deferred(user_end_ns, &mut expired);
+
+    // Signal delivery can wake tasks; do not hold the time lock across it.
+    super::posix::poll_cpu(thr);
+    if !expired.is_empty() {
+        deliver_timer_signals(task, thr, expired);
+    }
 }
 
 #[inline(always)]
