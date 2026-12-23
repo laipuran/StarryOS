@@ -58,11 +58,9 @@
 
 /* Walk through a dirent block to find a checksum "dirent" at the tail */
 static struct ext4_dir_entry_tail *
-ext4_dir_get_tail(struct ext4_inode_ref *inode_ref,
-		struct ext4_dir_en *de)
+ext4_dir_get_tail_sb(struct ext4_sblock *sb, struct ext4_dir_en *de)
 {
 	struct ext4_dir_entry_tail *t;
-	struct ext4_sblock *sb = &inode_ref->fs->sb;
 
 	t = EXT4_DIRENT_TAIL(de, ext4_sb_get_block_size(sb));
 
@@ -74,6 +72,13 @@ ext4_dir_get_tail(struct ext4_inode_ref *inode_ref,
 		return NULL;
 
 	return t;
+}
+
+static struct ext4_dir_entry_tail *
+ext4_dir_get_tail(struct ext4_inode_ref *inode_ref,
+		struct ext4_dir_en *de)
+{
+	return ext4_dir_get_tail_sb(&inode_ref->fs->sb, de);
 }
 
 #if CONFIG_META_CSUM_ENABLE
@@ -131,24 +136,78 @@ void ext4_dir_init_entry_tail(struct ext4_dir_entry_tail *t)
 	t->reserved_ft = EXT4_DIRENTRY_DIR_CSUM;
 }
 
+void ext4_dir_set_csum_raw(struct ext4_sblock *sb, void *data,
+			   uint32_t ino_index_le, uint32_t ino_gen_le)
+{
+	struct ext4_dir_en *dirent = (struct ext4_dir_en *)data;
+	struct ext4_dir_entry_tail *t;
+	uint32_t csum;
+
+	if (!ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
+		return;
+
+	t = ext4_dir_get_tail_sb(sb, dirent);
+	if (!t) {
+		/* There is no space to hold the checksum */
+		return;
+	}
+
+	ptrdiff_t diff = (char *)t - (char *)data;
+	csum = ext4_crc32c(EXT4_CRC32_INIT, sb->uuid, sizeof(sb->uuid));
+	csum = ext4_crc32c(csum, &ino_index_le, sizeof(ino_index_le));
+	csum = ext4_crc32c(csum, &ino_gen_le, sizeof(ino_gen_le));
+	csum = ext4_crc32c(csum, data, (uint32_t)diff);
+	t->checksum = to_le32(csum);
+}
+
 void ext4_dir_set_csum(struct ext4_inode_ref *inode_ref,
 			   struct ext4_dir_en *dirent)
 {
-	struct ext4_dir_entry_tail *t;
+	uint32_t ino_index_le = to_le32(inode_ref->index);
+	uint32_t ino_gen_le = to_le32(ext4_inode_get_generation(inode_ref->inode));
+
+	ext4_dir_set_csum_raw(&inode_ref->fs->sb, dirent, ino_index_le,
+			      ino_gen_le);
+}
+
+void ext4_dir_set_csum_lazy(struct ext4_inode_ref *inode_ref,
+			    struct ext4_block *block)
+{
+	struct ext4_buf *buf = block->buf;
 	struct ext4_sblock *sb = &inode_ref->fs->sb;
 
-	/* Compute the checksum only if the filesystem supports it */
 	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
-		t = ext4_dir_get_tail(inode_ref, dirent);
-		if (!t) {
-			/* There is no space to hold the checksum */
-			return;
-		}
-
-		ptrdiff_t __unused diff = (char *)t - (char *)dirent;
-		uint32_t csum = ext4_dir_csum(inode_ref, dirent, diff);
-		t->checksum = to_le32(csum);
+		buf->dir_csum_index = to_le32(inode_ref->index);
+		buf->dir_csum_gen =
+			to_le32(ext4_inode_get_generation(inode_ref->inode));
+		buf->dir_csum_pending = 1;
+	} else {
+		buf->dir_csum_pending = 0;
 	}
+
+	ext4_trans_set_block_dirty(buf);
+}
+
+bool ext4_dir_verify_block(struct ext4_inode_ref *inode_ref,
+			   struct ext4_block *block)
+{
+	struct ext4_buf *buf = block->buf;
+
+	if (!ext4_sb_feature_ro_com(&inode_ref->fs->sb,
+				    EXT4_FRO_COM_METADATA_CSUM))
+		return true;
+	if (ext4_bcache_test_flag(buf, BC_CSUM_VALID))
+		return true;
+	/* Dirty cached content is maintained in memory; its checksum is
+	 * (re)computed when the block is written back. */
+	if (ext4_bcache_test_flag(buf, BC_DIRTY))
+		return true;
+
+	if (!ext4_dir_csum_verify(inode_ref, (void *)block->data))
+		return false;
+
+	ext4_bcache_set_flag(buf, BC_CSUM_VALID);
+	return true;
 }
 
 /**@brief Do some checks before returning iterator.
@@ -340,6 +399,64 @@ void ext4_dir_write_entry(struct ext4_sblock *sb, struct ext4_dir_en *en,
 	memcpy(en->name, name, name_len);
 }
 
+/* Scan one linear directory leaf block without modifying it.
+ * Detects an existing entry with the same name and whether the block has
+ * space for an entry of @name_len bytes (with the same rules used by
+ * ext4_dir_try_insert_entry()). */
+static int ext4_dir_scan_block(struct ext4_sblock *sb,
+			       struct ext4_block *block,
+			       const char *name, uint32_t name_len,
+			       bool *found, bool *has_space)
+{
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	uint16_t required_len = sizeof(struct ext4_fake_dir_entry) + name_len;
+	struct ext4_dir_en *start = (void *)block->data;
+	struct ext4_dir_en *stop = (void *)(block->data + block_size);
+
+	if ((required_len % 4) != 0)
+		required_len += 4 - (required_len % 4);
+
+	while (start < stop) {
+		uint32_t inode = ext4_dir_en_get_inode(start);
+		uint16_t rec_len = ext4_dir_en_get_entry_len(start);
+		uint8_t itype = ext4_dir_en_get_inode_type(sb, start);
+
+		if (rec_len == 0)
+			return EINVAL;
+
+		if (inode == 0) {
+			if ((itype != EXT4_DIRENTRY_DIR_CSUM) &&
+			    (rec_len >= required_len))
+				*has_space = true;
+		} else {
+			uint16_t used_len =
+			    ext4_dir_en_get_name_len(sb, start);
+			uint16_t sz;
+			uint16_t free_space;
+
+			if ((used_len == name_len) &&
+			    (memcmp(start->name, name, name_len) == 0)) {
+				*found = true;
+				return EOK;
+			}
+
+			sz = sizeof(struct ext4_fake_dir_entry) + used_len;
+			if ((used_len % 4) != 0)
+				sz += 4 - (used_len % 4);
+
+			if (rec_len >= sz) {
+				free_space = rec_len - sz;
+				if (free_space >= required_len)
+					*has_space = true;
+			}
+		}
+
+		start = (void *)((uint8_t *)start + rec_len);
+	}
+
+	return EOK;
+}
+
 int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 		       uint32_t name_len, struct ext4_inode_ref *child)
 {
@@ -351,19 +468,36 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 	/* Index adding (if allowed) */
 	if ((ext4_sb_feature_com(sb, EXT4_FCOM_DIR_INDEX)) &&
 	    (ext4_inode_has_flag(parent->inode, EXT4_INODE_FLAG_INDEX))) {
-		r = ext4_dir_dx_add_entry(parent, child, name, name_len);
+		struct ext4_dir_search_result existing;
 
-		/* Check if index is not corrupted */
-		if (r != EXT4_ERR_BAD_DX_DIR) {
-			if (r != EOK)
-				return r;
-
-			return EOK;
+		/* Reject duplicate names before touching the htree. */
+		r = ext4_dir_find_entry(&existing, parent, name, name_len);
+		if (r == EOK) {
+			ext4_dir_destroy_result(parent, &existing);
+			return EEXIST;
 		}
+		if (r != ENOENT)
+			return r;
 
-		/* Needed to clear dir index flag if corrupted */
-		ext4_inode_clear_flag(parent->inode, EXT4_INODE_FLAG_INDEX);
-		parent->dirty = true;
+		if ((ext4_sb_feature_com(sb, EXT4_FCOM_DIR_INDEX)) &&
+		    (ext4_inode_has_flag(parent->inode,
+					 EXT4_INODE_FLAG_INDEX))) {
+			r = ext4_dir_dx_add_entry(parent, child, name,
+						  name_len);
+
+			/* Check if index is not corrupted */
+			if (r != EXT4_ERR_BAD_DX_DIR) {
+				if (r != EOK)
+					return r;
+
+				return EOK;
+			}
+
+			/* Needed to clear dir index flag if corrupted */
+			ext4_inode_clear_flag(parent->inode,
+					      EXT4_INODE_FLAG_INDEX);
+			parent->dirty = true;
+		}
 	}
 #endif
 
@@ -374,19 +508,25 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 	uint64_t inode_size = ext4_inode_get_size(sb, parent->inode);
 	uint32_t total_blocks = (uint32_t)(inode_size / block_size);
 
-	/* Find block, where is space for new entry and try to add */
-	bool success = false;
+	bool has_space = false;
+	ext4_fsblk_t space_fblock = 0;
+
+	/* Single pass: reject duplicate names and remember a block with space */
 	for (iblock = 0; iblock < total_blocks; ++iblock) {
+		bool found = false;
+		bool block_has_space = false;
+		struct ext4_block block;
+		int rs;
+
 		r = ext4_fs_get_inode_dblk_idx(parent, iblock, &fblock, false);
 		if (r != EOK)
 			return r;
 
-		struct ext4_block block;
 		r = ext4_trans_block_get(fs->bdev, &block, fblock);
 		if (r != EOK)
 			return r;
 
-		if (!ext4_dir_csum_verify(parent, (void *)block.data)) {
+		if (!ext4_dir_verify_block(parent, &block)) {
 			ext4_dbg(DEBUG_DIR,
 				 DBG_WARN "Leaf block checksum failed."
 				 "Inode: %" PRIu32", "
@@ -395,18 +535,45 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 				 iblock);
 		}
 
-		/* If adding is successful, function can finish */
-		r = ext4_dir_try_insert_entry(sb, parent, &block, child,
-						name, name_len);
-		if (r == EOK)
-			success = true;
+		r = ext4_dir_scan_block(sb, &block, name, name_len,
+					&found, &block_has_space);
+		rs = ext4_block_set(fs->bdev, &block);
+		if (r != EOK)
+			return r;
+		if (rs != EOK)
+			return rs;
+		if (found)
+			return EEXIST;
+		if (block_has_space && !has_space) {
+			has_space = true;
+			space_fblock = fblock;
+		}
+	}
 
-		r = ext4_block_set(fs->bdev, &block);
+	if (has_space) {
+		struct ext4_block block;
+		int rs;
+
+		r = ext4_trans_block_get(fs->bdev, &block, space_fblock);
 		if (r != EOK)
 			return r;
 
-		if (success)
+		if (!ext4_dir_verify_block(parent, &block)) {
+			ext4_dbg(DEBUG_DIR,
+				 DBG_WARN "Leaf block checksum failed."
+				 "Inode: %" PRIu32"\n",
+				 parent->index);
+		}
+
+		r = ext4_dir_try_insert_entry(sb, parent, &block, child,
+					      name, name_len);
+		rs = ext4_block_set(fs->bdev, &block);
+		if (r == EOK && rs == EOK)
 			return EOK;
+		if (r != EOK && r != ENOSPC)
+			return r;
+		if (rs != EOK)
+			return rs;
 	}
 
 	/* No free block found - needed to allocate next data block */
@@ -438,8 +605,7 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 				name_len);
 	}
 
-	ext4_dir_set_csum(parent, (void *)b.data);
-	ext4_trans_set_block_dirty(b.buf);
+	ext4_dir_set_csum_lazy(parent, &b);
 	r = ext4_block_set(fs->bdev, &b);
 
 	return r;
@@ -496,7 +662,7 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 		if (r != EOK)
 			return r;
 
-		if (!ext4_dir_csum_verify(parent, (void *)b.data)) {
+		if (!ext4_dir_verify_block(parent, &b)) {
 			ext4_dbg(DEBUG_DIR,
 				 DBG_WARN "Leaf block checksum failed."
 				 "Inode: %" PRIu32", "
@@ -524,6 +690,52 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 	return ENOENT;
 }
 
+int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
+				struct ext4_dir_search_result *result)
+{
+	struct ext4_sblock *sb = &parent->fs->sb;
+
+	if (!ext4_inode_is_type(sb, parent->inode, EXT4_INODE_MODE_DIRECTORY))
+		return ENOTDIR;
+	if (!result->dentry || !result->block.lb_id)
+		return ENOENT;
+
+	/* Invalidate entry */
+	ext4_dir_en_set_inode(result->dentry, 0);
+
+	/* Store entry position in block */
+	uint32_t pos = (uint8_t *)result->dentry - result->block.data;
+
+	/*
+	 * If entry is not the first in block, it must be merged
+	 * with previous entry
+	 */
+	if (pos != 0) {
+		uint32_t offset = 0;
+
+		/* Start from the first entry in block */
+		struct ext4_dir_en *tmp_de = (void *)result->block.data;
+		uint16_t de_len = ext4_dir_en_get_entry_len(tmp_de);
+
+		/* Find direct predecessor of removed entry */
+		while ((offset + de_len) < pos) {
+			offset += ext4_dir_en_get_entry_len(tmp_de);
+			tmp_de = (void *)(result->block.data + offset);
+			de_len = ext4_dir_en_get_entry_len(tmp_de);
+		}
+
+		ext4_assert(de_len + offset == pos);
+
+		/* Add to removed entry length to predecessor's length */
+		uint16_t del_len;
+		del_len = ext4_dir_en_get_entry_len(result->dentry);
+		ext4_dir_en_set_entry_len(tmp_de, de_len + del_len);
+	}
+
+	ext4_dir_set_csum_lazy(parent, &result->block);
+	return EOK;
+}
+
 int ext4_dir_remove_entry(struct ext4_inode_ref *parent, const char *name,
 			  uint32_t name_len)
 {
@@ -538,41 +750,11 @@ int ext4_dir_remove_entry(struct ext4_inode_ref *parent, const char *name,
 	if (rc != EOK)
 		return rc;
 
-	/* Invalidate entry */
-	ext4_dir_en_set_inode(result.dentry, 0);
-
-	/* Store entry position in block */
-	uint32_t pos = (uint8_t *)result.dentry - result.block.data;
-
-	/*
-	 * If entry is not the first in block, it must be merged
-	 * with previous entry
-	 */
-	if (pos != 0) {
-		uint32_t offset = 0;
-
-		/* Start from the first entry in block */
-		struct ext4_dir_en *tmp_de =(void *)result.block.data;
-		uint16_t de_len = ext4_dir_en_get_entry_len(tmp_de);
-
-		/* Find direct predecessor of removed entry */
-		while ((offset + de_len) < pos) {
-			offset += ext4_dir_en_get_entry_len(tmp_de);
-			tmp_de = (void *)(result.block.data + offset);
-			de_len = ext4_dir_en_get_entry_len(tmp_de);
-		}
-
-		ext4_assert(de_len + offset == pos);
-
-		/* Add to removed entry length to predecessor's length */
-		uint16_t del_len;
-		del_len = ext4_dir_en_get_entry_len(result.dentry);
-		ext4_dir_en_set_entry_len(tmp_de, de_len + del_len);
+	rc = ext4_dir_remove_found_entry(parent, &result);
+	if (rc != EOK) {
+		ext4_dir_destroy_result(parent, &result);
+		return rc;
 	}
-
-	ext4_dir_set_csum(parent,
-			(struct ext4_dir_en *)result.block.data);
-	ext4_trans_set_block_dirty(result.block.buf);
 
 	return ext4_dir_destroy_result(parent, &result);
 }
@@ -608,8 +790,7 @@ int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
 		    (rec_len >= required_len)) {
 			ext4_dir_write_entry(sb, start, rec_len, child, name,
 					     name_len);
-			ext4_dir_set_csum(inode_ref, (void *)dst_blk->data);
-			ext4_trans_set_block_dirty(dst_blk->buf);
+			ext4_dir_set_csum_lazy(inode_ref, dst_blk);
 
 			return EOK;
 		}
@@ -636,9 +817,7 @@ int ext4_dir_try_insert_entry(struct ext4_sblock *sb,
 				ext4_dir_write_entry(sb, new_entry, free_space,
 						     child, name, name_len);
 
-				ext4_dir_set_csum(inode_ref,
-						  (void *)dst_blk->data);
-				ext4_trans_set_block_dirty(dst_blk->buf);
+				ext4_dir_set_csum_lazy(inode_ref, dst_blk);
 				return EOK;
 			}
 		}

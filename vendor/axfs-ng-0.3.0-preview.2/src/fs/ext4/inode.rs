@@ -315,14 +315,10 @@ impl DirNodeOps for Inode {
             }
         };
         let mut fs = self.fs.lock();
-        if fs.lookup(self.ino, name).is_ok() {
-            return Err(VfsError::AlreadyExists);
-        }
-        let ino = fs
+        let (ino, _) = fs
             .create(self.ino, name, inode_type, permission.bits() as _)
             .map_err(into_vfs_err)?;
         self.fs.reset_inode_cache(ino);
-        self.update_ctime_locked(&mut fs, ino)?;
         self.cache.invalidate_metadata();
 
         let reference = Reference::new(
@@ -361,15 +357,9 @@ impl DirNodeOps for Inode {
 
     fn unlink(&self, name: &str) -> VfsResult<()> {
         let mut fs = self.fs.lock();
-        let child_ino = fs
-            .lookup(self.ino, name)
-            .map_err(into_vfs_err)?
-            .entry()
-            .ino();
-        let (nlink, is_dir) = fs
-            .with_inode_ref(child_ino, |inode| Ok((inode.nlink(), inode.is_dir())))
+        let (child_ino, nlink, is_dir) = fs
+            .unlink(self.ino, name)
             .map_err(into_vfs_err)?;
-        fs.unlink(self.ino, name).map_err(into_vfs_err)?;
         self.cache.invalidate_metadata();
         if is_dir || nlink <= 1 {
             self.fs.reset_inode_cache(child_ino);

@@ -128,19 +128,34 @@ void ext4_ialloc_set_bitmap_csum(struct ext4_sblock *sb, struct ext4_bgroup *bg,
 
 }
 
+static inline void
+ext4_ialloc_mark_bitmap_csum_valid(struct ext4_sblock *sb,
+				   struct ext4_buf *buf)
+{
+	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
+		ext4_bcache_set_flag(buf, BC_CSUM_VALID);
+}
+
 #if CONFIG_META_CSUM_ENABLE
 static bool
 ext4_ialloc_verify_bitmap_csum(struct ext4_sblock *sb, struct ext4_bgroup *bg,
-			       void *bitmap __unused)
+			       void *bitmap __unused, struct ext4_buf *buf)
 {
 
-	int desc_size = ext4_sb_get_desc_size(sb);
-	uint32_t csum = ext4_ialloc_bitmap_csum(sb, bitmap);
-	uint16_t lo_csum = to_le16(csum & 0xFFFF),
-		 hi_csum = to_le16(csum >> 16);
+	int desc_size;
+	uint32_t csum;
+	uint16_t lo_csum, hi_csum;
 
 	if (!ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
 		return true;
+
+	if (buf && ext4_bcache_test_flag(buf, BC_CSUM_VALID))
+		return true;
+
+	desc_size = ext4_sb_get_desc_size(sb);
+	csum = ext4_ialloc_bitmap_csum(sb, bitmap);
+	lo_csum = to_le16(csum & 0xFFFF);
+	hi_csum = to_le16(csum >> 16);
 
 	if (bg->inode_bitmap_csum_lo != lo_csum)
 		return false;
@@ -149,6 +164,8 @@ ext4_ialloc_verify_bitmap_csum(struct ext4_sblock *sb, struct ext4_bgroup *bg,
 		if (bg->inode_bitmap_csum_hi != hi_csum)
 			return false;
 
+	if (buf)
+		ext4_bcache_set_flag(buf, BC_CSUM_VALID);
 	return true;
 }
 #else
@@ -178,7 +195,7 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 	if (rc != EOK)
 		return rc;
 
-	if (!ext4_ialloc_verify_bitmap_csum(sb, bg, b.data)) {
+	if (!ext4_ialloc_verify_bitmap_csum(sb, bg, b.data, b.buf)) {
 		ext4_dbg(DEBUG_IALLOC,
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
@@ -190,6 +207,7 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 	ext4_bmap_bit_clr(b.data, index_in_group);
 	ext4_ialloc_set_bitmap_csum(sb, bg, b.data);
 	ext4_trans_set_block_dirty(b.buf);
+	ext4_ialloc_mark_bitmap_csum_valid(sb, b.buf);
 
 	/* Put back the block with bitmap */
 	rc = ext4_block_set(fs->bdev, &b);
@@ -271,7 +289,8 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 				return rc;
 			}
 
-			if (!ext4_ialloc_verify_bitmap_csum(sb, bg, b.data)) {
+			if (!ext4_ialloc_verify_bitmap_csum(sb, bg, b.data,
+							    b.buf)) {
 				ext4_dbg(DEBUG_IALLOC,
 					DBG_WARN "Bitmap checksum failed."
 					"Group: %" PRIu32"\n",
@@ -306,6 +325,7 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 			ext4_ialloc_set_bitmap_csum(sb,bg,
 						    b.data);
 			ext4_trans_set_block_dirty(b.buf);
+			ext4_ialloc_mark_bitmap_csum_valid(sb, b.buf);
 
 			ext4_block_set(fs->bdev, &b);
 			if (rc != EOK) {

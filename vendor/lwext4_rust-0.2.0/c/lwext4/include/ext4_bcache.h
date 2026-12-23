@@ -103,6 +103,11 @@ struct ext4_buf {
 	/**@brief   Bitmask of inode slots whose checksum was verified. */
 	uint32_t inode_csum_valid;
 
+	/**@brief   Deferred directory leaf checksum context. */
+	uint32_t dir_csum_index;
+	uint32_t dir_csum_gen;
+	uint8_t dir_csum_pending;
+
 	/**@brief   Callback routine after a disk-write operation.
 	 * @param   bc block cache descriptor
 	 * @param   buf buffer descriptor

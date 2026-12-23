@@ -8,7 +8,7 @@ pub use dir::{DirEntry, DirLookupResult, DirReader};
 
 use core::marker::PhantomData;
 
-use crate::{SystemHal, ffi::*};
+use crate::{Ext4Result, SystemHal, error::Context, ffi::*};
 
 /// Inode type.
 #[repr(u8)]
@@ -76,6 +76,11 @@ impl<Hal: SystemHal> InodeRef<Hal> {
     pub(crate) fn dec_nlink(&mut self) {
         self.set_nlink(self.nlink() - 1);
         self.mark_dirty();
+    }
+
+    pub(crate) fn free_inode(&mut self) -> Ext4Result<()> {
+        unsafe { ext4_fs_free_inode(self.inner.as_mut()) }.context("ext4_fs_free_inode")?;
+        Ok(())
     }
 
     pub(crate) fn set_nlink(&mut self, nlink: u16) {

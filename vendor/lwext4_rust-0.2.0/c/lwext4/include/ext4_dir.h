@@ -248,6 +248,14 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 int ext4_dir_remove_entry(struct ext4_inode_ref *parent, const char *name,
 			  uint32_t name_len);
 
+/**@brief Remove a directory entry that was already found.
+ * @param parent Directory i-node
+ * @param result Search result returned by ext4_dir_find_entry()
+ * @return Error code
+ */
+int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
+				struct ext4_dir_search_result *result);
+
 /**@brief Try to insert entry to concrete data block.
  * @param sb           Superblock
  * @param inode_ref    Directory i-node
@@ -286,6 +294,15 @@ int ext4_dir_destroy_result(struct ext4_inode_ref *parent,
 
 void ext4_dir_set_csum(struct ext4_inode_ref *inode_ref,
 		       struct ext4_dir_en *dirent);
+
+bool ext4_dir_verify_block(struct ext4_inode_ref *inode_ref,
+			   struct ext4_block *block);
+
+void ext4_dir_set_csum_lazy(struct ext4_inode_ref *inode_ref,
+			    struct ext4_block *block);
+
+void ext4_dir_set_csum_raw(struct ext4_sblock *sb, void *data,
+			   uint32_t ino_index_le, uint32_t ino_gen_le);
 
 
 void ext4_dir_init_entry_tail(struct ext4_dir_entry_tail *t);

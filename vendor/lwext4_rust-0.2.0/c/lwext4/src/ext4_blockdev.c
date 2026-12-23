@@ -41,6 +41,7 @@
 #include <ext4_debug.h>
 
 #include <ext4_blockdev.h>
+#include <ext4_dir.h>
 #include <ext4_fs.h>
 #include <ext4_journal.h>
 
@@ -148,6 +149,18 @@ int ext4_block_flush_buf(struct ext4_blockdev *bdev, struct ext4_buf *buf)
 
 	if (ext4_bcache_test_flag(buf, BC_DIRTY) &&
 	    ext4_bcache_test_flag(buf, BC_UPTODATE)) {
+		if (buf->dir_csum_pending) {
+			struct ext4_fs *fs = bdev->fs;
+
+			if (fs)
+				ext4_dir_set_csum_raw(&fs->sb, buf->data,
+						      buf->dir_csum_index,
+						      buf->dir_csum_gen);
+			buf->dir_csum_pending = 0;
+			if (fs && ext4_sb_feature_ro_com(
+				      &fs->sb, EXT4_FRO_COM_METADATA_CSUM))
+				ext4_bcache_set_flag(buf, BC_CSUM_VALID);
+		}
 		r = ext4_blocks_set_direct(bdev, buf->data, buf->lba, 1);
 		if (r) {
 			if (buf->end_write) {
