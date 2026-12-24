@@ -36,6 +36,25 @@ impl<Hal: SystemHal> InodeRef<Hal> {
         }
     }
 
+    pub(crate) fn find_entry_borrowed(&mut self, name: &str) -> Ext4Result<BorrowedDirLookup> {
+        unsafe {
+            let mut inner = mem::zeroed();
+            ext4_dir_find_entry(
+                &mut inner,
+                self.inner.as_mut(),
+                name.as_ptr() as *const _,
+                name.len() as _,
+            )
+            .context("ext4_dir_find_entry")?;
+
+            Ok(BorrowedDirLookup {
+                inner,
+                sb: &(*self.inner.fs).sb as *const _,
+                bdev: (*self.inner.fs).bdev,
+            })
+        }
+    }
+
     pub fn has_children(self) -> Ext4Result<bool> {
         if self.inode_type() != InodeType::Directory {
             return Ok(false);
@@ -103,6 +122,42 @@ impl<Hal: SystemHal> Drop for DirLookupResult<Hal> {
     fn drop(&mut self) {
         unsafe {
             ext4_dir_destroy_result(self.parent.inner.as_mut(), &mut self.inner);
+        }
+    }
+}
+
+pub(crate) struct BorrowedDirLookup {
+    inner: ext4_dir_search_result,
+    sb: *const ext4_sblock,
+    bdev: *mut ext4_blockdev,
+}
+impl BorrowedDirLookup {
+    pub(crate) fn entry(&mut self) -> DirEntry<'_> {
+        DirEntry {
+            inner: unsafe { &mut *(self.inner.dentry as *mut _) },
+            sb: unsafe { &*self.sb },
+        }
+    }
+
+    pub(crate) fn remove_entry_found<Hal: SystemHal>(
+        &mut self,
+        parent: &mut InodeRef<Hal>,
+        child: &mut InodeRef<Hal>,
+    ) -> Ext4Result<()> {
+        unsafe {
+            ext4_dir_remove_found_entry(parent.inner.as_mut(), &mut self.inner)
+                .context("ext4_dir_remove_found_entry")?;
+        }
+        child.dec_nlink();
+        Ok(())
+    }
+}
+impl Drop for BorrowedDirLookup {
+    fn drop(&mut self) {
+        if self.inner.block.lb_id != 0 {
+            unsafe {
+                ext4_block_set(self.bdev, &mut self.inner.block);
+            }
         }
     }
 }

@@ -105,21 +105,32 @@ static uint32_t ext4_balloc_bitmap_csum(struct ext4_sblock *sb,
 
 void ext4_balloc_set_bitmap_csum(struct ext4_sblock *sb,
 				 struct ext4_bgroup *bg,
-				 void *bitmap __unused)
+				 void *bitmap, struct ext4_buf *buf,
+				 uint32_t bgid)
 {
-	int desc_size = ext4_sb_get_desc_size(sb);
-	uint32_t checksum = ext4_balloc_bitmap_csum(sb, bitmap);
-	uint16_t lo_checksum = to_le16(checksum & 0xFFFF),
-		 hi_checksum = to_le16(checksum >> 16);
-
 	if (!ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
 		return;
 
-	/* See if we need to assign a 32bit checksum */
-	bg->block_bitmap_csum_lo = lo_checksum;
-	if (desc_size == EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE)
-		bg->block_bitmap_csum_hi = hi_checksum;
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	uint32_t desc_size = ext4_sb_get_desc_size(sb);
+	uint32_t dsc_per_block = desc_size ? block_size / desc_size : 0;
 
+	if (!buf || dsc_per_block > 64) {
+		if (buf)
+			buf->bmap_csum_kind = 0;
+		uint32_t checksum = ext4_balloc_bitmap_csum(sb, bitmap);
+		uint16_t lo_checksum = to_le16(checksum & 0xFFFF);
+		uint16_t hi_checksum = to_le16(checksum >> 16);
+		bg->block_bitmap_csum_lo = lo_checksum;
+		if (desc_size == EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE)
+			bg->block_bitmap_csum_hi = hi_checksum;
+		return;
+	}
+
+	/* The checksum is computed when the dirty bitmap is flushed. */
+	buf->bmap_csum_kind = 2;
+	buf->bmap_csum_bg = bgid;
+	ext4_bcache_set_flag(buf, BC_CSUM_VALID);
 }
 
 static inline void ext4_balloc_mark_bitmap_csum_valid(struct ext4_sblock *sb,
@@ -142,7 +153,8 @@ ext4_balloc_verify_bitmap_csum(struct ext4_sblock *sb,
 	if (!ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
 		return true;
 
-	if (buf && ext4_bcache_test_flag(buf, BC_CSUM_VALID))
+	if (buf && (ext4_bcache_test_flag(buf, BC_CSUM_VALID) ||
+		    ext4_bcache_test_flag(buf, BC_DIRTY)))
 		return true;
 
 	desc_size = ext4_sb_get_desc_size(sb);
@@ -203,7 +215,8 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 
 	/* Modify bitmap */
 	ext4_bmap_bit_clr(bitmap_block.data, index_in_group);
-	ext4_balloc_set_bitmap_csum(sb, bg, bitmap_block.data);
+	ext4_balloc_set_bitmap_csum(sb, bg, bitmap_block.data,
+				    bitmap_block.buf, bg_ref.index);
 	ext4_trans_set_block_dirty(bitmap_block.buf);
 	ext4_balloc_mark_bitmap_csum_valid(sb, bitmap_block.buf);
 
@@ -311,7 +324,8 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 
 		/* Modify bitmap */
 		ext4_bmap_bits_free(blk.data, idx_in_bg_first, free_cnt);
-		ext4_balloc_set_bitmap_csum(sb, bg, blk.data);
+		ext4_balloc_set_bitmap_csum(sb, bg, blk.data, blk.buf,
+					    bg_ref.index);
 		ext4_trans_set_block_dirty(blk.buf);
 		ext4_balloc_mark_bitmap_csum_valid(sb, blk.buf);
 
@@ -426,11 +440,19 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 			bg_ref.index);
 	}
 
+	uint32_t blk_in_bg = ext4_blocks_in_group_cnt(sb, bg_id);
+	uint32_t orig_idx_in_bg = idx_in_bg;
+	if (ext4_bmap_is_bit_clr(b.data, idx_in_bg) == false &&
+	    inode_ref->fs->block_alloc_hint_bg == bg_id &&
+	    inode_ref->fs->block_alloc_hint > idx_in_bg &&
+	    inode_ref->fs->block_alloc_hint < blk_in_bg)
+		idx_in_bg = inode_ref->fs->block_alloc_hint;
+
 	/* Check if goal is free */
 	if (ext4_bmap_is_bit_clr(b.data, idx_in_bg)) {
 		ext4_bmap_bit_set(b.data, idx_in_bg);
 		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group,
-					    b.data);
+					    b.data, b.buf, bg_ref.index);
 		ext4_trans_set_block_dirty(b.buf);
 		ext4_balloc_mark_bitmap_csum_valid(sb, b.buf);
 		r = ext4_block_set(inode_ref->fs->bdev, &b);
@@ -443,8 +465,6 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 		goto success;
 	}
 
-	uint32_t blk_in_bg = ext4_blocks_in_group_cnt(sb, bg_id);
-
 	uint32_t end_idx = (idx_in_bg + 63) & ~63;
 	if (end_idx > blk_in_bg)
 		end_idx = blk_in_bg;
@@ -455,7 +475,8 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 		if (ext4_bmap_is_bit_clr(b.data, tmp_idx)) {
 			ext4_bmap_bit_set(b.data, tmp_idx);
 
-			ext4_balloc_set_bitmap_csum(sb, bg, b.data);
+			ext4_balloc_set_bitmap_csum(sb, bg, b.data, b.buf,
+						    bg_ref.index);
 			ext4_trans_set_block_dirty(b.buf);
 			ext4_balloc_mark_bitmap_csum_valid(sb, b.buf);
 			r = ext4_block_set(inode_ref->fs->bdev, &b);
@@ -471,9 +492,13 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 
 	/* Find free bit in bitmap */
 	r = ext4_bmap_bit_find_clr(b.data, idx_in_bg, blk_in_bg, &rel_blk_idx);
+	if (r == ENOSPC && idx_in_bg != orig_idx_in_bg)
+		r = ext4_bmap_bit_find_clr(b.data, orig_idx_in_bg, idx_in_bg,
+					   &rel_blk_idx);
 	if (r == EOK) {
 		ext4_bmap_bit_set(b.data, rel_blk_idx);
-		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group, b.data);
+		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group, b.data,
+					    b.buf, bg_ref.index);
 		ext4_trans_set_block_dirty(b.buf);
 		ext4_balloc_mark_bitmap_csum_valid(sb, b.buf);
 		r = ext4_block_set(inode_ref->fs->bdev, &b);
@@ -544,7 +569,8 @@ goal_failed:
 				&rel_blk_idx);
 		if (r == EOK) {
 			ext4_bmap_bit_set(b.data, rel_blk_idx);
-			ext4_balloc_set_bitmap_csum(sb, bg, b.data);
+			ext4_balloc_set_bitmap_csum(sb, bg, b.data, b.buf,
+						    bgid);
 			ext4_trans_set_block_dirty(b.buf);
 			ext4_balloc_mark_bitmap_csum_valid(sb, b.buf);
 			r = ext4_block_set(inode_ref->fs->bdev, &b);
@@ -579,6 +605,14 @@ goal_failed:
 success:
     /* Empty command - because of syntax */
     ;
+    {
+	uint32_t alloc_bg = ext4_balloc_get_bgid_of_block(sb, alloc);
+	uint32_t alloc_idx = ext4_fs_addr_to_idx_bg(sb, alloc);
+	uint32_t alloc_bg_blocks = ext4_blocks_in_group_cnt(sb, alloc_bg);
+	inode_ref->fs->block_alloc_hint_bg = alloc_bg;
+	inode_ref->fs->block_alloc_hint =
+	    alloc_idx + 1 < alloc_bg_blocks ? alloc_idx + 1 : 0;
+    }
 
 	uint32_t block_size = ext4_sb_get_block_size(sb);
 
@@ -649,7 +683,8 @@ int ext4_balloc_try_alloc_block(struct ext4_inode_ref *inode_ref,
 	/* Allocate block if possible */
 	if (*free) {
 		ext4_bmap_bit_set(b.data, index_in_group);
-		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group, b.data);
+		ext4_balloc_set_bitmap_csum(sb, bg_ref.block_group, b.data,
+					    b.buf, bg_ref.index);
 		ext4_trans_set_block_dirty(b.buf);
 		ext4_balloc_mark_bitmap_csum_valid(sb, b.buf);
 	}
