@@ -19,8 +19,91 @@ pub use self::{
     fs::*, io_mpx::*, ipc::*, mm::*, net::*, resources::*, signal::*, sync::*, sys::*, task::*,
     time::*,
 };
+use crate::task::Thread;
 
-pub fn handle_syscall(uctx: &mut UserContext) {
+#[inline(always)]
+pub fn handle_syscall(uctx: &mut UserContext, thr: &Thread) {
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    {
+        let sysno = match uctx.sysno() {
+            n if n == Sysno::read as usize => Sysno::read,
+            n if n == Sysno::write as usize => Sysno::write,
+            n if n == Sysno::lseek as usize => Sysno::lseek,
+            n if n == Sysno::pread64 as usize => Sysno::pread64,
+            n if n == Sysno::pwrite64 as usize => Sysno::pwrite64,
+            n if n == Sysno::readv as usize => Sysno::readv,
+            n if n == Sysno::writev as usize => Sysno::writev,
+            n if n == Sysno::preadv as usize => Sysno::preadv,
+            n if n == Sysno::pwritev as usize => Sysno::pwritev,
+            n if n == Sysno::preadv2 as usize => Sysno::preadv2,
+            n if n == Sysno::pwritev2 as usize => Sysno::pwritev2,
+            _ => return handle_other_syscall(uctx, thr),
+        };
+        #[cfg(debug_assertions)]
+        trace!("Syscall {sysno:?}");
+        let result = match sysno {
+            Sysno::read => sys_read(thr, uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+            Sysno::write => sys_write(thr, uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+            Sysno::lseek => sys_lseek(thr, uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+            Sysno::pread64 => sys_pread64(
+                thr,
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3() as _,
+            ),
+            Sysno::pwrite64 => sys_pwrite64(
+                thr,
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3() as _,
+            ),
+            Sysno::readv => sys_readv(thr, uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+            Sysno::writev => sys_writev(thr, uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+            Sysno::preadv => sys_preadv(
+                thr,
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3() as _,
+            ),
+            Sysno::pwritev => sys_pwritev(
+                thr,
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3() as _,
+            ),
+            Sysno::preadv2 => sys_preadv2(
+                thr,
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3() as _,
+                uctx.arg4() as _,
+            ),
+            Sysno::pwritev2 => sys_pwritev2(
+                thr,
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3() as _,
+                uctx.arg4() as _,
+            ),
+            _ => unreachable!(),
+        };
+        #[cfg(debug_assertions)]
+        debug!("Syscall {sysno} return {result:?}");
+        uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
+    }
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+    handle_other_syscall(uctx, thr);
+}
+
+#[inline(never)]
+fn handle_other_syscall(uctx: &mut UserContext, thr: &Thread) {
+    crate::file::clear_current_fd_cache();
     #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
     match uctx.sysno() {
         143 => {
@@ -57,6 +140,7 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         return;
     };
 
+    #[cfg(debug_assertions)]
     trace!("Syscall {sysno:?}");
 
     let result = match sysno {
@@ -174,11 +258,11 @@ pub fn handle_syscall(uctx: &mut UserContext) {
         Sysno::flock => sys_flock(uctx.arg0() as _, uctx.arg1() as _),
 
         // io
-        Sysno::read => sys_read(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
-        Sysno::readv => sys_readv(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
-        Sysno::write => sys_write(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
-        Sysno::writev => sys_writev(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
-        Sysno::lseek => sys_lseek(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::read => sys_read(thr, uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::readv => sys_readv(thr, uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::write => sys_write(thr, uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::writev => sys_writev(thr, uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
+        Sysno::lseek => sys_lseek(thr, uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         Sysno::truncate => sys_truncate(uctx.arg0().into(), uctx.arg1() as _),
         Sysno::ftruncate => sys_ftruncate(uctx.arg0() as _, uctx.arg1() as _),
         Sysno::fallocate => sys_fallocate(
@@ -196,30 +280,35 @@ pub fn handle_syscall(uctx: &mut UserContext) {
             uctx.arg3() as _,
         ),
         Sysno::pread64 => sys_pread64(
+            thr,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
         Sysno::pwrite64 => sys_pwrite64(
+            thr,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
         Sysno::preadv => sys_preadv(
+            thr,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
         Sysno::pwritev => sys_pwritev(
+            thr,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
         Sysno::preadv2 => sys_preadv2(
+            thr,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
@@ -227,6 +316,7 @@ pub fn handle_syscall(uctx: &mut UserContext) {
             uctx.arg4() as _,
         ),
         Sysno::pwritev2 => sys_pwritev2(
+            thr,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
@@ -778,6 +868,7 @@ pub fn handle_syscall(uctx: &mut UserContext) {
             Err(AxError::Unsupported)
         }
     };
+    #[cfg(debug_assertions)]
     debug!("Syscall {sysno} return {result:?}");
 
     let restart_wait = matches!(sysno, Sysno::wait4 | Sysno::waitid)

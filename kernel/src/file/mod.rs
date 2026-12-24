@@ -32,7 +32,7 @@ pub use self::{
     pidfd::PidFd,
     pipe::Pipe,
 };
-use crate::task::{AX_FILE_LIMIT, AsThread};
+use crate::task::{AX_FILE_LIMIT, AsThread, Thread};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Kstat {
@@ -193,10 +193,20 @@ impl_downcast!(sync FileLike);
 #[derive(Clone)]
 pub struct FileDescriptor {
     pub inner: Arc<dyn FileLike>,
+    regular: Option<Arc<File>>,
     pub cloexec: bool,
 }
 
 impl FileDescriptor {
+    fn new(inner: Arc<dyn FileLike>, cloexec: bool) -> Self {
+        let regular = inner.clone().downcast_arc::<File>().ok();
+        Self {
+            inner,
+            regular,
+            cloexec,
+        }
+    }
+
     pub(crate) fn close(self) {
         locks::release_on_close(
             self.inner.as_ref(),
@@ -211,12 +221,91 @@ pub(crate) fn current_fd_table() -> Arc<FdTable> {
     current().as_thread().fd_table()
 }
 
+/// A resolved descriptor, retaining the concrete regular-file handle when
+/// possible so hot I/O syscalls can bypass object and buffer trait dispatch.
+pub enum FdObject {
+    File(Arc<File>),
+    Other(Arc<dyn FileLike>),
+}
+
+/// Borrowed descriptor resolved for the duration of one syscall.
+pub enum FdObjectRef<'a> {
+    File(&'a File),
+    Other(&'a dyn FileLike),
+}
+
+/// Clears the current task's owner-only fd lookup cache.
+#[inline(always)]
+pub(crate) fn clear_current_fd_cache() {
+    current().as_thread().clear_fd_cache();
+}
+
+#[inline(always)]
+fn call_fd_object<R>(
+    desc: &FileDescriptor,
+    f: impl FnOnce(FdObjectRef<'_>) -> AxResult<R>,
+) -> AxResult<R> {
+    match &desc.regular {
+        Some(file) => f(FdObjectRef::File(file)),
+        None => f(FdObjectRef::Other(desc.inner.as_ref())),
+    }
+}
+
+/// Borrow an fd for one syscall, using the owner-only cache when the table is
+/// private to the current task.
+#[inline(always)]
+pub fn with_fd_object<R>(
+    thread: &Thread,
+    fd: c_int,
+    f: impl FnOnce(FdObjectRef<'_>) -> AxResult<R>,
+) -> AxResult<R> {
+    if let Some(ptr) = thread.cached_fd(fd) {
+        // SAFETY: the unshared table cannot be mutated between owner
+        // syscalls; the cache is cleared before any fd-mutating syscall.
+        return call_fd_object(unsafe { &*ptr }, f);
+    }
+    if !thread.files_are_shared()
+        && let Some(table) = thread.current_fd_table_ptr()
+    {
+        let guard = table.read();
+        let Some(desc) = guard.get(fd as usize) else {
+            return Err(AxError::BadFileDescriptor);
+        };
+        let ptr = desc as *const FileDescriptor;
+        drop(guard);
+        thread.set_cached_fd(fd, ptr);
+        // SAFETY: same owner-only table lifetime invariant as above.
+        return call_fd_object(unsafe { &*ptr }, f);
+    }
+    match get_fd_object(fd)? {
+        FdObject::File(file) => f(FdObjectRef::File(&file)),
+        FdObject::Other(file) => f(FdObjectRef::Other(file.as_ref())),
+    }
+}
+
 /// Get a file-like object by `fd`.
 pub fn get_file_like(fd: c_int) -> AxResult<Arc<dyn FileLike>> {
-    current_fd_table()
-        .read()
-        .get(fd as usize)
-        .map(|fd| fd.inner.clone())
+    current()
+        .as_thread()
+        .with_current_fd_table(|table| table.read().get(fd as usize).map(|fd| fd.inner.clone()))
+        .flatten()
+        .ok_or(AxError::BadFileDescriptor)
+}
+
+/// Get an fd as a concrete regular-file handle when it is one.
+#[inline(always)]
+pub fn get_fd_object(fd: c_int) -> AxResult<FdObject> {
+    current()
+        .as_thread()
+        .with_current_fd_table(|table| {
+            let guard = table.read();
+            let desc = guard.get(fd as usize)?;
+            Some(match &desc.regular {
+                Some(file) => FdObject::File(file.clone()),
+                None => FdObject::Other(desc.inner.clone()),
+            })
+        })
+        .flatten()
         .ok_or(AxError::BadFileDescriptor)
 }
 
@@ -230,7 +319,7 @@ pub fn add_file_like(f: Arc<dyn FileLike>, cloexec: bool) -> AxResult<c_int> {
     if table.count() as u64 >= max_nofile {
         return Err(AxError::TooManyOpenFiles);
     }
-    let fd = FileDescriptor { inner: f, cloexec };
+    let fd = FileDescriptor::new(f, cloexec);
     Ok(table.add(fd).map_err(|_| AxError::TooManyOpenFiles)? as c_int)
 }
 
@@ -257,22 +346,13 @@ pub fn add_stdio(fd_table: &mut FlattenObjects<FileDescriptor, AX_FILE_LIMIT>) -
     let tty_in = open(OpenOptions::new().read(true).write(false))?;
     let tty_out = open(OpenOptions::new().read(false).write(true))?;
     fd_table
-        .add(FileDescriptor {
-            inner: tty_in,
-            cloexec: false,
-        })
+        .add(FileDescriptor::new(tty_in, false))
         .map_err(|_| AxError::TooManyOpenFiles)?;
     fd_table
-        .add(FileDescriptor {
-            inner: tty_out.clone(),
-            cloexec: false,
-        })
+        .add(FileDescriptor::new(tty_out.clone(), false))
         .map_err(|_| AxError::TooManyOpenFiles)?;
     fd_table
-        .add(FileDescriptor {
-            inner: tty_out,
-            cloexec: false,
-        })
+        .add(FileDescriptor::new(tty_out, false))
         .map_err(|_| AxError::TooManyOpenFiles)?;
 
     Ok(())

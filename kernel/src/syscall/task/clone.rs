@@ -282,7 +282,12 @@ impl CloneArgs {
         } else {
             Arc::new(RwLock::new(files.read().clone()))
         };
+        let shared_files = flags.contains(CloneFlags::FILES);
         let thr = Thread::new(tid, new_proc_data.clone(), files);
+        if shared_files {
+            parent_thread.mark_files_shared();
+            thr.mark_files_shared();
+        }
         if flags.contains(CloneFlags::THREAD) {
             // Thread destruction releases non-leader TIDs, including on errors below.
             tid_guard.disarm();

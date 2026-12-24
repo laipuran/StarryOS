@@ -1,8 +1,8 @@
 //! A blocking mutex implementation.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use axtask::{current, future::block_on, yield_now};
+use axtask::{future::block_on, yield_now};
 use event_listener::{Event, listener};
 
 /// A [`lock_api::RawMutex`] implementation.
@@ -11,9 +11,12 @@ use event_listener::{Event, listener};
 /// wait queue. Unlocking notifies one waiter if there are any.
 pub struct RawMutex {
     event: Event,
-    owner_id: AtomicU64,
-    waiters: AtomicUsize,
+    /// Bit 0 is the locked flag; the remaining bits count registered waiters.
+    state: AtomicUsize,
 }
+
+const LOCKED: usize = 1;
+const WAITER: usize = 2;
 
 impl RawMutex {
     /// Creates a [`RawMutex`].
@@ -21,9 +24,56 @@ impl RawMutex {
     pub const fn new() -> Self {
         Self {
             event: Event::new(),
-            owner_id: AtomicU64::new(0),
-            waiters: AtomicUsize::new(0),
+            state: AtomicUsize::new(0),
         }
+    }
+
+    #[inline(never)]
+    fn lock_slow(&self) {
+        let mut spin = Spin(0);
+
+        loop {
+            let state = self.state.load(Ordering::Relaxed);
+            if state & LOCKED == 0 {
+                if self
+                    .state
+                    .compare_exchange_weak(
+                        state,
+                        state | LOCKED,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    return;
+                }
+                continue;
+            }
+
+            if spin.spin() {
+                continue;
+            }
+
+            // Publish the listener before incrementing the waiter count. The
+            // single atomic modification order of `state` serializes waiter
+            // registration with both fast and slow unlocks, so a waiter
+            // either sees the released lock or is counted before unlock
+            // decides whether to notify.
+            {
+                listener!(self.event => listener);
+                let prev = self.state.fetch_add(WAITER, Ordering::SeqCst);
+                if prev & LOCKED != 0 {
+                    block_on(listener);
+                }
+                self.state.fetch_sub(WAITER, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_waiter(&self) {
+        self.event.notify(1);
     }
 }
 
@@ -66,77 +116,31 @@ unsafe impl lock_api::RawMutex for RawMutex {
 
     #[inline(always)]
     fn lock(&self) {
-        let current_id = current().id().as_u64();
-        let mut spin = Spin(0);
-        let mut owner_id = self.owner_id.load(Ordering::Relaxed);
-
-        loop {
-            assert_ne!(
-                owner_id,
-                current_id,
-                "{} tried to acquire mutex it already owns.",
-                current().id_name()
-            );
-
-            if owner_id == 0 {
-                match self.owner_id.compare_exchange_weak(
-                    owner_id,
-                    current_id,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(x) => owner_id = x,
-                }
-                continue;
-            }
-
-            if spin.spin() {
-                owner_id = self.owner_id.load(Ordering::Relaxed);
-                continue;
-            }
-
-            // Publish the waiter before rechecking ownership. The SeqCst
-            // operations pair with unlock so both sides cannot miss each other.
-            {
-                listener!(self.event => listener);
-                self.waiters.fetch_add(1, Ordering::SeqCst);
-                if self.owner_id.load(Ordering::SeqCst) != 0 {
-                    block_on(listener);
-                }
-                self.waiters.fetch_sub(1, Ordering::SeqCst);
-            }
-            owner_id = self.owner_id.load(Ordering::Acquire);
+        // One AMO handles the uncontended path without an LR/SC loop. OR-ing
+        // an already-set lock bit leaves the waiter count unchanged.
+        let prev = self.state.fetch_or(LOCKED, Ordering::Acquire);
+        if prev & LOCKED != 0 {
+            self.lock_slow();
         }
     }
 
     #[inline(always)]
     fn try_lock(&self) -> bool {
-        let current_id = current().id().as_u64();
-        // The reason for using a strong compare_exchange is explained here:
-        // https://github.com/Amanieu/parking_lot/pull/207#issuecomment-575869107
-        self.owner_id
-            .compare_exchange(0, current_id, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
+        self.state.fetch_or(LOCKED, Ordering::Acquire) & LOCKED == 0
     }
 
     #[inline(always)]
     unsafe fn unlock(&self) {
-        let owner_id = self.owner_id.swap(0, Ordering::SeqCst);
-        assert_eq!(
-            owner_id,
-            current().id().as_u64(),
-            "{} tried to release mutex it doesn't own",
-            current().id_name()
-        );
-        if self.waiters.load(Ordering::SeqCst) != 0 {
-            self.event.notify(1);
+        let prev = self.state.fetch_and(!LOCKED, Ordering::SeqCst);
+        debug_assert!(prev & LOCKED != 0, "released an unlocked mutex");
+        if prev & !LOCKED != 0 {
+            self.notify_waiter();
         }
     }
 
     #[inline(always)]
     fn is_locked(&self) -> bool {
-        self.owner_id.load(Ordering::Relaxed) != 0
+        self.state.load(Ordering::Relaxed) & LOCKED != 0
     }
 }
 

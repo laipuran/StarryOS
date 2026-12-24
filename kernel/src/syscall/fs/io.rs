@@ -19,8 +19,9 @@ use starry_vm::{VmMutPtr, VmPtr};
 use syscalls::Sysno;
 
 use crate::{
-    file::{Directory, File, FileLike, Pipe, get_file_like},
+    file::{Directory, FdObjectRef, File, FileLike, Pipe, get_file_like, with_fd_object},
     mm::{IoVec, IoVectorBuf, PwritevIoVectorBuf, UserConstPtr, VmBytes, VmBytesMut},
+    task::Thread,
 };
 
 struct DummyFd {
@@ -53,13 +54,19 @@ impl Pollable for DummyFd {
     fn register(&self, _context: &mut Context<'_>, _events: IoEvents) {}
 }
 
-fn get_positional_file(fd: c_int) -> AxResult<Arc<File>> {
-    get_file_like(fd)?.downcast_arc().map_err(|any| {
-        if any.is::<Directory>() {
+#[inline(always)]
+fn with_positional_file<R>(
+    thr: &Thread,
+    fd: c_int,
+    f: impl FnOnce(&File) -> AxResult<R>,
+) -> AxResult<R> {
+    with_fd_object(thr, fd, |obj| match obj {
+        FdObjectRef::File(file) => f(file),
+        FdObjectRef::Other(any) => Err(if any.is::<Directory>() {
             AxError::IsADirectory
         } else {
             AxError::from(LinuxError::ESPIPE)
-        }
+        }),
     })
 }
 
@@ -87,6 +94,7 @@ pub fn sys_dummy_fd(sysno: Sysno) -> AxResult<isize> {
 }
 
 pub fn sys_inotify_init1(flags: u32) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_inotify_init1 <= flags: {flags:#x}");
     if flags & !(IN_CLOEXEC | IN_NONBLOCK) != 0 {
         return Err(AxError::InvalidInput);
@@ -99,6 +107,7 @@ pub fn sys_inotify_init1(flags: u32) -> AxResult<isize> {
 }
 
 pub fn sys_fanotify_init(flags: u32, event_f_flags: u32) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_fanotify_init <= flags: {flags:#x}, event_f_flags: {event_f_flags:#x}");
 
     const FAN_CLOEXEC: u32 = 0x0000_0001;
@@ -179,34 +188,75 @@ pub fn sys_fanotify_init(flags: u32, event_f_flags: u32) -> AxResult<isize> {
 /// Read data from the file indicated by `fd`.
 ///
 /// Return the read size if success.
-pub fn sys_read(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
+#[inline(always)]
+pub fn sys_read(thr: &Thread, fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_read <= fd: {fd}, buf: {buf:p}, len: {len}");
-    Ok(get_file_like(fd)?.read(&mut VmBytesMut::new(buf, len))? as _)
+    with_fd_object(
+        thr,
+        fd,
+        #[inline(always)]
+        |obj| {
+            let n = match obj {
+                FdObjectRef::File(file) => file.read_vm(VmBytesMut::new(buf, len))?,
+                FdObjectRef::Other(file) => file.read(&mut VmBytesMut::new(buf, len))?,
+            };
+            Ok(n as _)
+        },
+    )
 }
 
-pub fn sys_readv(fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
+#[inline(always)]
+pub fn sys_readv(thr: &Thread, fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_readv <= fd: {fd}, iovcnt: {iovcnt}");
-    let f = get_file_like(fd)?;
-    f.read(&mut IoVectorBuf::new(iov, iovcnt)?.into_io())
-        .map(|n| n as _)
+    let mut dst = IoVectorBuf::new(iov, iovcnt)?.into_io();
+    with_fd_object(thr, fd, |obj| match obj {
+        FdObjectRef::File(file) => file.read_typed(&mut dst).map(|n| n as _),
+        FdObjectRef::Other(file) => file.read(&mut dst).map(|n| n as _),
+    })
 }
 
 /// Write data to the file indicated by `fd`.
 ///
 /// Return the written size if success.
-pub fn sys_write(fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
+#[inline(always)]
+pub fn sys_write(thr: &Thread, fd: i32, buf: *mut u8, len: usize) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_write <= fd: {fd}, buf: {buf:p}, len: {len}");
-    Ok(get_file_like(fd)?.write(&mut VmBytes::new(buf, len))? as _)
+    with_fd_object(
+        thr,
+        fd,
+        #[inline(always)]
+        |obj| {
+            let n = match obj {
+                FdObjectRef::File(file) => file.write_vm(VmBytes::new(buf, len))?,
+                FdObjectRef::Other(file) => file.write(&mut VmBytes::new(buf, len))?,
+            };
+            Ok(n as _)
+        },
+    )
 }
 
-pub fn sys_writev(fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
+#[inline(always)]
+pub fn sys_writev(thr: &Thread, fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_writev <= fd: {fd}, iovcnt: {iovcnt}");
-    let f = get_file_like(fd)?;
-    f.write(&mut IoVectorBuf::new(iov, iovcnt)?.into_io())
-        .map(|n| n as _)
+    let mut src = IoVectorBuf::new(iov, iovcnt)?.into_io();
+    with_fd_object(thr, fd, |obj| match obj {
+        FdObjectRef::File(file) => file.write_typed(&mut src).map(|n| n as _),
+        FdObjectRef::Other(file) => file.write(&mut src).map(|n| n as _),
+    })
 }
 
-pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> AxResult<isize> {
+#[inline(always)]
+pub fn sys_lseek(
+    thr: &Thread,
+    fd: c_int,
+    offset: __kernel_off_t,
+    whence: c_int,
+) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_lseek <= {fd} {offset} {whence}");
     let pos = match whence {
         0 => SeekFrom::Start(offset as _),
@@ -214,12 +264,19 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> AxResult<i
         2 => SeekFrom::End(offset as _),
         _ => return Err(AxError::InvalidInput),
     };
-    let off = File::from_fd(fd)?.seek(pos)?;
-    Ok(off as _)
+    with_fd_object(thr, fd, |obj| match obj {
+        FdObjectRef::File(file) => Ok(file.seek(pos)? as _),
+        FdObjectRef::Other(any) => Err(if any.is::<Directory>() {
+            AxError::IsADirectory
+        } else {
+            AxError::BrokenPipe
+        }),
+    })
 }
 
 pub fn sys_truncate(path: UserConstPtr<c_char>, length: __kernel_off_t) -> AxResult<isize> {
     let path = path.get_as_str()?;
+    #[cfg(debug_assertions)]
     debug!("sys_truncate <= {path:?} {length}");
     if length < 0 {
         return Err(AxError::InvalidInput);
@@ -234,6 +291,7 @@ pub fn sys_truncate(path: UserConstPtr<c_char>, length: __kernel_off_t) -> AxRes
 }
 
 pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_ftruncate <= {fd} {length}");
     if length < 0 {
         return Err(AxError::InvalidInput);
@@ -264,6 +322,7 @@ pub fn sys_fallocate(
     offset: __kernel_off_t,
     len: __kernel_off_t,
 ) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_fallocate <= fd: {fd}, mode: {mode}, offset: {offset}, len: {len}");
     let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
     let punch = mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE);
@@ -294,6 +353,7 @@ pub fn sys_fallocate(
 }
 
 pub fn sys_fsync(fd: c_int) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_fsync <= {fd}");
     let f = File::from_fd(fd)?;
     f.inner().sync(false)?;
@@ -301,6 +361,7 @@ pub fn sys_fsync(fd: c_int) -> AxResult<isize> {
 }
 
 pub fn sys_fdatasync(fd: c_int) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_fdatasync <= {fd}");
     let f = File::from_fd(fd)?;
     f.inner().sync(true)?;
@@ -313,7 +374,9 @@ pub fn sys_fadvise64(
     len: __kernel_off_t,
     advice: u32,
 ) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_fadvise64 <= fd: {fd}, offset: {offset}, len: {len}, advice: {advice}");
+    let _ = (offset, len);
     if Pipe::from_fd(fd).is_ok() {
         return Err(AxError::BrokenPipe);
     }
@@ -323,16 +386,26 @@ pub fn sys_fadvise64(
     Ok(0)
 }
 
-pub fn sys_pread64(fd: c_int, buf: *mut u8, len: usize, offset: __kernel_off_t) -> AxResult<isize> {
-    let f = get_positional_file(fd)?;
-    if offset < 0 {
-        return Err(AxError::InvalidInput);
-    }
-    let read = f.inner().read_at(VmBytesMut::new(buf, len), offset as _)?;
-    Ok(read as _)
+#[inline(always)]
+pub fn sys_pread64(
+    thr: &Thread,
+    fd: c_int,
+    buf: *mut u8,
+    len: usize,
+    offset: __kernel_off_t,
+) -> AxResult<isize> {
+    with_positional_file(thr, fd, |f| {
+        if offset < 0 {
+            return Err(AxError::InvalidInput);
+        }
+        let read = f.inner().read_at(VmBytesMut::new(buf, len), offset as _)?;
+        Ok(read as _)
+    })
 }
 
+#[inline(always)]
 pub fn sys_pwrite64(
+    thr: &Thread,
     fd: c_int,
     buf: *const u8,
     len: usize,
@@ -341,61 +414,72 @@ pub fn sys_pwrite64(
     if len == 0 {
         return Ok(0);
     }
-    let f = get_positional_file(fd)?;
-    if offset < 0 {
-        return Err(AxError::InvalidInput);
-    }
-    let write = f.inner().write_at(VmBytes::new(buf, len), offset as _)?;
-    Ok(write as _)
+    with_positional_file(thr, fd, |f| {
+        if offset < 0 {
+            return Err(AxError::InvalidInput);
+        }
+        let write = f.inner().write_at(VmBytes::new(buf, len), offset as _)?;
+        Ok(write as _)
+    })
 }
 
 pub fn sys_preadv(
+    thr: &Thread,
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
     offset: __kernel_off_t,
 ) -> AxResult<isize> {
-    sys_preadv2(fd, iov, iovcnt, offset, 0)
+    sys_preadv2(thr, fd, iov, iovcnt, offset, 0)
 }
 
 pub fn sys_pwritev(
+    thr: &Thread,
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
     offset: __kernel_off_t,
 ) -> AxResult<isize> {
-    sys_pwritev2(fd, iov, iovcnt, offset, 0)
+    sys_pwritev2(thr, fd, iov, iovcnt, offset, 0)
 }
 
+#[inline(always)]
 pub fn sys_preadv2(
+    thr: &Thread,
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
     offset: __kernel_off_t,
     _flags: u32,
 ) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_preadv2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {_flags}");
-    let f = get_positional_file(fd)?;
-    f.inner()
-        .read_at(IoVectorBuf::new(iov, iovcnt)?.into_io(), offset as _)
-        .map(|n| n as _)
+    with_positional_file(thr, fd, |f| {
+        f.inner()
+            .read_at(IoVectorBuf::new(iov, iovcnt)?.into_io(), offset as _)
+            .map(|n| n as _)
+    })
 }
 
+#[inline(always)]
 pub fn sys_pwritev2(
+    thr: &Thread,
     fd: c_int,
     iov: *const IoVec,
     iovcnt: usize,
     offset: __kernel_off_t,
     _flags: u32,
 ) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_pwritev2 <= fd: {fd}, iovcnt: {iovcnt}, offset: {offset}, flags: {_flags}");
-    let f = get_positional_file(fd)?;
-    if offset < 0 {
-        return Err(AxError::InvalidInput);
-    }
-    f.inner()
-        .write_at_prefix(PwritevIoVectorBuf::new(iov, iovcnt)?.into_io(), offset as _)
-        .map(|n| n as _)
+    with_positional_file(thr, fd, |f| {
+        if offset < 0 {
+            return Err(AxError::InvalidInput);
+        }
+        f.inner()
+            .write_at_prefix(PwritevIoVectorBuf::new(iov, iovcnt)?.into_io(), offset as _)
+            .map(|n| n as _)
+    })
 }
 
 enum SendFile {
@@ -469,6 +553,7 @@ fn do_send(mut src: SendFile, mut dst: SendFile, len: usize) -> AxResult<usize> 
 }
 
 pub fn sys_sendfile(out_fd: c_int, in_fd: c_int, offset: *mut u64, len: usize) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!(
         "sys_sendfile <= out_fd: {}, in_fd: {}, offset: {}, len: {}",
         out_fd,
@@ -499,6 +584,7 @@ pub fn sys_copy_file_range(
     len: usize,
     _flags: u32,
 ) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!(
         "sys_copy_file_range <= fd_in: {}, off_in: {}, fd_out: {}, off_out: {}, len: {}, flags: {}",
         fd_in,
@@ -536,6 +622,7 @@ pub fn sys_splice(
     len: usize,
     _flags: u32,
 ) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!(
         "sys_splice <= fd_in: {}, off_in: {}, fd_out: {}, off_out: {}, len: {}, flags: {}",
         fd_in,

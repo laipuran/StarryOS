@@ -10,7 +10,7 @@ mod timer;
 mod user;
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use axpoll::PollSet;
 use axsync::{Mutex, spin::SpinNoIrq};
@@ -25,7 +25,10 @@ use starry_signal::{
 };
 
 pub use self::{futex::*, ops::*, resources::*, signal::*, stat::*, timer::*, user::*};
-use crate::{file::FdTable, mm::AddrSpace};
+use crate::{
+    file::{FdTable, FileDescriptor},
+    mm::AddrSpace,
+};
 
 /// The inner data of a thread.
 pub struct Thread {
@@ -35,6 +38,15 @@ pub struct Thread {
 
     /// The descriptor table is shared according to CLONE_FILES, not thread group.
     files: RwLock<Option<Arc<FdTable>>>,
+    /// Fast owner-side pointer to the table currently held in `files`.
+    /// Only the owning task's syscalls use it; cross-task access keeps the
+    /// `files` lock, and the owner updates it before/after changing `files`.
+    fast_files: AtomicPtr<FdTable>,
+    /// Set once the fd table is shared with another task via CLONE_FILES.
+    files_shared: AtomicBool,
+    /// Owner-only last fd lookup cache (valid only while `files_shared` is false).
+    fd_cache_fd: AtomicI32,
+    fd_cache_ptr: AtomicPtr<FileDescriptor>,
 
     /// The clear thread tid field
     ///
@@ -56,16 +68,15 @@ pub struct Thread {
     /// Time accounting and timers, also read from other tasks through procfs.
     /// IRQ masking protects local accounting. Timer renewal also needs a
     /// preemption guard because it can wake the alarm worker.
-    time: kspin::BaseSpinLock<kernel_guard::IrqSave, TimeManager>,
+    time: TimeManager,
 
     /// The OOM score adjustment value.
     oom_score_adj: AtomicI32,
 
     /// Ready to exit
     pub exit: Arc<AtomicBool>,
-
-    /// Indicates whether the thread is currently accessing user memory.
-    accessing_user_memory: AtomicBool,
+    /// Owner-local mirror of `exit` to avoid chasing the Arc in the hot loop.
+    exit_local: AtomicBool,
 
     /// Self exit event
     pub exit_event: Arc<PollSet>,
@@ -74,18 +85,23 @@ pub struct Thread {
 impl Thread {
     /// Create a new [`Thread`].
     pub(crate) fn new(tid: u32, proc_data: Arc<ProcessData>, files: Arc<FdTable>) -> Box<Self> {
+        let fast_files = Arc::as_ptr(&files) as *mut FdTable;
         Box::new(Thread {
             tid,
             signal: ThreadSignalManager::new(tid, proc_data.signal.clone()),
             proc_data,
             files: RwLock::new(Some(files)),
+            fast_files: AtomicPtr::new(fast_files),
+            files_shared: AtomicBool::new(false),
+            fd_cache_fd: AtomicI32::new(i32::MIN),
+            fd_cache_ptr: AtomicPtr::new(core::ptr::null_mut()),
             clear_child_tid: AtomicUsize::new(0),
             robust_list_head: AtomicUsize::new(0),
             pdeath_signal: AtomicU32::new(0),
-            time: kspin::BaseSpinLock::new(TimeManager::new()),
+            time: TimeManager::new(),
             exit: Arc::new(AtomicBool::new(false)),
+            exit_local: AtomicBool::new(false),
             oom_score_adj: AtomicI32::new(200),
-            accessing_user_memory: AtomicBool::new(false),
             exit_event: Arc::default(),
         })
     }
@@ -109,8 +125,75 @@ impl Thread {
         Some(access(files.as_ref()))
     }
 
+    /// Expose the owner-side fd table pointer when attached.
+    #[inline(always)]
+    pub(crate) fn current_fd_table_ptr(&self) -> Option<&FdTable> {
+        let ptr = self.fast_files.load(Ordering::Relaxed);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `files` keeps the allocation alive while attached.
+            Some(unsafe { &*ptr })
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn files_are_shared(&self) -> bool {
+        self.files_shared.load(Ordering::Relaxed)
+    }
+
+    /// Disable the owner-only fd cache once the table becomes shared.
+    pub(crate) fn mark_files_shared(&self) {
+        self.files_shared.store(true, Ordering::Relaxed);
+        self.clear_fd_cache();
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_fd_cache(&self) {
+        self.fd_cache_fd.store(i32::MIN, Ordering::Relaxed);
+        self.fd_cache_ptr
+            .store(core::ptr::null_mut(), Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) fn cached_fd(&self, fd: core::ffi::c_int) -> Option<*const FileDescriptor> {
+        if self.fd_cache_fd.load(Ordering::Relaxed) == fd {
+            let ptr = self.fd_cache_ptr.load(Ordering::Relaxed);
+            if !ptr.is_null() {
+                return Some(ptr);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_cached_fd(&self, fd: core::ffi::c_int, ptr: *const FileDescriptor) {
+        self.fd_cache_fd.store(fd, Ordering::Relaxed);
+        self.fd_cache_ptr.store(ptr as *mut _, Ordering::Relaxed);
+    }
+
+    /// Borrow the current task's table without taking `files`' lock.
+    ///
+    /// The fast pointer is only used by the owner task's syscalls. Its
+    /// allocation stays alive in `files` while the owner runs, and only the
+    /// owner can replace/detach `files`.
+    #[inline(always)]
+    pub(crate) fn with_current_fd_table<T>(&self, access: impl FnOnce(&FdTable) -> T) -> Option<T> {
+        let ptr = self.fast_files.load(Ordering::Relaxed);
+        if ptr.is_null() {
+            self.with_fd_table(access)
+        } else {
+            // SAFETY: non-null implies the owner task's `files` still retains
+            // the table; this path only runs in the owner's syscall context.
+            Some(access(unsafe { &*ptr }))
+        }
+    }
+
     /// Detach this task's file table before its exit becomes observable.
     pub(crate) fn take_fd_table(&self) -> Option<Arc<FdTable>> {
+        self.fast_files
+            .store(core::ptr::null_mut(), Ordering::Relaxed);
+        self.clear_fd_cache();
         self.files.write().take()
     }
 
@@ -123,7 +206,11 @@ impl Thread {
             let private = files.read().clone();
             *files = Arc::new(RwLock::new(private));
         }
-        files.clone()
+        let result = files.clone();
+        self.fast_files
+            .store(Arc::as_ptr(&result) as *mut FdTable, Ordering::Relaxed);
+        self.clear_fd_cache();
+        result
     }
 
     /// Get the clear child tid field.
@@ -169,24 +256,16 @@ impl Thread {
     }
 
     /// Check if the thread is ready to exit.
+    #[inline(always)]
     pub fn pending_exit(&self) -> bool {
-        self.exit.load(Ordering::Acquire)
+        self.exit_local.load(Ordering::Relaxed)
     }
 
     /// Set the thread to exit.
+    #[inline(always)]
     pub fn set_exit(&self) {
+        self.exit_local.store(true, Ordering::Relaxed);
         self.exit.store(true, Ordering::Release);
-    }
-
-    /// Check if the thread is accessing user memory.
-    pub fn is_accessing_user_memory(&self) -> bool {
-        self.accessing_user_memory.load(Ordering::Acquire)
-    }
-
-    /// Set the accessing user memory flag.
-    pub fn set_accessing_user_memory(&self, accessing: bool) {
-        self.accessing_user_memory
-            .store(accessing, Ordering::Release);
     }
 }
 
@@ -203,14 +282,14 @@ impl Drop for Thread {
 #[extern_trait]
 impl TaskExt for Box<Thread> {
     fn on_enter(&self) {
-        self.time.lock().resume();
+        self.time.resume();
         let scope = self.proc_data.scope.read();
         unsafe { ActiveScope::set(&scope) };
         core::mem::forget(scope);
     }
 
     fn on_leave(&self) {
-        self.time.lock().pause();
+        self.time.pause();
         ActiveScope::set_global();
         unsafe { self.proc_data.scope.force_read_decrement() };
     }

@@ -7,7 +7,7 @@ use core::{
 };
 
 use axerrno::{AxError, AxResult};
-use axhal::time::{monotonic_time, wall_time};
+use axhal::time::{monotonic_time, ticks_to_nanos, wall_time};
 use axsync::Mutex;
 use axtask::{WeakAxTaskRef, current};
 use linux_raw_sys::general::*;
@@ -28,18 +28,24 @@ pub(crate) struct ProcessTime {
 
 impl ProcessTime {
     pub(super) fn add(&self, user: usize, system: usize) {
-        if user != 0 {
-            self.user.fetch_add(user, Ordering::Relaxed);
-        }
-        if system != 0 {
-            self.system.fetch_add(system, Ordering::Relaxed);
-        }
+        self.add_user(user);
+        self.add_system(system);
+    }
+
+    #[inline(always)]
+    pub(super) fn add_user(&self, user: usize) {
+        self.user.fetch_add(user, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(super) fn add_system(&self, system: usize) {
+        self.system.fetch_add(system, Ordering::Relaxed);
     }
 
     pub(crate) fn times(&self) -> (Duration, Duration) {
         (
-            Duration::from_nanos(self.user.load(Ordering::Relaxed) as u64),
-            Duration::from_nanos(self.system.load(Ordering::Relaxed) as u64),
+            Duration::from_nanos(ticks_to_nanos(self.user.load(Ordering::Relaxed) as u64)),
+            Duration::from_nanos(ticks_to_nanos(self.system.load(Ordering::Relaxed) as u64)),
         )
     }
 
@@ -239,6 +245,11 @@ impl Timer {
         self.deadline
             .map(|next| (next - now).max(Duration::from_millis(1)))
     }
+}
+
+#[inline(always)]
+pub(super) fn has_cpu_timers(thread: &Thread) -> bool {
+    thread.proc_data.cpu.cpu_timers.load(Ordering::Relaxed) != 0
 }
 
 pub(super) fn poll_cpu(thread: &Thread) {

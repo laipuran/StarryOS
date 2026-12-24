@@ -17,9 +17,8 @@ use axhal::{
 use axio::prelude::*;
 use axtask::current;
 use extern_trait::extern_trait;
-use kernel_guard::IrqSave;
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
-use starry_vm::{VmError, VmIo, VmResult, vm_load_until_nul, vm_read_slice, vm_write_slice};
+use starry_vm::{VmError, VmIo, VmResult, vm_load_until_nul};
 
 use crate::{
     config::{USER_SPACE_BASE, USER_SPACE_SIZE},
@@ -28,16 +27,13 @@ use crate::{
 
 /// Enables scoped access into user memory, allowing page faults to occur inside
 /// kernel.
+///
+/// User tasks may fault on lazily mapped user pages whenever they are in a
+/// syscall, so the per-copy flag is unnecessary; invalid user addresses are
+/// still rejected by the address-space fault handler and exception fixup.
+#[inline(always)]
 pub fn access_user_memory<R>(f: impl FnOnce() -> R) -> R {
-    let curr = current();
-    let Some(thr) = curr.try_as_thread() else {
-        panic!("access_user_memory called outside of thread context");
-    };
-
-    thr.set_accessing_user_memory(true);
-    let result = f();
-    thr.set_accessing_user_memory(false);
-    result
+    f()
 }
 
 fn check_region(start: VirtAddr, layout: Layout, access_flags: MappingFlags) -> AxResult<()> {
@@ -276,10 +272,6 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags) -> bool {
         return false;
     };
 
-    if unlikely(!thr.is_accessing_user_memory()) {
-        return false;
-    }
-
     thr.proc_data
         .aspace
         .lock()
@@ -293,7 +285,7 @@ pub fn vm_load_string(ptr: *const c_char) -> AxResult<String> {
 }
 
 #[allow(dead_code)]
-struct Vm(IrqSave);
+struct Vm;
 
 /// Briefly checks if the given memory region is valid user memory.
 pub fn check_access(start: usize, len: usize) -> VmResult {
@@ -309,7 +301,7 @@ pub fn check_access(start: usize, len: usize) -> VmResult {
 #[extern_trait]
 unsafe impl VmIo for Vm {
     fn new() -> Self {
-        Self(IrqSave::new())
+        Self
     }
 
     fn read(&mut self, start: usize, buf: &mut [MaybeUninit<u8>]) -> VmResult {
@@ -355,11 +347,35 @@ impl VmBytes {
     }
 }
 
+#[inline]
+pub(crate) fn copy_from_user(ptr: *const u8, buf: &mut [MaybeUninit<u8>]) -> VmResult {
+    check_access(ptr.addr(), buf.len())?;
+    let failed_at =
+        access_user_memory(|| unsafe { user_copy(buf.as_mut_ptr() as *mut _, ptr, buf.len()) });
+    if unlikely(failed_at != 0) {
+        Err(VmError::AccessDenied)
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
+pub(crate) fn copy_to_user(ptr: *mut u8, buf: &[u8]) -> VmResult {
+    check_access(ptr.addr(), buf.len())?;
+    let failed_at = access_user_memory(|| unsafe { user_copy(ptr, buf.as_ptr(), buf.len()) });
+    if unlikely(failed_at != 0) {
+        Err(VmError::AccessDenied)
+    } else {
+        Ok(())
+    }
+}
+
 impl Read for VmBytes {
     /// Reads bytes from the VM's memory into the provided buffer.
+    #[inline(always)]
     fn read(&mut self, buf: &mut [u8]) -> axio::Result<usize> {
         let len = self.len.min(buf.len());
-        vm_read_slice(self.ptr, unsafe {
+        copy_from_user(self.ptr, unsafe {
             transmute::<&mut [u8], &mut [MaybeUninit<u8>]>(&mut buf[..len])
         })?;
         self.ptr = self.ptr.wrapping_add(len);
@@ -394,9 +410,10 @@ impl VmBytesMut {
 
 impl Write for VmBytesMut {
     /// Writes bytes from the provided buffer into the VM's memory.
+    #[inline(always)]
     fn write(&mut self, buf: &[u8]) -> axio::Result<usize> {
         let len = self.len.min(buf.len());
-        vm_write_slice(self.ptr, &buf[..len])?;
+        copy_to_user(self.ptr, &buf[..len])?;
         self.ptr = self.ptr.wrapping_add(len);
         self.len -= len;
         Ok(len)

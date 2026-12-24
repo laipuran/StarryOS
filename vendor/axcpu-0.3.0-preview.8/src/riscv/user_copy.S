@@ -13,6 +13,37 @@
     sb \rs, \off(\rd)
 .endm
 
+.macro fixup_err op rs2 rs1 off target
+100:
+    \op \rs2, \rs1, \off
+    _asm_extable 100b, \target
+.endm
+
+/*
+ * Copy one aligned 8*XLENB block, preserving the existing "load all words,
+ * then store all words" order and a single fixup target per block. The
+ * target is chosen by the caller so that a fault reports the same remaining
+ * count as when this block is executed by the 8*XLENB loop.
+ */
+.macro word_copy_8 err, o0, o1, o2, o3, o4, o5, o6, o7
+    fixup_err LDR a4, a1, \o0, \err
+    fixup_err LDR a5, a1, \o1, \err
+    fixup_err LDR a6, a1, \o2, \err
+    fixup_err LDR a7, a1, \o3, \err
+    fixup_err LDR t1, a1, \o4, \err
+    fixup_err LDR t2, a1, \o5, \err
+    fixup_err LDR t3, a1, \o6, \err
+    fixup_err LDR t4, a1, \o7, \err
+    fixup_err STR a4, a0, \o0, \err
+    fixup_err STR a5, a0, \o1, \err
+    fixup_err STR a6, a0, \o2, \err
+    fixup_err STR a7, a0, \o3, \err
+    fixup_err STR t1, a0, \o4, \err
+    fixup_err STR t2, a0, \o5, \err
+    fixup_err STR t3, a0, \o6, \err
+    fixup_err STR t4, a0, \o7, \err
+.endm
+
 .section .text
 .global user_copy
 user_copy:
@@ -37,6 +68,11 @@ user_copy:
      */
     li      a3, 9*XLENB-1 /* size must >= (word_copy REG_Side + XLENB-1) */
     bltu    a2, a3, .Lbyte_copy_tail
+
+    /* Fast path when both user pointers are already word-aligned. */
+    or      a3, a0, a1
+    andi    a3, a3, XLENB-1
+    beqz    a3, .Lword_copy
 
     /*
      * Copy first bytes until dst is aligned to word boundary.
@@ -75,26 +111,37 @@ user_copy:
      * t0 - end of aligned dst
      */
     addi    t0, t0, -(8*XLENB) /* not to over run */
-2:
-    fixup   LDR a4, a1, 0
-    fixup   LDR a5, a1, 1
-    fixup   LDR a6, a1, 2
-    fixup   LDR a7, a1, 3
-    fixup   LDR t1, a1, 4
-    fixup   LDR t2, a1, 5
-    fixup   LDR t3, a1, 6
-    fixup   LDR t4, a1, 7
-    fixup   STR a4, a0, 0
-    fixup   STR a5, a0, 1
-    fixup   STR a6, a0, 2
-    fixup   STR a7, a0, 3
-    fixup   STR t1, a0, 4
-    fixup   STR t2, a0, 5
-    fixup   STR t3, a0, 6
-    fixup   STR t4, a0, 7
+    /*
+     * Unroll eight 8*XLENB blocks (64*XLENB bytes) per iteration when
+     * enough bytes remain. Each block keeps its own fixup target so a
+     * fault reports the same remaining count as a fault in the 8*XLENB
+     * loop.
+     */
+    addi    a3, a0, 56*XLENB /* a0 + 7*8*XLENB */
+    bltu    t0, a3, .Lword_copy_block_check
+    addi    a3, t0, -(56*XLENB) /* end - 64*XLENB */
+.Lword_copy_unrolled:
+    word_copy_8 .Lerr_copy_user, 0, 1, 2, 3, 4, 5, 6, 7
+    word_copy_8 .Lerr_word_8, 8, 9, 10, 11, 12, 13, 14, 15
+    word_copy_8 .Lerr_word_16, 16, 17, 18, 19, 20, 21, 22, 23
+    word_copy_8 .Lerr_word_24, 24, 25, 26, 27, 28, 29, 30, 31
+    word_copy_8 .Lerr_word_32, 32, 33, 34, 35, 36, 37, 38, 39
+    word_copy_8 .Lerr_word_40, 40, 41, 42, 43, 44, 45, 46, 47
+    word_copy_8 .Lerr_word_48, 48, 49, 50, 51, 52, 53, 54, 55
+    word_copy_8 .Lerr_word_56, 56, 57, 58, 59, 60, 61, 62, 63
+    addi    a0, a0, 64*XLENB
+    addi    a1, a1, 64*XLENB
+    bleu    a0, a3, .Lword_copy_unrolled
+
+.Lword_copy_block_check:
+    bgtu    a0, t0, .Lword_copy_done
+.Lword_copy_block:
+    word_copy_8 .Lerr_copy_user, 0, 1, 2, 3, 4, 5, 6, 7
     addi    a0, a0, 8*XLENB
     addi    a1, a1, 8*XLENB
-    bleu    a0, t0, 2b
+    bleu    a0, t0, .Lword_copy_block
+
+.Lword_copy_done:
 
     addi    t0, t0, 8*XLENB /* revert to original value */
     j   .Lbyte_copy_tail
@@ -174,3 +221,24 @@ user_copy:
 .Lerr_copy_user:
     sub a0, t5, a0
     ret
+.Lerr_word_8:
+    addi a0, a0, 8*XLENB
+    j .Lerr_copy_user
+.Lerr_word_16:
+    addi a0, a0, 16*XLENB
+    j .Lerr_copy_user
+.Lerr_word_24:
+    addi a0, a0, 24*XLENB
+    j .Lerr_copy_user
+.Lerr_word_32:
+    addi a0, a0, 32*XLENB
+    j .Lerr_copy_user
+.Lerr_word_40:
+    addi a0, a0, 40*XLENB
+    j .Lerr_copy_user
+.Lerr_word_48:
+    addi a0, a0, 48*XLENB
+    j .Lerr_copy_user
+.Lerr_word_56:
+    addi a0, a0, 56*XLENB
+    j .Lerr_copy_user

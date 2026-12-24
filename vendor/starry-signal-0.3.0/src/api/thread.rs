@@ -92,7 +92,7 @@ pub struct ThreadSignalManager {
     blocked: AtomicU64,
     /// The stack used by signal handlers
     stack: SpinNoIrq<SignalStack>,
-
+    /// Thread-local hint for the pending queue below.
     possibly_has_signal: AtomicBool,
 
     /// Encoded signal queued for immediate self delivery. Zero when unused.
@@ -107,7 +107,6 @@ impl ThreadSignalManager {
             pending: SpinNoIrq::new(PendingSignals::default()),
             blocked: AtomicU64::new(0),
             stack: SpinNoIrq::new(SignalStack::default()),
-
             possibly_has_signal: AtomicBool::new(false),
             direct: AtomicU64::new(0),
         });
@@ -119,10 +118,15 @@ impl ThreadSignalManager {
     /// Dequeues a signal from the thread's pending signals.
     #[must_use]
     pub fn dequeue_signal(&self, mask: &SignalSet) -> Option<SignalInfo> {
-        self.pending
-            .lock()
-            .dequeue_signal(mask)
-            .or_else(|| self.proc.dequeue_signal(mask))
+        let sig = {
+            let mut pending = self.pending.lock();
+            let sig = pending.dequeue_signal(mask);
+            if pending.set.is_empty() {
+                self.possibly_has_signal.store(false, Ordering::Release);
+            }
+            sig
+        };
+        sig.or_else(|| self.proc.dequeue_signal(mask))
     }
 
     pub fn process(&self) -> &Arc<ProcessSignalManager> {
@@ -132,6 +136,14 @@ impl ThreadSignalManager {
     /// Returns whether the queue hint may indicate pending signals.
     pub fn may_have_pending(&self) -> bool {
         self.possibly_has_signal.load(Ordering::Relaxed)
+    }
+
+    /// Fast-path check for thread, process, or direct self-delivery hints.
+    #[inline(always)]
+    pub fn has_pending_hint(&self) -> bool {
+        self.possibly_has_signal.load(Ordering::Relaxed)
+            || self.proc.possibly_has_signal.load(Ordering::Relaxed)
+            || self.direct.load(Ordering::Relaxed) != 0
     }
 
     /// Stores a simple self-generated signal for direct delivery on the next
@@ -438,13 +450,15 @@ impl ThreadSignalManager {
     /// next one.
     ///
     /// Returns the signal number and the action the OS should take, if any.
+    #[inline(always)]
     pub fn check_signals(
         &self,
         uctx: &mut UserContext,
         restore_blocked: Option<SignalSet>,
         mut delivered: impl FnMut(&mut SignalInfo) -> bool,
     ) -> Option<(SignalInfo, SignalOSAction)> {
-        // Fast path
+        // Fast path: thread and process queue hints remain independent, and
+        // the direct self-signal slot must also be observed.
         if !self.possibly_has_signal.load(Ordering::Relaxed)
             && !self.proc.possibly_has_signal.load(Ordering::Relaxed)
             && self.direct.load(Ordering::Relaxed) == 0

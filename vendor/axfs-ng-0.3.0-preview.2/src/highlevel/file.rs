@@ -1,22 +1,24 @@
 use alloc::{
     boxed::Box,
+    collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
 use core::{
-    ops::Range,
+    ops::{Bound, Range},
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
     task::Context,
 };
 
 use axalloc::{UsageKind, global_allocator};
 use axfs_ng_vfs::{
-    FileNode, Location, NodeFlags, NodePermission, NodeType, VfsError, VfsResult, path::Path,
+    FileLengthCache, FileNode, Location, NodeFlags, NodePermission, NodeType, VfsError, VfsResult,
+    path::Path,
 };
 use axhal::mem::{PhysAddr, VirtAddr, virt_to_phys};
 use axio::{SeekFrom, prelude::*};
 use axpoll::{IoEvents, Pollable};
-use axsync::Mutex;
+use axsync::{Mutex, MutexGuard};
 use intrusive_collections::{LinkedList, LinkedListAtomicLink, intrusive_adapter};
 use lru::LruCache;
 use spin::{Mutex as SpinMutex, RwLock};
@@ -365,6 +367,7 @@ impl PageCache {
     }
 
     /// Returns a mutable slice over the page data.
+    #[inline(always)]
     pub fn data(&mut self) -> &mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(self.addr.as_mut_ptr(), PAGE_SIZE) }
     }
@@ -388,19 +391,340 @@ struct EvictListener {
 
 intrusive_adapter!(EvictListenerAdapter = Box<EvictListener>: EvictListener { link: LinkedListAtomicLink });
 
+const PAGE_BLOCK_SHIFT: u32 = 6;
+const PAGE_BLOCK_SIZE: usize = 1 << PAGE_BLOCK_SHIFT;
+const PAGE_BLOCK_MASK: u32 = (PAGE_BLOCK_SIZE as u32) - 1;
+
+struct PageBlock {
+    pages: [Option<PageCache>; PAGE_BLOCK_SIZE],
+    present: u64,
+}
+
+impl PageBlock {
+    fn new() -> Self {
+        Self {
+            pages: core::array::from_fn(|_| None),
+            present: 0,
+        }
+    }
+
+    #[inline]
+    fn first_from(&self, start: usize) -> Option<u32> {
+        let mask = if start >= PAGE_BLOCK_SIZE {
+            0
+        } else {
+            self.present & (u64::MAX << start)
+        };
+        (mask != 0).then(|| mask.trailing_zeros())
+    }
+}
+
+/// Sparse block page table for a cached file.
+///
+/// Pages are addressed directly by page number inside fixed-size blocks. The
+/// dense low range uses a direct-indexed vector (the common small/medium file
+/// case) while high sparse page numbers stay in a `BTreeMap`. This avoids
+/// per-page hash/LRU node allocations and keeps common lookups O(1).
+const SMALL_BLOCKS: u32 = 64;
+
+struct PageCacheMap {
+    small: Vec<Option<Box<PageBlock>>>,
+    blocks: BTreeMap<u32, Box<PageBlock>>,
+    len: usize,
+    evict_cursor: u32,
+}
+
+impl PageCacheMap {
+    fn new() -> Self {
+        Self {
+            small: Vec::new(),
+            blocks: BTreeMap::new(),
+            len: 0,
+            evict_cursor: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn block(&self, block_key: u32) -> Option<&PageBlock> {
+        if block_key < SMALL_BLOCKS {
+            self.small
+                .get(block_key as usize)
+                .and_then(|block| block.as_deref())
+        } else {
+            self.blocks.get(&block_key).map(|block| &**block)
+        }
+    }
+
+    #[inline(always)]
+    fn block_mut(&mut self, block_key: u32) -> Option<&mut PageBlock> {
+        if block_key < SMALL_BLOCKS {
+            self.small
+                .get_mut(block_key as usize)
+                .and_then(|block| block.as_deref_mut())
+        } else {
+            self.blocks.get_mut(&block_key).map(|block| &mut **block)
+        }
+    }
+
+    #[inline(always)]
+    fn block_mut_or_insert(&mut self, block_key: u32) -> &mut PageBlock {
+        if block_key < SMALL_BLOCKS {
+            let index = block_key as usize;
+            if self.small.len() <= index {
+                self.small.resize_with(index + 1, || None);
+            }
+            self.small[index]
+                .get_or_insert_with(|| Box::new(PageBlock::new()))
+                .as_mut()
+        } else {
+            self.blocks
+                .entry(block_key)
+                .or_insert_with(|| Box::new(PageBlock::new()))
+                .as_mut()
+        }
+    }
+
+    #[inline(always)]
+    fn contains(&self, pn: u32) -> bool {
+        self.block(pn >> PAGE_BLOCK_SHIFT)
+            .is_some_and(|block| block.present & (1u64 << (pn & PAGE_BLOCK_MASK)) != 0)
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, pn: u32) -> Option<&mut PageCache> {
+        let block = self.block_mut(pn >> PAGE_BLOCK_SHIFT)?;
+        block.pages[(pn & PAGE_BLOCK_MASK) as usize].as_mut()
+    }
+
+    fn put(&mut self, pn: u32, page: PageCache) -> Option<PageCache> {
+        let block_key = pn >> PAGE_BLOCK_SHIFT;
+        let off = (pn & PAGE_BLOCK_MASK) as usize;
+        let block = self.block_mut_or_insert(block_key);
+        let old = block.pages[off].replace(page);
+        if old.is_none() {
+            block.present |= 1u64 << off;
+            self.len += 1;
+        }
+        old
+    }
+
+    fn pop(&mut self, pn: u32) -> Option<PageCache> {
+        let block_key = pn >> PAGE_BLOCK_SHIFT;
+        let off = (pn & PAGE_BLOCK_MASK) as usize;
+        let removed = {
+            let block = self.block_mut(block_key)?;
+            let old = block.pages[off].take();
+            if old.is_some() {
+                block.present &= !(1u64 << off);
+            }
+            old
+        };
+        if removed.is_some() {
+            self.len -= 1;
+            let empty = self.block(block_key).is_some_and(|block| block.present == 0);
+            if empty {
+                if block_key < SMALL_BLOCKS {
+                    self.small[block_key as usize] = None;
+                    while matches!(self.small.last(), Some(None)) {
+                        self.small.pop();
+                    }
+                } else {
+                    self.blocks.remove(&block_key);
+                }
+            }
+        }
+        removed
+    }
+
+    fn get_or_insert_mut<F>(&mut self, pn: u32, f: F) -> &mut PageCache
+    where
+        F: FnOnce() -> PageCache,
+    {
+        let block_key = pn >> PAGE_BLOCK_SHIFT;
+        let off = (pn & PAGE_BLOCK_MASK) as usize;
+        let missing = self
+            .block(block_key)
+            .is_none_or(|block| block.pages[off].is_none());
+        if missing {
+            self.len += 1;
+        }
+        let block = self.block_mut_or_insert(block_key);
+        if missing {
+            block.pages[off] = Some(f());
+            block.present |= 1u64 << off;
+        }
+        block.pages[off].as_mut().unwrap()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = u32> + '_ {
+        self.small
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| block.as_ref().map(|block| (index as u32, block)))
+            .chain(
+                self.blocks
+                    .iter()
+                    .map(|(&block_key, block)| (block_key, block)),
+            )
+            .flat_map(|(block_key, block)| {
+                let mut rest = block.present;
+                core::iter::from_fn(move || {
+                    if rest == 0 {
+                        None
+                    } else {
+                        let off = rest.trailing_zeros();
+                        rest &= rest - 1;
+                        Some((block_key << PAGE_BLOCK_SHIFT) | off)
+                    }
+                })
+            })
+    }
+
+    fn any_dirty(&self) -> bool {
+        self.small
+            .iter()
+            .flatten()
+            .chain(self.blocks.values())
+            .any(|block| {
+                block
+                    .pages
+                    .iter()
+                    .any(|slot| slot.as_ref().is_some_and(|page| page.dirty))
+            })
+    }
+
+    fn try_for_each_mut(
+        &mut self,
+        mut f: impl FnMut(u32, &mut PageCache) -> VfsResult<()>,
+    ) -> VfsResult<()> {
+        for (index, slot) in self.small.iter_mut().enumerate() {
+            let Some(block) = slot.as_deref_mut() else {
+                continue;
+            };
+            for (off, slot) in block.pages.iter_mut().enumerate() {
+                if let Some(page) = slot {
+                    f(((index as u32) << PAGE_BLOCK_SHIFT) | off as u32, page)?;
+                }
+            }
+        }
+        for (&block_key, block) in self.blocks.iter_mut() {
+            for (off, slot) in block.pages.iter_mut().enumerate() {
+                if let Some(page) = slot {
+                    f((block_key << PAGE_BLOCK_SHIFT) | off as u32, page)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the next cached page for approximate clock eviction.
+    fn next_victim(&mut self) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
+        let cursor_block = self.evict_cursor >> PAGE_BLOCK_SHIFT;
+        let cursor_off = (self.evict_cursor & PAGE_BLOCK_MASK) as usize;
+        let mut found = self
+            .block(cursor_block)
+            .and_then(|block| block.first_from(cursor_off))
+            .map(|off| (cursor_block, off));
+        if found.is_none() {
+            if cursor_block < SMALL_BLOCKS {
+                for block_key in cursor_block + 1..SMALL_BLOCKS {
+                    if let Some(off) = self.block(block_key).and_then(|block| block.first_from(0)) {
+                        found = Some((block_key, off));
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    for (&block_key, block) in self.blocks.iter() {
+                        if let Some(off) = block.first_from(0) {
+                            found = Some((block_key, off));
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (&block_key, block) in self
+                    .blocks
+                    .range((Bound::Excluded(cursor_block), Bound::Unbounded))
+                {
+                    if let Some(off) = block.first_from(0) {
+                        found = Some((block_key, off));
+                        break;
+                    }
+                }
+            }
+        }
+        if found.is_none() {
+            for block_key in 0..cursor_block.min(SMALL_BLOCKS) {
+                if let Some(off) = self.block(block_key).and_then(|block| block.first_from(0)) {
+                    found = Some((block_key, off));
+                    break;
+                }
+            }
+            if found.is_none() && cursor_block >= SMALL_BLOCKS {
+                for (&block_key, block) in self.blocks.range(..cursor_block) {
+                    if let Some(off) = block.first_from(0) {
+                        found = Some((block_key, off));
+                        break;
+                    }
+                }
+            }
+        }
+        if found.is_none()
+            && let Some(off) = self.block(cursor_block).and_then(|block| block.first_from(0))
+            && (off as usize) < cursor_off
+        {
+            found = Some((cursor_block, off));
+        }
+        let (block_key, off) = found?;
+        let pn = (block_key << PAGE_BLOCK_SHIFT) | off;
+        self.evict_cursor = pn.wrapping_add(1);
+        Some(pn)
+    }
+
+    fn clear_discard(&mut self) {
+        for block in self
+            .small
+            .iter_mut()
+            .filter_map(|block| block.as_deref_mut())
+            .chain(self.blocks.values_mut().map(|block| &mut **block))
+        {
+            for slot in block.pages.iter_mut() {
+                if let Some(page) = slot {
+                    page.dirty = false;
+                }
+            }
+        }
+        self.small.clear();
+        self.blocks.clear();
+        self.len = 0;
+        self.evict_cursor = 0;
+    }
+}
+
 struct CachedFileShared {
-    page_cache: Mutex<LruCache<u32, PageCache>>,
+    page_cache: Mutex<PageCacheMap>,
     evict_listeners: Mutex<LinkedList<EvictListenerAdapter>>,
     /// Number of live `CachedFile` handles for disk-backed caches.
     handles: AtomicUsize,
+    /// Shared filesystem length hint, when the backend provides one.
+    length_cache: Option<Arc<FileLengthCache>>,
 }
 
 impl CachedFileShared {
-    pub fn new() -> Self {
+    fn new(length_cache: Option<Arc<FileLengthCache>>) -> Self {
         Self {
-            page_cache: Mutex::new(LruCache::unbounded()),
+            page_cache: Mutex::new(PageCacheMap::new()),
             evict_listeners: Mutex::new(LinkedList::default()),
             handles: AtomicUsize::new(1),
+            length_cache,
         }
     }
 
@@ -420,6 +744,14 @@ impl CachedFileShared {
     }
 }
 
+fn materialize_len(file: &FileNode) -> VfsResult<()> {
+    if !file.supports_deferred_len() {
+        return Ok(());
+    }
+    let len = file.len()?;
+    file.set_len(len)
+}
+
 fn write_page_fully(file: &FileNode, data: &[u8], offset: u64) -> VfsResult<()> {
     let mut written = 0usize;
     while written < data.len() {
@@ -436,7 +768,85 @@ fn write_page_fully(file: &FileNode, data: &[u8], offset: u64) -> VfsResult<()> 
     Ok(())
 }
 
-/// A file handle with an LRU page cache for buffered I/O.
+fn zero_cached_tail_page(cache: &mut PageCacheMap, old_len: u64, len: u64) {
+    if len <= old_len {
+        return;
+    }
+    let old_last_page = (old_len / PAGE_SIZE as u64) as u32;
+    if let Some(page) = cache.get_mut(old_last_page) {
+        let page_start = old_last_page as u64 * PAGE_SIZE as u64;
+        let start = (old_len - page_start) as usize;
+        let end = (len.min(page_start + PAGE_SIZE as u64) - page_start) as usize;
+        if start < end {
+            page.data()[start..end].fill(0);
+        }
+    }
+}
+
+fn zero_unwritten_extension(
+    data: &mut [u8],
+    page_start: u64,
+    old_len: u64,
+    offset: u64,
+    end: u64,
+    written: usize,
+) {
+    let page_end = page_start + PAGE_SIZE as u64;
+    let ext_start = old_len.max(page_start);
+    let ext_end = end.min(page_end);
+    if ext_start >= ext_end {
+        return;
+    }
+    let cover_start = offset.max(ext_start);
+    let cover_end = (offset + written as u64).min(ext_end);
+    let s = (ext_start - page_start) as usize;
+    let e = (ext_end - page_start) as usize;
+    if cover_start >= cover_end {
+        data[s..e].fill(0);
+    } else {
+        let cs = (cover_start - page_start) as usize;
+        let ce = (cover_end - page_start) as usize;
+        if s < cs {
+            data[s..cs].fill(0);
+        }
+        if ce < e {
+            data[ce..e].fill(0);
+        }
+    }
+}
+
+#[inline]
+fn write_into_cached_page(
+    buf: &mut impl Read,
+    page: &mut PageCache,
+    page_start: u64,
+    page_offset: usize,
+    count: usize,
+    old_len: u64,
+    offset: u64,
+    end: u64,
+) -> VfsResult<usize> {
+    let extend = end > old_len;
+    let read = match buf.read(&mut page.data()[page_offset..page_offset + count]) {
+        Ok(read) => read,
+        Err(err) => {
+            if extend {
+                zero_unwritten_extension(page.data(), page_start, old_len, offset, end, 0);
+                page.dirty = true;
+            }
+            return Err(err.into());
+        }
+    };
+    if extend && !(offset <= old_len && offset.saturating_add(read as u64) >= end) {
+        zero_unwritten_extension(page.data(), page_start, old_len, offset, end, read);
+    }
+    if read > 0 || extend {
+        page.dirty = true;
+    }
+    Ok(read)
+}
+
+/// A file handle with a sparse block page cache for buffered I/O.
 pub struct CachedFile {
     inner: Location,
     shared: Arc<CachedFileShared>,
@@ -462,11 +872,26 @@ impl Clone for CachedFile {
 
 struct InMemoryFileData(Arc<CachedFileShared>);
 
-struct DiskFileData(Mutex<Option<Weak<CachedFileShared>>>);
+enum DiskCacheState {
+    Active(Weak<CachedFileShared>),
+    /// Keep a cache alive after a failed writeback so retry can flush its
+    /// dirty pages and logical length instead of silently dropping them.
+    Retained(Arc<CachedFileShared>),
+}
+
+struct DiskFileData(Mutex<Option<DiskCacheState>>);
 
 impl DiskFileData {
     fn new() -> Self {
         Self(Mutex::new(None))
+    }
+
+    fn upgrade(state: Option<&DiskCacheState>) -> Option<Arc<CachedFileShared>> {
+        match state {
+            Some(DiskCacheState::Active(shared)) => shared.upgrade(),
+            Some(DiskCacheState::Retained(shared)) => Some(shared.clone()),
+            None => None,
+        }
     }
 }
 
@@ -474,11 +899,18 @@ impl CachedFile {
     /// Returns an existing cached file for `location`, or creates a new one.
     pub fn get_or_create(location: Location) -> Self {
         let in_memory = location.filesystem().name() == "tmpfs";
+        let length_cache = location
+            .entry()
+            .as_file()
+            .ok()
+            .and_then(|file| file.length_cache());
 
         let shared = if in_memory {
             let mut guard = location.user_data();
-            let data = guard
-                .get_or_insert_with(|| InMemoryFileData(Arc::new(CachedFileShared::new())));
+            let length_cache = length_cache.clone();
+            let data = guard.get_or_insert_with(|| {
+                InMemoryFileData(Arc::new(CachedFileShared::new(length_cache)))
+            });
             let shared = data.0.clone();
             drop(guard);
             shared
@@ -488,14 +920,16 @@ impl CachedFile {
                 guard.get_or_insert_with(DiskFileData::new)
             };
             let mut slot = data.0.lock();
-            if let Some(shared) = slot.as_ref().and_then(Weak::upgrade) {
+            let existing = DiskFileData::upgrade(slot.as_ref());
+            if let Some(shared) = existing {
                 shared.handles.fetch_add(1, Ordering::Relaxed);
+                *slot = Some(DiskCacheState::Active(Arc::downgrade(&shared)));
                 drop(slot);
                 shared
             } else {
-                let shared = Arc::new(CachedFileShared::new());
+                let shared = Arc::new(CachedFileShared::new(length_cache));
                 reopen_cache::restore(&location, &shared);
-                *slot = Some(Arc::downgrade(&shared));
+                *slot = Some(DiskCacheState::Active(Arc::downgrade(&shared)));
                 drop(slot);
                 shared
             }
@@ -556,55 +990,95 @@ impl CachedFile {
     fn page_or_insert<'a>(
         &self,
         file: &FileNode,
-        cache: &'a mut LruCache<u32, PageCache>,
+        cache: &'a mut PageCacheMap,
         pn: u32,
+        skip_read: bool,
+        known_missing: bool,
+        zero_new_page: bool,
     ) -> VfsResult<(&'a mut PageCache, Option<(u32, PageCache)>)> {
-        // TODO: Matching the result of `get_mut` confuses compiler. See
-        // https://users.rust-lang.org/t/return-do-not-release-mutable-borrow/55757.
-        if cache.contains(&pn) {
-            return Ok((cache.get_mut(&pn).unwrap(), None));
+        if !known_missing && cache.contains(pn) {
+            return Ok((cache.get_mut(pn).unwrap(), None));
         }
-        if !self.in_memory
-            && (global_allocator().usages().get(UsageKind::PageCache) >= CACHE_GROWTH_LIMIT
-                || global_allocator().available_pages() < CACHE_GROWTH_LIMIT / PAGE_SIZE)
-        {
+        let mut under_pressure = !self.in_memory
+            && (global_allocator().usage(UsageKind::PageCache) >= CACHE_GROWTH_LIMIT
+                || global_allocator().available_pages() < CACHE_GROWTH_LIMIT / PAGE_SIZE);
+        if under_pressure {
             reopen_cache::reclaim_pressure();
+            under_pressure = !self.in_memory
+                && (global_allocator().usage(UsageKind::PageCache) >= CACHE_GROWTH_LIMIT
+                    || global_allocator().available_pages() < CACHE_GROWTH_LIMIT / PAGE_SIZE);
         }
         let mut evicted = None;
         // Grow active files on demand. Keep the original eviction policy under
         // memory pressure and avoid reserving a large hash table for every open.
         if !self.in_memory
             && cache.len() >= BASE_CACHE_PAGES
-            && (cache.len() >= MAX_CACHE_PAGES
-                || global_allocator().usages().get(UsageKind::PageCache) >= CACHE_GROWTH_LIMIT
-                || global_allocator().available_pages() < CACHE_GROWTH_LIMIT / PAGE_SIZE)
+            && (cache.len() >= MAX_CACHE_PAGES || under_pressure)
         {
-            // Cache is full, flush and remove the least recently used page. On
+            // Cache is full, flush and remove the next clock victim. On
             // writeback failure the page stays dirty in the cache for retry.
-            if let Some(pn) = cache.peek_lru().map(|(&pn, _)| pn) {
+            if let Some(pn) = cache.next_victim() {
                 {
-                    let page = cache.get_mut(&pn).unwrap();
+                    let page = cache.get_mut(pn).unwrap();
                     self.shared.evict_page(file, pn, page)?;
                 }
-                evicted = cache.pop(&pn).map(|page| (pn, page));
+                if !cache.any_dirty() {
+                    materialize_len(file)?;
+                }
+                evicted = cache.pop(pn).map(|page| (pn, page));
             }
         }
 
         // Page not in cache, read it
-        let mut page = PageCache::new(self.inner.filesystem().reserve_page()?, self.in_memory)?;
+        let charge = if self.in_memory {
+            self.inner.filesystem().reserve_page()?
+        } else {
+            None
+        };
+        let mut page = PageCache::new(charge, self.in_memory)?;
         if self.in_memory {
             page.data().fill(0);
+        } else if skip_read {
+            if zero_new_page {
+                // Entire page is past the old logical EOF; most paths keep it zeroed.
+                page.data().fill(0);
+            }
+            // Write-extension fast paths zero only the bytes that become visible
+            // (gaps/unwritten extension); uninitialized tail is never exposed.
         } else {
             let n = file.read_at(page.data(), pn as u64 * PAGE_SIZE as u64)?;
             page.data()[n..].fill(0);
         }
-        cache.put(pn, page);
-        Ok((cache.get_mut(&pn).unwrap(), evicted))
+        let page = cache.get_or_insert_mut(pn, || page);
+        Ok((page, evicted))
+    }
+
+    #[inline(always)]
+    fn file_len(&self, file: &FileNode) -> VfsResult<u64> {
+        if let Some(cache) = &self.shared.length_cache
+            && let Some(len) = cache.cached_len()
+        {
+            return Ok(len);
+        }
+        file.len()
+    }
+
+    #[inline(always)]
+    fn extend_file_len(&self, file: &FileNode, old_len: u64, new_len: u64) -> VfsResult<()> {
+        if let Some(cache) = &self.shared.length_cache
+            && cache.extend_deferred(old_len, new_len)
+        {
+            if cache.has_retired() {
+                file.notify_retired_len_update();
+            }
+            return Ok(());
+        }
+        file.set_len_deferred(new_len)
     }
 
     /// Invokes `f` with the cached page at `pn`, or `None` if it is not cached.
     pub fn with_page<R>(&self, pn: u32, f: impl FnOnce(Option<&mut PageCache>) -> R) -> R {
-        f(self.shared.page_cache.lock().get_mut(&pn))
+        f(self.shared.page_cache.lock().get_mut(pn))
     }
 
     /// Invokes `f` with the cached page at `pn`, loading it from disk if absent.
@@ -617,7 +1091,17 @@ impl CachedFile {
         f: impl FnOnce(&mut PageCache, Option<(u32, PageCache)>) -> VfsResult<R>,
     ) -> VfsResult<R> {
         let mut guard = self.shared.page_cache.lock();
-        let (page, evicted) = self.page_or_insert(self.inner.entry().as_file()?, &mut guard, pn)?;
+        let file = self.inner.entry().as_file()?;
+        let (page, evicted) =
+            self.page_or_insert(file, &mut guard, pn, false, false, true)?;
+        if !self.in_memory {
+            let page_start = pn as u64 * PAGE_SIZE as u64;
+            let valid = (self.file_len(file)?.saturating_sub(page_start)).min(PAGE_SIZE as u64) as usize;
+            if valid < PAGE_SIZE {
+                // Do not expose unwritten/uninitialized tail through mmap.
+                page.data()[valid..].fill(0);
+            }
+        }
         f(page, evicted)
     }
 
@@ -625,19 +1109,21 @@ impl CachedFile {
     fn with_pages<T>(
         &self,
         range: Range<u64>,
-        page_initial: impl FnOnce(&FileNode) -> VfsResult<T>,
+        page_initial: impl FnOnce(&FileNode) -> VfsResult<(T, Option<u64>)>,
         mut page_each: impl FnMut(T, &mut PageCache, Range<usize>) -> VfsResult<T>,
     ) -> VfsResult<T> {
         let file = self.inner.entry().as_file()?;
-        let mut initial = page_initial(file)?;
+        let (mut initial, old_len_for_missing) = page_initial(file)?;
         let start_page = (range.start / PAGE_SIZE as u64) as u32;
         let end_page = range.end.div_ceil(PAGE_SIZE as u64) as u32;
         let mut page_offset = (range.start % PAGE_SIZE as u64) as usize;
         for pn in start_page..end_page {
             let page_start = pn as u64 * PAGE_SIZE as u64;
+            let skip_read =
+                old_len_for_missing.is_some_and(|old_len| page_start >= old_len);
 
             let mut guard = self.shared.page_cache.lock();
-            let page = self.page_or_insert(file, &mut guard, pn)?.0;
+            let page = self.page_or_insert(file, &mut guard, pn, skip_read, false, true)?.0;
 
             initial = page_each(
                 initial,
@@ -651,33 +1137,16 @@ impl CachedFile {
     }
 
     /// Reads data from the file at `offset` into `dst`.
+    #[inline(always)]
     pub fn read_at(&self, mut dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
-        let len = self.inner.len()?;
+        let file = self.inner.entry().as_file()?;
+        let len = self.file_len(file)?;
         let end = (offset + dst.remaining_mut() as u64).min(len);
         if end <= offset {
             return Ok(0);
         }
         if self.in_memory {
-            // Reading a hole must work even when the mount has no free pages.
-            static ZERO: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
-            let mut pos = offset;
-            while pos < end {
-                let pn = (pos / PAGE_SIZE as u64) as u32;
-                let start = pos as usize % PAGE_SIZE;
-                let count = (PAGE_SIZE - start).min((end - pos) as usize);
-                let n = self.with_page(pn, |page| {
-                    let data: &[u8] = match page {
-                        Some(page) => page.data(),
-                        None => &ZERO,
-                    };
-                    dst.write(&data[start..start + count])
-                })?;
-                pos += n as u64;
-                if n < count {
-                    break;
-                }
-            }
-            return Ok((pos - offset) as usize);
+            return self.read_at_in_memory(dst, offset, end);
         }
         let start_page = offset / PAGE_SIZE as u64;
         if start_page == (end - 1) / PAGE_SIZE as u64
@@ -686,14 +1155,53 @@ impl CachedFile {
             let page_offset = (offset % PAGE_SIZE as u64) as usize;
             let count = (end - offset) as usize;
             let mut guard = self.shared.page_cache.lock();
-            if let Some(page) = guard.get_mut(&page_key) {
+            if let Some(page) = guard.get_mut(page_key) {
                 let read = dst.write(&page.data()[page_offset..page_offset + count])?;
                 return Ok(read);
             }
         }
+        self.read_at_pages(dst, offset, end)
+    }
+
+    #[inline(never)]
+    fn read_at_in_memory(
+        &self,
+        mut dst: impl Write + IoBufMut,
+        offset: u64,
+        end: u64,
+    ) -> VfsResult<usize> {
+        // Reading a hole must work even when the mount has no free pages.
+        static ZERO: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
+        let mut pos = offset;
+        while pos < end {
+            let pn = (pos / PAGE_SIZE as u64) as u32;
+            let start = pos as usize % PAGE_SIZE;
+            let count = (PAGE_SIZE - start).min((end - pos) as usize);
+            let n = self.with_page(pn, |page| {
+                let data: &[u8] = match page {
+                    Some(page) => page.data(),
+                    None => &ZERO,
+                };
+                dst.write(&data[start..start + count])
+            })?;
+            pos += n as u64;
+            if n < count {
+                break;
+            }
+        }
+        Ok((pos - offset) as usize)
+    }
+
+    #[inline(never)]
+    fn read_at_pages(
+        &self,
+        mut dst: impl Write + IoBufMut,
+        offset: u64,
+        end: u64,
+    ) -> VfsResult<usize> {
         self.with_pages(
             offset..end,
-            |_| Ok(0),
+            |_| Ok((0, None)),
             |read, page, range| {
                 let len = range.end - range.start;
                 dst.write(&page.data()[range.start..range.end])?;
@@ -702,10 +1210,17 @@ impl CachedFile {
         )
     }
 
-    fn write_at_locked(&self, mut buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+    #[inline(always)]
+    fn write_at_locked(&self, buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         if self.in_memory {
-            return self.write_at_prefix_locked(buf, offset);
+            self.write_at_prefix_locked(buf, offset)
+        } else {
+            self.write_at_disk_locked(buf, offset)
         }
+    }
+
+    #[inline(always)]
+    fn write_at_disk_locked(&self, mut buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         let end = offset + buf.remaining() as u64;
         let start_page = offset / PAGE_SIZE as u64;
         if end > offset
@@ -716,9 +1231,9 @@ impl CachedFile {
             let count = (end - offset) as usize;
             let file = self.inner.entry().as_file()?;
             let mut guard = self.shared.page_cache.lock();
-            let len = file.len()?;
+            let len = self.file_len(file)?;
             if end <= len
-                && let Some(page) = guard.get_mut(&page_key)
+                && let Some(page) = guard.get_mut(page_key)
             {
                 let read = buf.read(&mut page.data()[page_offset..page_offset + count])?;
                 if read > 0 {
@@ -726,21 +1241,78 @@ impl CachedFile {
                 }
                 return Ok(read);
             }
-            self.extend_len_locked(file, &mut guard, len, end)?;
-            let page = self.page_or_insert(file, &mut guard, page_key)?.0;
-            let read = buf.read(&mut page.data()[page_offset..page_offset + count])?;
-            if read > 0 || (end > len && len / PAGE_SIZE as u64 == start_page) {
-                page.dirty = true;
-            }
-            return Ok(read);
+            return self.write_at_disk_extend(
+                buf,
+                offset,
+                end,
+                page_key,
+                page_offset,
+                start_page * PAGE_SIZE as u64,
+                count,
+                file,
+                len,
+                guard,
+            );
         }
+        self.write_at_disk_pages(buf, offset, end)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn write_at_disk_extend(
+        &self,
+        mut buf: impl Read + IoBuf,
+        offset: u64,
+        end: u64,
+        page_key: u32,
+        page_offset: usize,
+        page_start: u64,
+        count: usize,
+        file: &FileNode,
+        len: u64,
+        mut guard: MutexGuard<'_, PageCacheMap>,
+    ) -> VfsResult<usize> {
+        if end > len {
+            self.extend_file_len(file, len, end)?;
+            let old_last_page = (len / PAGE_SIZE as u64) as u32;
+            if old_last_page != page_key {
+                zero_cached_tail_page(&mut guard, len, end);
+            }
+        }
+        let page = match guard.get_mut(page_key) {
+            Some(page) => page,
+            None => {
+                let skip_read = page_start >= len;
+                self.page_or_insert(file, &mut guard, page_key, skip_read, true, false)?.0
+            }
+        };
+        write_into_cached_page(
+            &mut buf,
+            page,
+            page_start,
+            page_offset,
+            count,
+            len,
+            offset,
+            end,
+        )
+    }
+
+    #[inline(never)]
+    fn write_at_disk_pages(
+        &self,
+        mut buf: impl Read + IoBuf,
+        offset: u64,
+        end: u64,
+    ) -> VfsResult<usize> {
         self.with_pages(
             offset..end,
             |file| {
                 // A sparse write can expose the cached tail of a truncated file.
                 let mut cache = self.shared.page_cache.lock();
-                self.extend_len_locked(file, &mut cache, file.len()?, end)?;
-                Ok(0)
+                let old_len = self.file_len(file)?;
+                self.extend_len_locked(file, &mut cache, old_len, end)?;
+                Ok((0, Some(old_len)))
             },
             |written, page, range| {
                 let len = range.end - range.start;
@@ -754,8 +1326,20 @@ impl CachedFile {
     }
 
     /// Writes `buf` to the file at `offset`.
+    #[inline(always)]
     pub fn write_at(&self, buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         let _guard = self.append_lock.read();
+        self.write_at_locked(buf, offset)
+    }
+
+    /// Writes while the caller already serializes this handle's cursor with
+    /// `append`/`write`, so the shared append lock is unnecessary.
+    #[inline(always)]
+    pub(crate) fn write_at_locked_unlocked(
+        &self,
+        buf: impl Read + IoBuf,
+        offset: u64,
+    ) -> VfsResult<usize> {
         self.write_at_locked(buf, offset)
     }
 
@@ -763,22 +1347,15 @@ impl CachedFile {
     fn extend_len_locked(
         &self,
         file: &FileNode,
-        cache: &mut LruCache<u32, PageCache>,
+        cache: &mut PageCacheMap,
         old_len: u64,
         len: u64,
     ) -> VfsResult<()> {
         if len <= old_len {
             return Ok(());
         }
-        file.set_len(len)?;
-
-        let old_last_page = (old_len / PAGE_SIZE as u64) as u32;
-        if let Some(page) = cache.get_mut(&old_last_page) {
-            let page_start = old_last_page as u64 * PAGE_SIZE as u64;
-            let old_page_offset = (old_len - page_start) as usize;
-            let new_page_offset = (len - page_start).min(PAGE_SIZE as u64) as usize;
-            page.data()[old_page_offset..new_page_offset].fill(0);
-        }
+        self.extend_file_len(file, old_len, len)?;
+        zero_cached_tail_page(cache, old_len, len);
         Ok(())
     }
 
@@ -835,16 +1412,25 @@ impl CachedFile {
 
             let result = (|| {
                 let mut cache = self.shared.page_cache.lock();
-                let old_len = file.len()?;
-                {
-                    let (page, _) = self.page_or_insert(file, &mut cache, page_number)?;
-                    if page_start >= old_len {
-                        page.data().fill(0);
+                let old_len = self.file_len(file)?;
+                if end > old_len {
+                    self.extend_file_len(file, old_len, end)?;
+                    let old_last_page = (old_len / PAGE_SIZE as u64) as u32;
+                    if old_last_page != page_number {
+                        zero_cached_tail_page(&mut cache, old_len, end);
                     }
                 }
-                self.extend_len_locked(file, &mut cache, old_len, end)?;
-                let page = cache.get_mut(&page_number).unwrap();
+                let page = match cache.get_mut(page_number) {
+                    Some(page) => page,
+                    None => {
+                        let skip_read = page_start >= old_len;
+                        self.page_or_insert(file, &mut cache, page_number, skip_read, true, false)?.0
+                    }
+                };
                 page.data()[page_offset..page_offset + read].copy_from_slice(&buf[..read]);
+                if end > old_len && offset > old_len {
+                    zero_unwritten_extension(page.data(), page_start, old_len, offset, end, read);
+                }
                 if !self.in_memory {
                     page.dirty = true;
                 }
@@ -865,6 +1451,7 @@ impl CachedFile {
     ///
     /// Unlike [`write_at`](Self::write_at), a read error after some bytes have
     /// been obtained returns the successfully written prefix.
+    #[inline(always)]
     pub fn write_at_prefix(&self, buf: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         let _guard = self.append_lock.read();
         self.write_at_prefix_locked(buf, offset)
@@ -874,7 +1461,7 @@ impl CachedFile {
     pub fn append(&self, buf: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
         let _guard = self.append_lock.write();
         let file = self.inner.entry().as_file()?;
-        let len = file.len()?;
+        let len = self.file_len(file)?;
         self.write_at_locked(buf, len)
             .map(|written| (written, len + written as u64))
     }
@@ -892,7 +1479,7 @@ impl CachedFile {
         let mut added = Vec::new();
         let result = (|| {
             for pn in (range.start / size) as u32..=last {
-                if !cache.contains(&pn) {
+                if !cache.contains(pn) {
                     // Unmetered tmpfs has no quota to reserve. Keep its sparse backing.
                     let Some(charge) = self.inner.filesystem().reserve_page()? else {
                         break;
@@ -913,7 +1500,7 @@ impl CachedFile {
         if result.is_err() {
             // Existing pages, including reservations by earlier calls, must survive.
             for pn in added {
-                cache.pop(&pn);
+                cache.pop(pn);
             }
         }
         result
@@ -931,7 +1518,7 @@ impl CachedFile {
         }
         let size = PAGE_SIZE as u64;
         let mut remove = Vec::new();
-        for (&pn, _) in cache.iter() {
+        for pn in cache.keys() {
             let start = u64::from(pn) * size;
             if range.start <= start && start + size <= range.end {
                 remove.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
@@ -939,11 +1526,11 @@ impl CachedFile {
             }
         }
         for pn in remove {
-            cache.pop(&pn);
+            cache.pop(pn);
         }
         for pn in [range.start / size, (range.end - 1) / size] {
             if let Ok(key) = u32::try_from(pn)
-                && let Some(page) = cache.get_mut(&key)
+                && let Some(page) = cache.get_mut(key)
             {
                 let start = range.start.saturating_sub(pn * size) as usize;
                 let end = (range.end - pn * size).min(size) as usize;
@@ -973,12 +1560,11 @@ impl CachedFile {
             // new length
             // TODO(mivik): can this be more efficient?
             let keys = guard
-                .iter()
-                .map(|(k, _)| *k)
-                .filter(|it| u64::from(*it) * PAGE_SIZE as u64 >= len)
+                .keys()
+                .filter(|&pn| u64::from(pn) * PAGE_SIZE as u64 >= len)
                 .collect::<Vec<_>>();
             for pn in keys {
-                if let Some(mut page) = guard.pop(&pn)
+                if let Some(mut page) = guard.pop(pn)
                     && !self.in_memory
                 {
                     // Don't write back pages since they're discarded
@@ -999,29 +1585,27 @@ impl CachedFile {
             // writeback must still flush every page in the cache.
             let retain = pages.try_reserve(guard.len()).is_ok();
             loop {
-                let Some(pn) = guard.peek_lru().map(|(&pn, _)| pn) else {
+                let Some(pn) = guard.next_victim() else {
                     break;
                 };
                 {
-                    let page = guard.get_mut(&pn).unwrap();
+                    let page = guard.get_mut(pn).unwrap();
                     self.shared.evict_page(file, pn, page)?;
                 }
-                if let Some(page) = guard.pop(&pn)
+                if let Some(page) = guard.pop(pn)
                     && retain
                 {
                     pages.push((pn, page));
                 }
             }
+            materialize_len(file)?;
             file.sync(false)?;
         }
         Ok(pages)
     }
 
     fn discard_pages(&self) {
-        let mut guard = self.shared.page_cache.lock();
-        while let Some((_, mut page)) = guard.pop_lru() {
-            page.dirty = false;
-        }
+        self.shared.page_cache.lock().clear_discard();
     }
 
     /// Flushes all cached pages back to disk.
@@ -1036,9 +1620,9 @@ impl CachedFile {
             // Unmapped ext4 files can retain clean pages across fsync. A failed
             // or short write leaves the page dirty for retry and never drops
             // cached dirty data.
-            for (&pn, page) in guard.iter_mut() {
+            guard.try_for_each_mut(|pn, page| {
                 if !page.dirty {
-                    continue;
+                    return Ok(());
                 }
                 let page_start = pn as u64 * PAGE_SIZE as u64;
                 let len = (file.len()?.saturating_sub(page_start)).min(PAGE_SIZE as u64) as usize;
@@ -1046,7 +1630,9 @@ impl CachedFile {
                     write_page_fully(file, &page.data()[..len], page_start)?;
                 }
                 page.dirty = false;
-            }
+                Ok(())
+            })?;
+            materialize_len(file)?;
             file.sync(data_only)?;
             return Ok(());
         }
@@ -1054,15 +1640,16 @@ impl CachedFile {
         // which notifies listeners once for each page actually removed. Flush
         // in place before popping so a write failure keeps dirty pages cached.
         loop {
-            let Some(pn) = guard.peek_lru().map(|(&pn, _)| pn) else {
+            let Some(pn) = guard.next_victim() else {
                 break;
             };
             {
-                let page = guard.get_mut(&pn).unwrap();
+                let page = guard.get_mut(pn).unwrap();
                 self.shared.evict_page(file, pn, page)?;
             }
-            guard.pop(&pn);
+            guard.pop(pn);
         }
+        materialize_len(file)?;
         file.sync(data_only)?;
         Ok(())
     }
@@ -1091,10 +1678,11 @@ impl Drop for CachedFile {
         };
         let mut slot = data.0.lock();
         let last = self.shared.handles.fetch_sub(1, Ordering::AcqRel) == 1;
-        let current = slot
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .is_some_and(|shared| Arc::ptr_eq(&shared, &self.shared));
+        let current = matches!(
+            slot.as_ref(),
+            Some(DiskCacheState::Active(shared))
+                if shared.upgrade().is_some_and(|shared| Arc::ptr_eq(&shared, &self.shared))
+        );
         if !current {
             if last && let Err(err) = self.sync(false) {
                 warn!("Failed to sync file on drop: {err:?}");
@@ -1105,14 +1693,20 @@ impl Drop for CachedFile {
             // Another handle or mapping still owns this cache.
             return;
         }
-        *slot = None;
         if !reopen_cache::is_valid(&self.inner) {
+            *slot = None;
             self.discard_pages();
             return;
         }
         match self.flush_pages_for_close() {
-            Ok(pages) => reopen_cache::park(&self.inner, pages),
-            Err(err) => warn!("Failed to sync file on drop: {err:?}"),
+            Ok(pages) => {
+                *slot = None;
+                reopen_cache::park(&self.inner, pages);
+            }
+            Err(err) => {
+                warn!("Failed to sync file on drop: {err:?}");
+                *slot = Some(DiskCacheState::Retained(self.shared.clone()));
+            }
         }
     }
 }
@@ -1121,15 +1715,16 @@ fn flush_and_clear_shared(location: &Location, shared: &Arc<CachedFileShared>) -
     let file = location.entry().as_file()?;
     let mut guard = shared.page_cache.lock();
     loop {
-        let Some(pn) = guard.peek_lru().map(|(&pn, _)| pn) else {
+        let Some(pn) = guard.next_victim() else {
             break;
         };
         {
-            let page = guard.get_mut(&pn).unwrap();
+            let page = guard.get_mut(pn).unwrap();
             shared.evict_page(file, pn, page)?;
         }
-        guard.pop(&pn);
+        guard.pop(pn);
     }
+    materialize_len(file)?;
     file.sync(false)?;
     Ok(())
 }
@@ -1149,18 +1744,21 @@ fn with_direct_coherence<T>(
         let mut guard = location.user_data();
         guard.get_or_insert_with(DiskFileData::new)
     };
-    let slot = data.0.lock();
-    let flush_active = || -> VfsResult<()> {
-        if let Some(shared) = slot.as_ref().and_then(Weak::upgrade) {
+    let mut slot = data.0.lock();
+    let flush_active = |slot: &mut Option<DiskCacheState>| -> VfsResult<()> {
+        if let Some(shared) = DiskFileData::upgrade(slot.as_ref()) {
             flush_and_clear_shared(location, &shared)?;
+            if matches!(slot.as_ref(), Some(DiskCacheState::Retained(_))) {
+                *slot = None;
+            }
         }
         Ok(())
     };
-    let before = flush_active();
+    let before = flush_active(&mut slot);
     reopen_cache::note_change(location);
     before?;
     let result = f(location);
-    let after = flush_active();
+    let after = flush_active(&mut slot);
     reopen_cache::note_change(location);
     match result {
         Err(err) => Err(err),
@@ -1190,6 +1788,7 @@ impl FileBackend {
     }
 
     /// Reads data from the file at `offset` into `dst`.
+    #[inline(always)]
     pub fn read_at(&self, mut dst: impl Write + IoBufMut, mut offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.read_at(dst, offset),
@@ -1203,7 +1802,18 @@ impl FileBackend {
         }
     }
 
+    /// Writes `src` to the file at `offset` while the caller already holds
+    /// this handle's cursor serialization (`File::write` non-append path).
+    #[inline(always)]
+    pub(crate) fn write_at_cursor(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+        match self {
+            Self::Cached(cached) => cached.write_at_locked_unlocked(src, offset),
+            Self::Direct(_) => self.write_at(src, offset),
+        }
+    }
+
     /// Writes `src` to the file at `offset`.
+    #[inline(always)]
     pub fn write_at(&self, mut src: impl Read + IoBuf, mut offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.write_at(src, offset),
@@ -1224,6 +1834,7 @@ impl FileBackend {
     ///
     /// A read error after some bytes have been obtained returns the successfully
     /// written prefix instead of discarding it.
+    #[inline(always)]
     pub fn write_at_prefix(&self, mut src: impl Read + IoBuf, mut offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.write_at_prefix(src, offset),
@@ -1287,6 +1898,7 @@ impl FileBackend {
     }
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
+    #[inline(always)]
     pub fn append(&self, mut src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
         match self {
             Self::Cached(cached) => cached.append(src),
@@ -1337,11 +1949,11 @@ pub struct File {
     inner: FileBackend,
     flags: AtomicU8,
     position: Option<Mutex<u64>>,
-    #[cfg(feature = "times")]
-    access_flags: AtomicU8,
 }
 
 impl File {
+    const TIME_READ: u8 = 1 << 5;
+    const TIME_WRITE: u8 = 1 << 6;
     /// Creates a new [`File`] from a [`FileBackend`] and access flags.
     pub fn new(inner: FileBackend, flags: FileFlags) -> Self {
         let position = if inner.location().flags().contains(NodeFlags::STREAM) {
@@ -1357,8 +1969,6 @@ impl File {
             inner,
             flags: AtomicU8::new(flags.bits()),
             position,
-            #[cfg(feature = "times")]
-            access_flags: AtomicU8::new(0),
         }
     }
 
@@ -1398,7 +2008,7 @@ impl File {
 
     /// Returns the current access and status flags of this open file.
     pub fn flags(&self) -> FileFlags {
-        FileFlags::from_bits_retain(self.flags.load(Ordering::Relaxed))
+        FileFlags::from_bits_retain(self.flags.load(Ordering::Relaxed) & 0x1f)
     }
 
     /// Changes append mode without changing the original access rights.
@@ -1424,11 +2034,13 @@ impl File {
     }
 
     /// Reads a number of bytes starting from a given offset.
+    #[inline(always)]
     pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
         self.access(FileFlags::READ)?.read_at(dst, offset)
     }
 
     /// Writes a number of bytes starting from a given offset.
+    #[inline(always)]
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         self.access(FileFlags::WRITE)?.write_at(src, offset)
     }
@@ -1437,8 +2049,26 @@ impl File {
     ///
     /// If reading `src` fails after some bytes have been obtained, returns the
     /// successfully written prefix.
+    #[inline(always)]
     pub fn write_at_prefix(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         self.access(FileFlags::WRITE)?.write_at_prefix(src, offset)
+    }
+
+    /// Records a read/write access in the same atomic word as the flags.
+    #[cfg(feature = "times")]
+    #[inline(always)]
+    fn mark_flags(&self, mask: u8) -> FileFlags {
+        let raw = self.flags.load(Ordering::Relaxed);
+        if raw & mask != mask {
+            self.flags.fetch_or(mask, Ordering::Release);
+        }
+        FileFlags::from_bits_retain(raw & 0x1f)
+    }
+
+    #[cfg(not(feature = "times"))]
+    #[inline(always)]
+    fn mark_flags(&self, _mask: u8) -> FileFlags {
+        self.flags()
     }
 
     /// Attempts to sync OS-internal file content and metadata to disk.
@@ -1451,41 +2081,42 @@ impl File {
     }
 
     /// Reads data from the current position, advancing the cursor.
+    #[inline(always)]
     pub fn read(&self, dst: impl Write + IoBufMut) -> axio::Result<usize> {
-        #[cfg(feature = "times")]
-        {
-            self.access_flags.fetch_or(1, Ordering::AcqRel);
+        let flags = self.mark_flags(Self::TIME_READ);
+        if !flags.contains(FileFlags::READ) || flags.contains(FileFlags::PATH) {
+            return Err(VfsError::BadFileDescriptor.into());
         }
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
-            self.read_at(dst, *pos).inspect(|n| {
+            self.inner.read_at(dst, *pos).inspect(|n| {
                 *pos += *n as u64;
             })
         } else {
-            self.read_at(dst, 0)
+            self.inner.read_at(dst, 0)
         }
     }
 
     /// Writes data at the current position (or appends), advancing the cursor.
+    #[inline(always)]
     pub fn write(&self, src: impl Read + IoBuf) -> axio::Result<usize> {
-        #[cfg(feature = "times")]
-        {
-            self.access_flags.fetch_or(3, Ordering::AcqRel);
+        let flags = self.mark_flags(Self::TIME_READ | Self::TIME_WRITE);
+        if !flags.contains(FileFlags::WRITE) || flags.contains(FileFlags::PATH) {
+            return Err(VfsError::BadFileDescriptor.into());
         }
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
-            if let Ok(f) = self.access(FileFlags::WRITE | FileFlags::APPEND) {
-                f.append(src).map(|(written, new_size)| {
-                    *pos = new_size;
-                    written
-                })
+            if flags.contains(FileFlags::APPEND) {
+                let (written, new_size) = self.inner.append(src)?;
+                *pos = new_size;
+                Ok(written)
             } else {
-                self.write_at(src, *pos).inspect(|n| {
-                    *pos += *n as u64;
-                })
+                let written = self.inner.write_at_cursor(src, *pos)?;
+                *pos += written as u64;
+                Ok(written)
             }
         } else {
-            self.write_at(src, 0)
+            Ok(self.inner.write_at(src, 0)?)
         }
     }
 
@@ -1549,13 +2180,13 @@ impl Pollable for File {
 #[cfg(feature = "times")]
 impl Drop for File {
     fn drop(&mut self) {
-        let flags = self.access_flags.load(Ordering::Acquire);
-        if flags != 0 {
+        let flags = self.flags.load(Ordering::Acquire);
+        if flags & (Self::TIME_READ | Self::TIME_WRITE) != 0 {
             let mut update = axfs_ng_vfs::MetadataUpdate::default();
-            if flags & 1 != 0 {
+            if flags & Self::TIME_READ != 0 {
                 update.atime = Some(axhal::time::wall_time());
             }
-            if flags & 2 != 0 {
+            if flags & Self::TIME_WRITE != 0 {
                 update.mtime = Some(axhal::time::wall_time());
             }
             if let Err(err) = self.inner.location().update_metadata(update) {
@@ -1741,14 +2372,14 @@ mod reopen_cache {
 
     pub(super) fn reclaim_pressure() {
         let limit = CACHE_GROWTH_LIMIT / PAGE_SIZE;
-        if global_allocator().usages().get(UsageKind::PageCache) < CACHE_GROWTH_LIMIT
+        if global_allocator().usage(UsageKind::PageCache) < CACHE_GROWTH_LIMIT
             && global_allocator().available_pages() >= limit
         {
             return;
         }
         with_cache(|cache| {
             while cache.total_pages > 0
-                && (global_allocator().usages().get(UsageKind::PageCache) >= CACHE_GROWTH_LIMIT
+                && (global_allocator().usage(UsageKind::PageCache) >= CACHE_GROWTH_LIMIT
                     || global_allocator().available_pages() < limit)
             {
                 let Some((_, old)) = cache.files.pop_lru() else {
