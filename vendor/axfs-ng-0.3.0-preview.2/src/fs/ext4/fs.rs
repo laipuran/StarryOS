@@ -4,13 +4,13 @@ use alloc::{
 };
 use core::{
     cell::OnceCell,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use axdriver::AxBlockDevice;
 use axfs_ng_vfs::{
-    DirEntry, DirNode, Filesystem, FilesystemOps, Metadata, NodeUserData, Reference, StatFs,
-    TypeMap, VfsResult, path::MAX_NAME_LEN,
+    DirEntry, DirNode, FileLengthCache, Filesystem, FilesystemOps, Metadata, NodeUserData,
+    Reference, StatFs, TypeMap, VfsResult, path::MAX_NAME_LEN,
 };
 use kspin::{SpinNoPreempt as Mutex, SpinNoPreemptGuard as MutexGuard};
 use lwext4_rust::{FsConfig, ffi::EXT4_ROOT_INO};
@@ -23,7 +23,6 @@ use super::{
 const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 256 };
 
 static NEXT_FS_ID: AtomicU64 = AtomicU64::new(1);
-const UNKNOWN_LENGTH: u64 = u64::MAX;
 
 /// Stable identity of an ext4 inode for the bounded reopen page cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,9 +36,8 @@ pub(crate) struct InodeCacheKey {
 pub(crate) struct InodeCacheState {
     key: InodeCacheKey,
     user_data: NodeUserData,
-    invalidated: AtomicBool,
     version: AtomicU64,
-    length: AtomicU64,
+    length: Arc<FileLengthCache>,
     metadata: Mutex<Option<Metadata>>,
 }
 
@@ -53,7 +51,7 @@ impl InodeCacheState {
     }
 
     pub(crate) fn is_valid(&self) -> bool {
-        !self.invalidated.load(Ordering::Acquire)
+        self.length.is_valid()
     }
 
     pub(crate) fn version(&self) -> u64 {
@@ -64,30 +62,50 @@ impl InodeCacheState {
         self.version.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub(crate) fn cached_len(&self) -> Option<u64> {
-        if !self.is_valid() {
-            return None;
-        }
-        let len = self.length.load(Ordering::Acquire);
-        (len != UNKNOWN_LENGTH).then_some(len)
+    pub(crate) fn length_cache(&self) -> Arc<FileLengthCache> {
+        self.length.clone()
     }
 
+    #[inline(always)]
+    pub(crate) fn cached_len(&self) -> Option<u64> {
+        self.length.cached_len()
+    }
+
+    #[inline(always)]
     pub(crate) fn set_cached_len(&self, len: u64) {
-        if !self.is_valid() {
-            return;
-        }
-        self.length.store(len, Ordering::Release);
+        self.length.set_len(len);
+    }
+
+    #[inline(always)]
+    pub(crate) fn update_cached_len_unchecked(&self, len: u64) {
+        self.length.set_len(len);
     }
 
     pub(crate) fn clear_cached_len(&self) {
-        self.length.store(UNKNOWN_LENGTH, Ordering::Release);
+        self.length.clear_len();
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_retired_generation(&self) -> bool {
+        self.length.has_retired()
+    }
+
+    fn mark_retired_generation(&self) {
+        self.length.mark_retired();
     }
 
     pub(crate) fn cached_metadata(&self) -> Option<Metadata> {
         if !self.is_valid() {
             return None;
         }
-        self.metadata.lock().clone()
+        let mut metadata = self.metadata.lock().clone()?;
+        // A deferred logical extension may not be materialized in the on-disk
+        // inode yet; keep cached read-only metadata consistent with the
+        // shared logical length hint.
+        if let Some(len) = self.length.cached_len() {
+            metadata.size = len;
+        }
+        Some(metadata)
     }
 
     pub(crate) fn set_cached_metadata(&self, metadata: Metadata) {
@@ -101,8 +119,7 @@ impl InodeCacheState {
     }
 
     fn invalidate(&self) {
-        self.invalidated.store(true, Ordering::Release);
-        self.clear_cached_len();
+        self.length.invalidate();
         self.invalidate_metadata();
         self.mark_changed();
     }
@@ -169,9 +186,8 @@ impl Ext4Filesystem {
                 generation,
             },
             user_data: NodeUserData::new(TypeMap::new()),
-            invalidated: AtomicBool::new(false),
             version: AtomicU64::new(0),
-            length: AtomicU64::new(UNKNOWN_LENGTH),
+            length: Arc::new(FileLengthCache::new()),
             metadata: Mutex::new(None),
         });
         table.entries.insert(
@@ -236,24 +252,23 @@ impl Ext4Filesystem {
 
     /// Retires an inode identity before the ext4 inode number can be reused.
     pub(crate) fn reset_inode_cache(&self, ino: u32) {
-        let old = {
+        let key = {
             let mut table = self.inode_cache.lock();
             table.entries.remove(&ino).map(|slot| {
-                let state = slot.state.upgrade();
-                (
-                    InodeCacheKey {
-                        fs: self.id,
-                        ino,
-                        generation: slot.generation,
-                    },
-                    state,
-                )
+                if let Some(state) = slot.state.upgrade() {
+                    state.invalidate();
+                    // Mark before releasing the table lock so a live old handle
+                    // cannot miss the marker while a new generation is created.
+                    state.mark_retired_generation();
+                }
+                InodeCacheKey {
+                    fs: self.id,
+                    ino,
+                    generation: slot.generation,
+                }
             })
         };
-        if let Some((key, state)) = old {
-            if let Some(state) = state {
-                state.invalidate();
-            }
+        if let Some(key) = key {
             crate::highlevel::invalidate_reopen_cache_key(key);
         }
     }

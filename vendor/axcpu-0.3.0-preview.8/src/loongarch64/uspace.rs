@@ -5,6 +5,7 @@ use core::ops::{Deref, DerefMut};
 use loongArch64::register::{
     badi, badv,
     estat::{self, Exception, Trap},
+    tlbrera,
 };
 use memory_addr::VirtAddr;
 
@@ -46,6 +47,18 @@ impl UserContext {
         unsafe { enter_user(self) };
 
         let estat = estat::read();
+        if estat.ecode() == Exception::Syscall as usize && !tlbrera::read().is_tlbr() {
+            // Preserve `Estat::cause`'s machine-error priority check.
+            let merrctl: usize;
+            unsafe {
+                core::arch::asm!("csrrd {},{}", out(reg) merrctl, const 0x90);
+            }
+            if merrctl & 1 == 0 {
+                self.era += 4;
+                crate::asm::enable_irqs();
+                return ReturnReason::Syscall;
+            }
+        }
 
         let ret = match estat.cause() {
             Trap::Interrupt(_) => {

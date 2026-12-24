@@ -41,11 +41,16 @@ pub fn clear_zombie_signal_info(pid: Pid) {
     ZOMBIE_SIGNAL_TABLE.write().remove(&pid);
 }
 
+#[inline(always)]
 pub fn check_signals(
     thr: &Thread,
     uctx: &mut UserContext,
     restore_blocked: Option<SignalSet>,
 ) -> bool {
+    if !thr.signal.has_pending_hint() {
+        return false;
+    }
+
     let mut write_user = |addr: usize, buf: &[u8]| -> bool {
         if check_access(addr, buf.len()).is_err() {
             return false;
@@ -143,6 +148,9 @@ pub fn block_next_signal() {
 }
 
 pub fn unblock_next_signal() -> bool {
+    if !BLOCK_NEXT_SIGNAL_CHECK.load(Ordering::Relaxed) {
+        return false;
+    }
     BLOCK_NEXT_SIGNAL_CHECK.swap(false, Ordering::Relaxed)
 }
 

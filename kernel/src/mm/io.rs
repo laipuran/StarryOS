@@ -5,7 +5,9 @@ use axerrno::{AxError, AxResult};
 use axio::prelude::*;
 use bytemuck::AnyBitPattern;
 use memory_addr::PAGE_SIZE_4K;
-use starry_vm::{VmPtr, vm_read_slice, vm_write_slice};
+use starry_vm::VmPtr;
+
+use crate::mm::{copy_from_user, copy_to_user};
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, AnyBitPattern)]
@@ -109,6 +111,7 @@ impl IoVectorBufIo {
 }
 
 impl Read for IoVectorBufIo {
+    #[inline(always)]
     fn read(&mut self, buf: &mut [u8]) -> AxResult<usize> {
         let mut count = 0;
         loop {
@@ -121,7 +124,7 @@ impl Read for IoVectorBufIo {
             if len == 0 {
                 break;
             }
-            vm_read_slice(iov.iov_base.wrapping_add(self.offset), unsafe {
+            copy_from_user(iov.iov_base.wrapping_add(self.offset), unsafe {
                 mem::transmute::<&mut [u8], &mut [MaybeUninit<u8>]>(&mut buf[count..count + len])
             })?;
             self.offset += len;
@@ -133,6 +136,7 @@ impl Read for IoVectorBufIo {
 }
 
 impl Write for IoVectorBufIo {
+    #[inline(always)]
     fn write(&mut self, buf: &[u8]) -> AxResult<usize> {
         let mut count = 0;
         loop {
@@ -145,7 +149,7 @@ impl Write for IoVectorBufIo {
             if len == 0 {
                 break;
             }
-            vm_write_slice(
+            copy_to_user(
                 iov.iov_base.wrapping_add(self.offset),
                 &buf[count..count + len],
             )?;
@@ -196,6 +200,7 @@ impl PwritevIoVectorBufIo {
 }
 
 impl Read for PwritevIoVectorBufIo {
+    #[inline(always)]
     fn read(&mut self, buf: &mut [u8]) -> AxResult<usize> {
         let mut count = 0;
         while count < buf.len() && self.inner.len > 0 {
@@ -221,7 +226,7 @@ impl Read for PwritevIoVectorBufIo {
                 break;
             }
 
-            if let Err(error) = vm_read_slice(ptr, unsafe {
+            if let Err(error) = copy_from_user(ptr, unsafe {
                 mem::transmute::<&mut [u8], &mut [MaybeUninit<u8>]>(&mut buf[count..count + len])
             }) {
                 let error = error.into();

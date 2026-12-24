@@ -2,9 +2,9 @@ use alloc::{borrow::ToOwned, string::String, sync::Arc};
 use core::{any::Any, task::Context};
 
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileNodeOps, FilesystemOps,
-    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, NodeUserData,
-    Reference, VfsError, VfsResult, WeakDirEntry,
+    DeviceId, FileLengthCache, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileNodeOps,
+    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
+    NodeUserData, Reference, VfsError, VfsResult, WeakDirEntry,
 };
 use axpoll::{IoEvents, Pollable};
 use lwext4_rust::{FileAttr, InodeType};
@@ -90,6 +90,56 @@ impl Inode {
         self.fs.invalidate_metadata_for_inode(ino);
         Ok(())
     }
+
+    #[inline]
+    fn invalidate_other_length_if_retired(&self) {
+        if self.cache.has_retired_generation() {
+            self.fs
+                .invalidate_other_inode_length(self.ino, &self.cache);
+        }
+    }
+
+    #[inline(never)]
+    fn len_slow(&self) -> VfsResult<u64> {
+        if !self.cache_length {
+            return self
+                .fs
+                .lock()
+                .with_inode_ref(self.ino, |inode| Ok(inode.size()))
+                .map_err(into_vfs_err);
+        }
+        let mut fs = self.fs.lock();
+        if let Some(len) = self.cache.cached_len() {
+            return Ok(len);
+        }
+        let len = fs
+            .with_inode_ref(self.ino, |inode| Ok(inode.size()))
+            .map_err(into_vfs_err)?;
+        self.cache.set_cached_len(len);
+        Ok(len)
+    }
+
+    #[inline(never)]
+    fn set_len_deferred_slow(&self, len: u64) -> VfsResult<()> {
+        if !self.cache_length {
+            return self.set_len(len);
+        }
+        let old_len = match self.cache.cached_len() {
+            Some(old_len) => old_len,
+            None => {
+                if !self.cache.is_valid() {
+                    return self.set_len(len);
+                }
+                self.len()?
+            }
+        };
+        if len <= old_len {
+            return self.set_len(len);
+        }
+        self.cache.set_cached_len(len);
+        self.invalidate_other_length_if_retired();
+        Ok(())
+    }
 }
 
 impl NodeOps for Inode {
@@ -107,6 +157,11 @@ impl NodeOps for Inode {
         }
         let mut attr = FileAttr::default();
         fs.get_attr(self.ino, &mut attr).map_err(into_vfs_err)?;
+        let size = if self.cache_length {
+            self.cache.cached_len().unwrap_or(attr.size)
+        } else {
+            attr.size
+        };
         let metadata = Metadata {
             inode: self.ino as _,
             device: attr.device,
@@ -115,7 +170,7 @@ impl NodeOps for Inode {
             node_type: into_vfs_type(attr.node_type),
             uid: attr.uid,
             gid: attr.gid,
-            size: attr.size,
+            size,
             block_size: attr.block_size,
             blocks: attr.blocks,
             rdev: DeviceId::default(),
@@ -152,25 +207,12 @@ impl NodeOps for Inode {
     }
 
     fn len(&self) -> VfsResult<u64> {
-        if !self.cache_length {
-            return self
-                .fs
-                .lock()
-                .with_inode_ref(self.ino, |inode| Ok(inode.size()))
-                .map_err(into_vfs_err);
+        if self.cache_length {
+            if let Some(len) = self.cache.cached_len() {
+                return Ok(len);
+            }
         }
-        if let Some(len) = self.cache.cached_len() {
-            return Ok(len);
-        }
-        let mut fs = self.fs.lock();
-        if let Some(len) = self.cache.cached_len() {
-            return Ok(len);
-        }
-        let len = fs
-            .with_inode_ref(self.ino, |inode| Ok(inode.size()))
-            .map_err(into_vfs_err)?;
-        self.cache.set_cached_len(len);
-        Ok(len)
+        self.len_slow()
     }
 
     fn filesystem(&self) -> &dyn FilesystemOps {
@@ -206,18 +248,16 @@ impl FileNodeOps for Inode {
         let mut fs = self.fs.lock();
         let old_len = self.cache.cached_len();
         let result = fs.write_at(self.ino, buf, offset);
-        self.fs
-            .invalidate_other_inode_length(self.ino, &self.cache);
         self.cache.invalidate_metadata();
-        match &result {
-            Ok(written) => {
-                if let Some(old_len) = old_len {
-                    let end = offset.saturating_add(*written as u64);
-                    self.cache.set_cached_len(old_len.max(end));
-                }
-            }
-            Err(_) => self.cache.clear_cached_len(),
+        self.invalidate_other_length_if_retired();
+        if let Ok(written) = &result
+            && let Some(old_len) = old_len
+        {
+            let end = offset.saturating_add(*written as u64);
+            self.cache.set_cached_len(old_len.max(end));
         }
+        // Keep the cached logical length on failure so deferred extension
+        // remains visible and can be retried by the next writeback.
         result.map_err(into_vfs_err)
     }
 
@@ -227,14 +267,11 @@ impl FileNodeOps for Inode {
             .with_inode_ref(self.ino, |inode| Ok(inode.size()))
             .map_err(into_vfs_err)?;
         let result = fs.write_at(self.ino, buf, length);
-        self.fs
-            .invalidate_other_inode_length(self.ino, &self.cache);
         self.cache.invalidate_metadata();
-        match &result {
-            Ok(written) => self
-                .cache
-                .set_cached_len(length.saturating_add(*written as u64)),
-            Err(_) => self.cache.clear_cached_len(),
+        self.invalidate_other_length_if_retired();
+        if let Ok(written) = &result {
+            self.cache
+                .set_cached_len(length.saturating_add(*written as u64));
         }
         let written = result.map_err(into_vfs_err)?;
         Ok((written, length + written as u64))
@@ -243,14 +280,44 @@ impl FileNodeOps for Inode {
     fn set_len(&self, len: u64) -> VfsResult<()> {
         let mut fs = self.fs.lock();
         let result = fs.set_len(self.ino, len);
-        self.fs
-            .invalidate_other_inode_length(self.ino, &self.cache);
         self.cache.invalidate_metadata();
-        match &result {
-            Ok(()) => self.cache.set_cached_len(len),
-            Err(_) => self.cache.clear_cached_len(),
+        self.invalidate_other_length_if_retired();
+        if result.is_ok() {
+            self.cache.set_cached_len(len);
         }
+        // On failure keep the previous logical length for retry.
         result.map_err(into_vfs_err)
+    }
+
+    fn set_len_deferred(&self, len: u64) -> VfsResult<()> {
+        if self.cache_length
+            && let Some(old_len) = self.cache.cached_len()
+            && len > old_len
+        {
+            self.cache.update_cached_len_unchecked(len);
+            if !self.cache.has_retired_generation() {
+                return Ok(());
+            }
+            self.invalidate_other_length_if_retired();
+            return Ok(());
+        }
+        self.set_len_deferred_slow(len)
+    }
+
+    fn length_cache(&self) -> Option<Arc<FileLengthCache>> {
+        if self.cache_length {
+            Some(self.cache.length_cache())
+        } else {
+            None
+        }
+    }
+
+    fn notify_retired_len_update(&self) {
+        self.invalidate_other_length_if_retired();
+    }
+
+    fn supports_deferred_len(&self) -> bool {
+        self.cache_length
     }
 
     fn set_symlink(&self, target: &str) -> VfsResult<()> {

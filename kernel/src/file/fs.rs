@@ -9,14 +9,17 @@ use core::{
 use axerrno::{AxError, AxResult};
 use axfs::{FS_CONTEXT, FsContext};
 use axfs_ng_vfs::{Location, Metadata, NodeFlags};
-use axio::{Seek, SeekFrom};
+use axio::{IoBuf, IoBufMut, Read, Seek, SeekFrom, Write};
 use axpoll::{IoEvents, Pollable};
 use axsync::Mutex;
 use axtask::future::{block_on, poll_io};
 use linux_raw_sys::general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 
-use super::{FileLike, Kstat, flock::Flock, get_file_like};
-use crate::file::{IoDst, IoSrc};
+use super::{FileLike, Kstat, flock::Flock, get_fd_object, get_file_like};
+use crate::{
+    file::{FdObject, IoDst, IoSrc},
+    mm::{VmBytes, VmBytesMut},
+};
 
 pub fn with_fs<R>(dirfd: c_int, f: impl FnOnce(&mut FsContext) -> AxResult<R>) -> AxResult<R> {
     let mut fs = FS_CONTEXT.lock();
@@ -163,6 +166,9 @@ pub struct File {
     inner: axfs::File,
     nonblock: AtomicBool,
     no_atime: bool,
+    blocking: bool,
+    /// `blocking && !no_atime`, the common regular-file I/O path.
+    direct_io: bool,
     offset_lock: Mutex<()>,
 }
 
@@ -176,6 +182,8 @@ impl File {
         no_atime: bool,
         lease: Option<super::lease::Lease>,
     ) -> Self {
+        let blocking = inner.location().flags().contains(NodeFlags::BLOCKING);
+        let direct_io = blocking && !no_atime;
         Self {
             flock: Flock::default(),
             ofd_locks: Default::default(),
@@ -184,6 +192,8 @@ impl File {
             inner,
             nonblock: AtomicBool::new(false),
             no_atime,
+            blocking,
+            direct_io,
             offset_lock: Mutex::new(()),
         }
     }
@@ -193,12 +203,13 @@ impl File {
     }
 
     fn is_blocking(&self) -> bool {
-        self.inner.location().flags().contains(NodeFlags::BLOCKING)
+        self.blocking
     }
 
-    fn read_inner(&self, dst: &mut IoDst) -> AxResult<usize> {
+    #[inline(always)]
+    fn read_inner<D: Write + IoBufMut + ?Sized>(&self, dst: &mut D) -> AxResult<usize> {
         if !self.no_atime {
-            return self.inner.read(dst);
+            return self.inner.read(&mut *dst);
         }
 
         // axfs-ng marks the file's access time for update on `read`. Use
@@ -210,13 +221,67 @@ impl File {
         Ok(read)
     }
 
-    fn write_inner(&self, src: &mut IoSrc) -> AxResult<usize> {
+    #[inline(always)]
+    fn write_inner<D: Read + IoBuf + ?Sized>(&self, src: &mut D) -> AxResult<usize> {
         if self.no_atime {
             let _offset = self.offset_lock.lock();
-            Ok(self.inner.write(src)?)
+            Ok(self.inner.write(&mut *src)?)
         } else {
-            Ok(self.inner.write(src)?)
+            Ok(self.inner.write(&mut *src)?)
         }
+    }
+
+    #[inline(never)]
+    fn read_typed_slow<D: Write + IoBufMut + ?Sized>(&self, dst: &mut D) -> AxResult<usize> {
+        if self.is_blocking() {
+            self.read_inner(dst)
+        } else {
+            block_on(poll_io(self, IoEvents::IN, self.nonblocking(), || {
+                self.read_inner(&mut *dst)
+            }))
+        }
+    }
+
+    #[inline(never)]
+    fn write_typed_slow<D: Read + IoBuf + ?Sized>(&self, src: &mut D) -> AxResult<usize> {
+        if self.is_blocking() {
+            self.write_inner(src)
+        } else {
+            block_on(poll_io(self, IoEvents::OUT, self.nonblocking(), || {
+                self.write_inner(&mut *src)
+            }))
+        }
+    }
+
+    /// Typed read avoids the `FileLike` and axio trait-object dispatch on the
+    /// common regular-file syscall path.
+    #[inline(always)]
+    pub(crate) fn read_typed<D: Write + IoBufMut + ?Sized>(&self, dst: &mut D) -> AxResult<usize> {
+        if likely(self.direct_io) {
+            Ok(self.inner.read(&mut *dst)?)
+        } else {
+            self.read_typed_slow(dst)
+        }
+    }
+
+    /// Typed write counterpart of [`Self::read_typed`].
+    #[inline(always)]
+    pub(crate) fn write_typed<D: Read + IoBuf + ?Sized>(&self, src: &mut D) -> AxResult<usize> {
+        if likely(self.direct_io) {
+            Ok(self.inner.write(&mut *src)?)
+        } else {
+            self.write_typed_slow(src)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_vm(&self, mut dst: VmBytesMut) -> AxResult<usize> {
+        self.read_typed(&mut dst)
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_vm(&self, mut src: VmBytes) -> AxResult<usize> {
+        self.write_typed(&mut src)
     }
 
     pub fn seek(&self, pos: SeekFrom) -> AxResult<u64> {
@@ -236,23 +301,11 @@ fn path_for(loc: &Location) -> Cow<'static, str> {
 
 impl FileLike for File {
     fn read(&self, dst: &mut IoDst) -> AxResult<usize> {
-        if likely(self.is_blocking()) {
-            self.read_inner(dst)
-        } else {
-            block_on(poll_io(self, IoEvents::IN, self.nonblocking(), || {
-                self.read_inner(&mut *dst)
-            }))
-        }
+        self.read_typed(dst)
     }
 
     fn write(&self, src: &mut IoSrc) -> AxResult<usize> {
-        if likely(self.is_blocking()) {
-            self.write_inner(src)
-        } else {
-            block_on(poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-                self.write_inner(&mut *src)
-            }))
-        }
+        self.write_typed(src)
     }
 
     fn stat(&self) -> AxResult<Kstat> {
@@ -284,13 +337,14 @@ impl FileLike for File {
     where
         Self: Sized + 'static,
     {
-        get_file_like(fd)?.downcast_arc().map_err(|any| {
-            if any.is::<Directory>() {
+        match get_fd_object(fd)? {
+            FdObject::File(file) => Ok(file),
+            FdObject::Other(any) => Err(if any.is::<Directory>() {
                 AxError::IsADirectory
             } else {
                 AxError::BrokenPipe
-            }
-        })
+            }),
+        }
     }
 }
 impl Pollable for File {
@@ -350,9 +404,10 @@ impl FileLike for Directory {
     }
 
     fn from_fd(fd: c_int) -> AxResult<Arc<Self>> {
-        get_file_like(fd)?
-            .downcast_arc()
-            .map_err(|_| AxError::NotADirectory)
+        match get_fd_object(fd)? {
+            FdObject::File(_) => Err(AxError::NotADirectory),
+            FdObject::Other(any) => any.downcast_arc().map_err(|_| AxError::NotADirectory),
+        }
     }
 }
 impl Pollable for Directory {

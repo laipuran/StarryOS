@@ -9,10 +9,12 @@
 use core::{
     alloc::{GlobalAlloc, Layout},
     ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use axallocator::{AllocResult, BaseAllocator, BitmapPageAllocator, ByteAllocator, PageAllocator};
 use kspin::SpinNoIrq;
+use strum::VariantArray;
 
 use super::{UsageKind, Usages};
 
@@ -47,7 +49,9 @@ pub struct GlobalAllocator {
     balloc: SpinNoIrq<DefaultByteAllocator>,
     #[cfg(not(feature = "level-1"))]
     palloc: SpinNoIrq<BitmapPageAllocator<PAGE_SIZE>>,
-    usages: SpinNoIrq<Usages>,
+    /// Lock-free mirror of free pages for allocation-pressure checks.
+    free_pages: AtomicUsize,
+    usages: [AtomicUsize; UsageKind::VARIANTS.len()],
 }
 
 impl Default for GlobalAllocator {
@@ -63,7 +67,8 @@ impl GlobalAllocator {
             balloc: SpinNoIrq::new(DefaultByteAllocator::new()),
             #[cfg(not(feature = "level-1"))]
             palloc: SpinNoIrq::new(BitmapPageAllocator::new()),
-            usages: SpinNoIrq::new(Usages::new()),
+            free_pages: AtomicUsize::new(0),
+            usages: [const { AtomicUsize::new(0) }; UsageKind::VARIANTS.len()],
         }
     }
 
@@ -92,7 +97,12 @@ impl GlobalAllocator {
         #[cfg(not(feature = "level-1"))]
         {
             let init_heap_size = MIN_HEAP_SIZE;
-            self.palloc.lock().init(start_vaddr, size);
+            let total_pages = {
+                let mut pages = self.palloc.lock();
+                pages.init(start_vaddr, size);
+                pages.total_pages()
+            };
+            self.free_pages.store(total_pages, Ordering::Relaxed);
             let heap_ptr = self
                 .alloc_pages(init_heap_size / PAGE_SIZE, PAGE_SIZE, UsageKind::RustHeap)
                 .unwrap();
@@ -134,7 +144,7 @@ impl GlobalAllocator {
         // single-level allocator: only use the byte allocator.
         let mut balloc = self.balloc.lock();
         let ptr = balloc.alloc(layout)?;
-        self.usages.lock().alloc(UsageKind::RustHeap, layout.size());
+        self.usages[UsageKind::RustHeap as usize].fetch_add(layout.size(), Ordering::Relaxed);
         Ok(ptr)
     }
 
@@ -144,7 +154,7 @@ impl GlobalAllocator {
         let mut balloc = self.balloc.lock();
         loop {
             if let Ok(ptr) = balloc.alloc(layout) {
-                self.usages.lock().alloc(UsageKind::RustHeap, layout.size());
+                self.usages[UsageKind::RustHeap as usize].fetch_add(layout.size(), Ordering::Relaxed);
                 return Ok(ptr);
             } else {
                 let old_size = balloc.total_bytes();
@@ -195,9 +205,7 @@ impl GlobalAllocator {
     /// the same as the one used in [`alloc`]. Otherwise, the behavior is
     /// undefined.
     pub fn dealloc(&self, pos: NonNull<u8>, layout: Layout) {
-        self.usages
-            .lock()
-            .dealloc(UsageKind::RustHeap, layout.size());
+        self.usages[UsageKind::RustHeap as usize].fetch_sub(layout.size(), Ordering::Relaxed);
         self.balloc.lock().dealloc(pos, layout)
     }
 
@@ -234,7 +242,7 @@ impl GlobalAllocator {
                 balloc.dealloc(ptr, layout);
                 return Err(axallocator::AllocError::NoMemory);
             }
-            self.usages.lock().alloc(kind, num_pages * PAGE_SIZE);
+            self.usages[kind as usize].fetch_add(num_pages * PAGE_SIZE, Ordering::Relaxed);
             Ok(ptr.as_ptr() as usize)
         }
         #[cfg(not(feature = "level-1"))]
@@ -244,10 +252,13 @@ impl GlobalAllocator {
                 if reserve != 0 && pages.available_pages().saturating_sub(num_pages) < reserve {
                     return Err(axallocator::AllocError::NoMemory);
                 }
-                pages.alloc_pages(num_pages, align_pow2)?
+                let addr = pages.alloc_pages(num_pages, align_pow2)?;
+                self.free_pages.fetch_sub(num_pages, Ordering::Relaxed);
+                addr
             };
             if !matches!(kind, UsageKind::RustHeap) {
-                self.usages.lock().alloc(kind, num_pages * PAGE_SIZE);
+                self.usages[kind as usize]
+                    .fetch_add(num_pages * PAGE_SIZE, Ordering::Relaxed);
             }
             Ok(addr)
         }
@@ -274,12 +285,15 @@ impl GlobalAllocator {
         }
         #[cfg(not(feature = "level-1"))]
         {
-            let addr = self
-                .palloc
-                .lock()
-                .alloc_pages_at(start, num_pages, align_pow2)?;
+            let addr = {
+                let mut pages = self.palloc.lock();
+                let addr = pages.alloc_pages_at(start, num_pages, align_pow2)?;
+                self.free_pages.fetch_sub(num_pages, Ordering::Relaxed);
+                addr
+            };
             if !matches!(kind, UsageKind::RustHeap) {
-                self.usages.lock().alloc(kind, num_pages * PAGE_SIZE);
+                self.usages[kind as usize]
+                    .fetch_add(num_pages * PAGE_SIZE, Ordering::Relaxed);
             }
             Ok(addr)
         }
@@ -291,7 +305,7 @@ impl GlobalAllocator {
     /// should be the same as the one used in [`alloc_pages`]. Otherwise, the
     /// behavior is undefined.
     pub fn dealloc_pages(&self, pos: usize, num_pages: usize, kind: UsageKind) {
-        self.usages.lock().dealloc(kind, num_pages * PAGE_SIZE);
+        self.usages[kind as usize].fetch_sub(num_pages * PAGE_SIZE, Ordering::Relaxed);
         #[cfg(feature = "level-1")]
         {
             // single-level allocator: deallocate to the byte allocator.
@@ -301,7 +315,10 @@ impl GlobalAllocator {
             balloc.dealloc(ptr, layout);
         }
         #[cfg(not(feature = "level-1"))]
-        self.palloc.lock().dealloc_pages(pos, num_pages);
+        {
+            self.palloc.lock().dealloc_pages(pos, num_pages);
+            self.free_pages.fetch_add(num_pages, Ordering::Relaxed);
+        }
     }
 
     /// Returns the number of allocated bytes in the byte allocator.
@@ -333,12 +350,24 @@ impl GlobalAllocator {
             self.available_bytes().div_ceil(PAGE_SIZE)
         }
         #[cfg(not(feature = "level-1"))]
-        self.palloc.lock().available_pages()
+        {
+            self.free_pages.load(Ordering::Relaxed)
+        }
     }
 
     /// Returns the usage statistics of the allocator.
     pub fn usages(&self) -> Usages {
-        *self.usages.lock()
+        let mut usages = Usages::new();
+        for (slot, counter) in usages.0.iter_mut().zip(self.usages.iter()) {
+            *slot = counter.load(Ordering::Relaxed);
+        }
+        usages
+    }
+
+    /// Reads one usage class without taking the allocator usage lock.
+    #[inline(always)]
+    pub fn usage(&self, kind: UsageKind) -> usize {
+        self.usages[kind as usize].load(Ordering::Relaxed)
     }
 }
 

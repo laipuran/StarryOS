@@ -193,21 +193,50 @@ pub fn set_timer_state(task: &TaskInner, state: TimerState) {
 }
 
 /// Sets the timer state for the current thread without re-fetching its task data.
+#[inline(always)]
 pub(crate) fn set_thread_timer_state(task: &TaskInner, thr: &Thread, state: TimerState) {
     update_timer(task, thr, Some(state));
 }
 
 /// Charges the deferred kernel span and the following user span at trap entry.
 #[inline(always)]
-pub(crate) fn set_thread_timer_state_deferred(task: &TaskInner, thr: &Thread, user_end_ns: usize) {
+pub(crate) fn set_thread_timer_state_deferred(
+    task: &TaskInner,
+    thr: &Thread,
+    user_end_tick: usize,
+) {
     let mut expired = SignalSet::default();
-    thr.account_time_deferred(user_end_ns, &mut expired);
+    thr.account_time_deferred(user_end_tick, &mut expired);
 
     // Signal delivery can wake tasks; do not hold the time lock across it.
     super::posix::poll_cpu(thr);
     if !expired.is_empty() {
         deliver_timer_signals(task, thr, expired);
     }
+}
+
+/// Hot-path user-to-kernel accounting around a user-space trap.
+#[inline(always)]
+pub(crate) fn account_kernel_entry(task: &TaskInner, thr: &Thread) {
+    if !super::posix::has_cpu_timers(thr)
+        && let Some(user) = thr.time.charge_user_fast()
+    {
+        thr.proc_data.cpu.add_user(user);
+        return;
+    }
+    update_timer(task, thr, Some(TimerState::Kernel));
+}
+
+/// Hot-path kernel-to-user accounting before re-entering user space.
+#[inline(always)]
+pub(crate) fn account_user_return(task: &TaskInner, thr: &Thread) {
+    if !super::posix::has_cpu_timers(thr)
+        && let Some(system) = thr.time.charge_system_fast()
+    {
+        thr.proc_data.cpu.add_system(system);
+        return;
+    }
+    update_timer(task, thr, Some(TimerState::User));
 }
 
 #[inline(always)]

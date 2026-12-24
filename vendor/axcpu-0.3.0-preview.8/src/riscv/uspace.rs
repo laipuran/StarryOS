@@ -59,6 +59,11 @@ impl UserContext {
         unsafe { enter_user(self) };
 
         let scause = scause::read();
+        if scause.bits() == 8 {
+            self.sepc += 4;
+            crate::asm::enable_irqs();
+            return ReturnReason::Syscall;
+        }
         let ret = if let Ok(cause) = scause.cause().try_into::<I, E>() {
             match cause {
                 Trap::Interrupt(_) => {
