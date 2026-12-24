@@ -11,7 +11,11 @@ use axhal::paging::{MappingFlags, PageSize, PageTableCursor, PagingError};
 use axsync::Mutex;
 use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 
-use super::{AddrSpace, Backend, BackendOps, PopulateCallback, for_each_mapped, pages_in};
+use super::{AddrSpace, Backend, BackendOps, PopulateCallback, pages_in};
+
+/// Number of pages a file read fault may map around the faulting page when
+/// they are already present in the page cache.
+const FAULT_AROUND_PAGES: usize = 16;
 
 #[doc(hidden)]
 pub struct FileBackendInner {
@@ -105,6 +109,64 @@ impl FileBackend {
         let offset = self.0.offset_page as usize * PAGE_SIZE_4K + (address - self.0.start);
         (offset, self.0.cache.shared_identity())
     }
+
+    pub(super) fn populate_fault(
+        &self,
+        vaddr: VirtAddr,
+        flags: MappingFlags,
+        access_flags: MappingFlags,
+        area_range: VirtAddrRange,
+        pt: &mut PageTableCursor,
+    ) -> AxResult<(usize, Option<PopulateCallback>)> {
+        let page_addr = VirtAddr::from(vaddr.as_usize() & !(PAGE_SIZE_4K - 1));
+        let (mut pages, callback) = BackendOps::populate(
+            self,
+            VirtAddrRange::from_start_size(page_addr, PAGE_SIZE_4K),
+            flags,
+            access_flags,
+            pt,
+        )?;
+        if pages == 0 {
+            return Ok((pages, callback));
+        }
+        let first_next = page_addr + PAGE_SIZE_4K;
+        let window_end = area_range.end.min(VirtAddr::from(
+            page_addr
+                .as_usize()
+                .saturating_add(FAULT_AROUND_PAGES * PAGE_SIZE_4K),
+        ));
+        if first_next >= window_end {
+            return Ok((pages, callback));
+        }
+        let map_flags = if self.0.cache.in_memory() {
+            flags
+        } else {
+            flags - MappingFlags::WRITE
+        };
+        if first_next >= self.0.start {
+            let first_pn = self.0.offset_page + ((first_next - self.0.start) / PAGE_SIZE_4K) as u32;
+            let end_pn = first_pn + ((window_end - first_next) / PAGE_SIZE_4K) as u32;
+            let mapped = self
+                .0
+                .cache
+                .with_present_pages(first_pn, end_pn, |pn, page| {
+                    let addr =
+                        self.0.start + (pn as usize - self.0.offset_page as usize) * PAGE_SIZE_4K;
+                    match pt.map(addr, page.paddr(), PageSize::Size4K, map_flags) {
+                        Ok(()) => Ok(true),
+                        Err(PagingError::AlreadyMapped) => Ok(false),
+                        Err(err) => {
+                            warn!("Failed to map page {addr:?}: {err:?}");
+                            Err(AxError::from(err))
+                        }
+                    }
+                });
+            if let Ok(mapped) = mapped {
+                pages += mapped;
+            }
+        }
+        Ok((pages, callback))
+    }
 }
 
 impl BackendOps for FileBackend {
@@ -122,15 +184,27 @@ impl BackendOps for FileBackend {
     }
 
     fn unmap(&self, range: VirtAddrRange, pt: &mut PageTableCursor) -> AxResult {
-        for_each_mapped(pt, range, PageSize::Size4K, |pt, addr| {
-            match pt.unmap(addr) {
-                Ok(_) | Err(PagingError::NotMapped) => Ok(()),
+        let mut next = range.start;
+        while next < range.end {
+            match pt.unmap(next) {
+                Ok(_) => next += PAGE_SIZE_4K,
+                Err(PagingError::NotMapped) => {
+                    let next_start = next + PAGE_SIZE_4K;
+                    if next_start >= range.end {
+                        break;
+                    }
+                    let Some(addr) = pt.next_leaf(next_start, range.end) else {
+                        break;
+                    };
+                    next = addr;
+                }
                 Err(err) => {
-                    warn!("Failed to unmap page {addr:?}: {err:?}");
-                    Err(err.into())
+                    warn!("Failed to unmap page {next:?}: {err:?}");
+                    return Err(AxError::from(err));
                 }
             }
-        })
+        }
+        Ok(())
     }
 
     fn on_protect(
