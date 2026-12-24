@@ -41,9 +41,12 @@
 #include <ext4_debug.h>
 
 #include <ext4_blockdev.h>
+#include <ext4_block_group.h>
+#include <ext4_crc32.h>
 #include <ext4_dir.h>
 #include <ext4_fs.h>
 #include <ext4_journal.h>
+#include <ext4_super.h>
 
 #include <string.h>
 #include <stdlib.h>
@@ -142,6 +145,145 @@ int ext4_block_fini(struct ext4_blockdev *bdev)
 	return bdev->bdif->close(bdev);
 }
 
+static uint32_t ext4_bd_bmap_csum_data(struct ext4_sblock *sb,
+				       const void *bitmap, bool inode_bmap)
+{
+	uint32_t csum =
+	    ext4_crc32c(EXT4_CRC32_INIT, sb->uuid, sizeof(sb->uuid));
+	if (inode_bmap) {
+		uint32_t inodes_per_group = ext4_get32(sb, inodes_per_group);
+		csum = ext4_crc32c(csum, bitmap, (inodes_per_group + 7) / 8);
+	} else {
+		uint32_t blocks_per_group = ext4_get32(sb, blocks_per_group);
+		csum = ext4_crc32c(csum, bitmap, blocks_per_group / 8);
+	}
+	return csum;
+}
+
+static void ext4_bd_set_bmap_csum(struct ext4_sblock *sb,
+				  struct ext4_bgroup *bg, bool inode_bmap,
+				  uint32_t csum)
+{
+	uint16_t lo = to_le16(csum & 0xFFFF);
+	uint16_t hi = to_le16(csum >> 16);
+	int desc_size = ext4_sb_get_desc_size(sb);
+
+	if (inode_bmap) {
+		bg->inode_bitmap_csum_lo = lo;
+		if (desc_size == EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE)
+			bg->inode_bitmap_csum_hi = hi;
+	} else {
+		bg->block_bitmap_csum_lo = lo;
+		if (desc_size == EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE)
+			bg->block_bitmap_csum_hi = hi;
+	}
+}
+
+static int ext4_bd_bmap_csum_lba(struct ext4_blockdev *bdev,
+				 struct ext4_sblock *sb, uint64_t lba,
+				 bool inode_bmap, uint32_t *out)
+{
+	struct ext4_buf *buf = ext4_bcache_peek(bdev->bc, lba);
+	if (buf && ext4_bcache_test_flag(buf, BC_UPTODATE)) {
+		*out = ext4_bd_bmap_csum_data(sb, buf->data, inode_bmap);
+		return EOK;
+	}
+
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	void *tmp = ext4_malloc(block_size);
+	if (!tmp)
+		return ENOMEM;
+	int r = ext4_blocks_get_direct(bdev, tmp, lba, 1);
+	if (r == EOK)
+		*out = ext4_bd_bmap_csum_data(sb, tmp, inode_bmap);
+	ext4_free(tmp);
+	return r;
+}
+
+static int ext4_bd_flush_bmap_csum(struct ext4_blockdev *bdev,
+				   struct ext4_fs *fs, struct ext4_buf *buf)
+{
+	struct ext4_sblock *sb = &fs->sb;
+	uint32_t kind = buf->bmap_csum_kind;
+	uint32_t bgid = buf->bmap_csum_bg;
+	buf->bmap_csum_kind = 0;
+	if (bgid >= ext4_block_group_cnt(sb))
+		return EOK;
+
+	uint32_t csum = ext4_bd_bmap_csum_data(sb, buf->data, kind == 1);
+	uint64_t lba;
+	uint32_t offset;
+	ext4_fs_get_bg_desc_addr(sb, bgid, &lba, &offset);
+	struct ext4_buf *dbuf = ext4_bcache_peek(bdev->bc, lba);
+	if (dbuf && (ext4_bcache_test_flag(dbuf, BC_DIRTY) ||
+		     dbuf->bg_csum_pending)) {
+		struct ext4_bgroup *bg =
+		    (struct ext4_bgroup *)(dbuf->data + offset);
+		ext4_bd_set_bmap_csum(sb, bg, kind == 1, csum);
+	}
+	return EOK;
+}
+
+static int ext4_bd_flush_bg_csums(struct ext4_blockdev *bdev,
+				  struct ext4_fs *fs, struct ext4_buf *buf)
+{
+	if (!buf->bg_csum_pending)
+		return EOK;
+
+	struct ext4_sblock *sb = &fs->sb;
+	uint32_t desc_size = ext4_sb_get_desc_size(sb);
+	uint32_t bg_count = ext4_block_group_cnt(sb);
+	uint64_t mask = buf->bg_csum_mask;
+	uint32_t base = buf->bg_csum_base;
+
+	for (uint32_t slot = 0; slot < 64; ++slot) {
+		if (!(mask & (1ULL << slot)))
+			continue;
+		uint32_t bgid = base + slot;
+		if (bgid >= bg_count)
+			continue;
+		struct ext4_bgroup *bg =
+		    (struct ext4_bgroup *)(buf->data + slot * desc_size);
+		uint32_t csum;
+		int r = ext4_bd_bmap_csum_lba(bdev, sb,
+				ext4_bg_get_inode_bitmap(bg, sb), true, &csum);
+		if (r != EOK)
+			return r;
+		ext4_bd_set_bmap_csum(sb, bg, true, csum);
+		r = ext4_bd_bmap_csum_lba(bdev, sb,
+				ext4_bg_get_block_bitmap(bg, sb), false, &csum);
+		if (r != EOK)
+			return r;
+		ext4_bd_set_bmap_csum(sb, bg, false, csum);
+		ext4_fs_set_bg_checksum(sb, bgid, bg);
+	}
+	buf->bg_csum_pending = 0;
+	buf->bg_csum_mask = 0;
+	return EOK;
+}
+
+static int ext4_bd_flush_inode_csums(struct ext4_fs *fs, struct ext4_buf *buf)
+{
+	if (!buf->inode_csum_pending)
+		return EOK;
+
+	struct ext4_sblock *sb = &fs->sb;
+	uint16_t inode_size = ext4_get16(sb, inode_size);
+	uint32_t mask = buf->inode_csum_mask;
+	for (uint32_t slot = 0; slot < 32; ++slot) {
+		if (!(mask & (1u << slot)))
+			continue;
+		struct ext4_inode *inode =
+		    (struct ext4_inode *)(buf->data + slot * inode_size);
+		ext4_fs_set_inode_checksum_raw(sb, inode,
+					       buf->inode_csum_base + 1 + slot);
+	}
+	buf->inode_csum_valid |= mask;
+	buf->inode_csum_pending = 0;
+	buf->inode_csum_mask = 0;
+	return EOK;
+}
+
 int ext4_block_flush_buf(struct ext4_blockdev *bdev, struct ext4_buf *buf)
 {
 	int r;
@@ -160,6 +302,28 @@ int ext4_block_flush_buf(struct ext4_blockdev *bdev, struct ext4_buf *buf)
 			if (fs && ext4_sb_feature_ro_com(
 				      &fs->sb, EXT4_FRO_COM_METADATA_CSUM))
 				ext4_bcache_set_flag(buf, BC_CSUM_VALID);
+		}
+		{
+			struct ext4_fs *fs = bdev->fs;
+			if (fs && ext4_sb_feature_ro_com(
+				      &fs->sb, EXT4_FRO_COM_METADATA_CSUM)) {
+				if (buf->bg_csum_pending) {
+					r = ext4_bd_flush_bg_csums(bdev, fs, buf);
+					if (r)
+						return r;
+				}
+				if (buf->bmap_csum_kind) {
+					r = ext4_bd_flush_bmap_csum(bdev, fs,
+								    buf);
+					if (r)
+						return r;
+				}
+				if (buf->inode_csum_pending) {
+					r = ext4_bd_flush_inode_csums(fs, buf);
+					if (r)
+						return r;
+				}
+			}
 		}
 		r = ext4_blocks_set_direct(bdev, buf->data, buf->lba, 1);
 		if (r) {

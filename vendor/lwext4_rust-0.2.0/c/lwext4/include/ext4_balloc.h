@@ -76,7 +76,8 @@ ext4_fsblk_t ext4_balloc_get_block_of_bgid(struct ext4_sblock *s,
  */
 void ext4_balloc_set_bitmap_csum(struct ext4_sblock *sb,
 				 struct ext4_bgroup *bg,
-				 void *bitmap);
+				 void *bitmap, struct ext4_buf *buf,
+				 uint32_t bgid);
 
 /**@brief   Free block from inode.
  * @param   inode_ref inode reference

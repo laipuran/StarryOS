@@ -186,6 +186,14 @@ void ext4_bcache_invalidate_buf(struct ext4_bcache *bc,
 	ext4_bcache_clear_flag(buf, BC_CSUM_VALID);
 	buf->inode_csum_valid = 0;
 	buf->dir_csum_pending = 0;
+	buf->bmap_csum_kind = 0;
+	buf->bmap_csum_bg = 0;
+	buf->bg_csum_pending = 0;
+	buf->bg_csum_mask = 0;
+	buf->bg_csum_base = 0;
+	buf->inode_csum_pending = 0;
+	buf->inode_csum_mask = 0;
+	buf->inode_csum_base = 0;
 
 	/* Clear both dirty and up-to-date flags. */
 	if (ext4_bcache_test_flag(buf, BC_DIRTY))
@@ -206,6 +214,11 @@ void ext4_bcache_invalidate_lba(struct ext4_bcache *bc,
 
 		ext4_bcache_invalidate_buf(bc, buf);
 	}
+}
+
+struct ext4_buf *ext4_bcache_peek(struct ext4_bcache *bc, uint64_t lba)
+{
+	return ext4_buf_lookup(bc, lba);
 }
 
 struct ext4_buf *

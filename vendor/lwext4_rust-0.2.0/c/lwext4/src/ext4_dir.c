@@ -511,6 +511,51 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 	bool has_space = false;
 	ext4_fsblk_t space_fblock = 0;
 
+	/* Fast path for the common single-block directory. */
+	if (total_blocks == 1) {
+		bool found = false;
+		bool block_has_space = false;
+		struct ext4_block block;
+		int rs;
+
+		r = ext4_fs_get_inode_dblk_idx(parent, 0, &fblock, false);
+		if (r != EOK)
+			return r;
+		r = ext4_trans_block_get(fs->bdev, &block, fblock);
+		if (r != EOK)
+			return r;
+		if (!ext4_dir_verify_block(parent, &block))
+			ext4_dbg(DEBUG_DIR,
+				 DBG_WARN "Leaf block checksum failed."
+				 "Inode: %" PRIu32"\n", parent->index);
+		r = ext4_dir_scan_block(sb, &block, name, name_len,
+					&found, &block_has_space);
+		if (r != EOK) {
+			rs = ext4_block_set(fs->bdev, &block);
+			return r;
+		}
+		if (found) {
+			rs = ext4_block_set(fs->bdev, &block);
+			return rs != EOK ? rs : EEXIST;
+		}
+		if (block_has_space) {
+			r = ext4_dir_try_insert_entry(sb, parent, &block,
+						      child, name, name_len);
+			rs = ext4_block_set(fs->bdev, &block);
+			if (r == EOK)
+				return rs;
+			if (r != ENOSPC)
+				return r;
+			if (rs != EOK)
+				return rs;
+			goto append_dir_block;
+		}
+		rs = ext4_block_set(fs->bdev, &block);
+		if (rs != EOK)
+			return rs;
+		goto append_dir_block;
+	}
+
 	/* Single pass: reject duplicate names and remember a block with space */
 	for (iblock = 0; iblock < total_blocks; ++iblock) {
 		bool found = false;
@@ -577,6 +622,7 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 	}
 
 	/* No free block found - needed to allocate next data block */
+append_dir_block:
 
 	iblock = 0;
 	fblock = 0;
