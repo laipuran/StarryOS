@@ -436,7 +436,7 @@ impl ThreadSignalManager {
                 Delivery::Direct(encoded) => decode_direct(encoded),
             };
             let signo = sig.signo();
-            let action = self.proc.actions.lock()[signo].clone();
+            let action = self.proc.fast_action(signo);
             if let Some(os_action) = self.handle_signal(uctx, restore_blocked, &sig, &action) {
                 break Some((sig, os_action));
             }
@@ -491,7 +491,7 @@ impl ThreadSignalManager {
         loop {
             let delivery = self.next_delivery(&mask, &mut delivered)?;
             let signo = delivery.signo();
-            let action = self.proc.actions.lock()[signo].clone();
+            let action = self.proc.fast_action(signo);
             if let Some(os_action) = self.handle_delivery(
                 uctx,
                 restore_blocked,
