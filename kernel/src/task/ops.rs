@@ -127,7 +127,12 @@ pub fn add_task_to_table(task: &AxTaskRef) {
     }
     proc_table.insert(pid, proc_data);
 
-    register_process_group(&proc.group());
+    // A forked process inherits its parent's live process group and session;
+    // that group was registered when its current leader was added (or when
+    // setpgid/setsid changed it), so only new leaders need registration here.
+    if proc.parent().is_none() {
+        register_process_group(&proc.group());
+    }
 }
 
 pub(crate) fn register_process_group(pg: &Arc<ProcessGroup>) {
@@ -351,14 +356,21 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         if let Some(futex) = guard {
             futex.wake(1, u32::MAX);
         }
-        axtask::yield_now();
     }
 
     // Release this task's descriptors before making process exit visible to waiters.
-    drop(thr.take_fd_table());
+    if let Some(files) = thr.take_fd_table() {
+        super::recycle_fd_table(files);
+    }
 
     let process = &thr.proc_data.proc;
-    set_timer_state(&curr, TimerState::None);
+    if !super::posix::has_cpu_timers(thr)
+        && let Some(system) = thr.charge_system_fast()
+    {
+        thr.proc_data.cpu.add_system(system);
+    } else {
+        set_timer_state(&curr, TimerState::None);
+    }
     if process.exit_thread(thr.tid(), exit_code) {
         super::posix::clear(&thr.proc_data);
         crate::file::locks::release_process_locks(process.pid());

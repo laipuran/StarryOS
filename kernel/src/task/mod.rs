@@ -279,6 +279,51 @@ impl Drop for Thread {
     }
 }
 
+// A fixed-size descriptor table is larger than a slab allocation, so
+// recycling its allocation avoids moving and freeing thousands of bytes on
+// every fork/exit while the table has no live descriptors.
+const FD_TABLE_POOL_MAX: usize = 4;
+static FD_TABLE_POOL: SpinNoIrq<Vec<Arc<FdTable>>> = SpinNoIrq::new(Vec::new());
+
+/// Clones a descriptor table, reusing a cleared allocation when available.
+pub(crate) fn clone_fd_table(src: &FdTable) -> Arc<FdTable> {
+    let pooled = FD_TABLE_POOL.lock().pop();
+    if let Some(mut pooled) = pooled
+        && let Some(table) = Arc::get_mut(&mut pooled)
+    {
+        let dst = table.get_mut();
+        let src_guard = src.read();
+        for id in src_guard.ids() {
+            let descriptor = src_guard
+                .get(id)
+                .expect("assigned descriptor missing")
+                .clone();
+            if dst.add_at(id, descriptor).is_err() {
+                panic!("descriptor pool table already full");
+            }
+        }
+        return pooled;
+    }
+    Arc::new(RwLock::new(src.read().clone()))
+}
+
+/// Drops the descriptors of an unreferenced table and keeps its allocation.
+pub(crate) fn recycle_fd_table(mut files: Arc<FdTable>) {
+    if let Some(table) = Arc::get_mut(&mut files) {
+        let dst = table.get_mut();
+        loop {
+            let Some(id) = dst.ids().next() else {
+                break;
+            };
+            let _ = dst.remove(id);
+        }
+        let mut pool = FD_TABLE_POOL.lock();
+        if pool.len() < FD_TABLE_POOL_MAX {
+            pool.push(files);
+        }
+    }
+}
+
 #[extern_trait]
 impl TaskExt for Box<Thread> {
     fn on_enter(&self) {

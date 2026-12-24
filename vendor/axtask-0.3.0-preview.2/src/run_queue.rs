@@ -377,11 +377,16 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
 
             // Safety: it is called from `current_run_queue::<NoPreemptIrqSave>().exit_current(exit_code)`,
             // which disabled IRQs and preemption.
-            unsafe {
-                // Push current task to the `EXITED_TASKS` list, which will be consumed by the GC task.
-                EXITED_TASKS.current_ref_mut_raw().push_back(curr.clone());
+            let wake_gc = unsafe {
+                // Push current task to the `EXITED_TASKS` list. Waiters normally
+                // reap it themselves; wake the GC task only when tasks pile up.
+                let exited = EXITED_TASKS.current_ref_mut_raw();
+                exited.push_back(curr.clone());
+                exited.len() >= GC_WAKE_THRESHOLD
+            };
+            if wake_gc {
                 // Wake up the GC task to drop the exited tasks.
-                WAIT_FOR_EXIT.current_ref_mut_raw().wake();
+                unsafe { WAIT_FOR_EXIT.current_ref_mut_raw() }.wake();
             }
 
             // Schedule to next task.
@@ -573,6 +578,29 @@ impl AxRunQueue {
             // to indicate that it has finished its scheduling process and no longer running on this CPU.
             #[cfg(feature = "smp")]
             clear_prev_task_on_cpu();
+        }
+    }
+}
+
+/// Wake the GC task once this many exited tasks wait on a CPU.
+const GC_WAKE_THRESHOLD: usize = 4;
+
+/// Drops exited tasks queued on the current CPU.
+///
+/// The caller must not be one of the queued tasks. Tasks still referenced
+/// elsewhere are put back and the GC task is woken to retry later.
+pub(crate) fn reap_exited_tasks_on_current_cpu() {
+    loop {
+        let Some(task) = EXITED_TASKS.with_current(|exited_tasks| exited_tasks.pop_front()) else {
+            break;
+        };
+        match Arc::try_unwrap(task) {
+            Ok(task) => drop(task),
+            Err(task) => {
+                EXITED_TASKS.with_current(|exited_tasks| exited_tasks.push_back(task));
+                WAIT_FOR_EXIT.with_current(|waker| waker.wake());
+                break;
+            }
         }
     }
 }

@@ -7,7 +7,6 @@ use axtask::{AxTaskExt, current, spawn_task};
 use bitflags::bitflags;
 use kspin::SpinNoIrq;
 use linux_raw_sys::general::*;
-use spin::RwLock;
 use starry_process::Pid;
 use starry_signal::Signo;
 use starry_vm::VmMutPtr;
@@ -280,7 +279,7 @@ impl CloneArgs {
         let files = if flags.contains(CloneFlags::FILES) {
             files
         } else {
-            Arc::new(RwLock::new(files.read().clone()))
+            crate::task::clone_fd_table(&files)
         };
         let shared_files = flags.contains(CloneFlags::FILES);
         let thr = Thread::new(tid, new_proc_data.clone(), files);
