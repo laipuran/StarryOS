@@ -314,21 +314,30 @@ pub fn add_file_like(f: Arc<dyn FileLike>, cloexec: bool) -> AxResult<c_int> {
     let curr = current();
     let thread = curr.as_thread();
     let max_nofile = thread.proc_data.rlim.read()[RLIMIT_NOFILE].current;
-    let files = thread.fd_table();
-    let mut table = files.write();
-    if table.count() as u64 >= max_nofile {
-        return Err(AxError::TooManyOpenFiles);
-    }
-    let fd = FileDescriptor::new(f, cloexec);
-    Ok(table.add(fd).map_err(|_| AxError::TooManyOpenFiles)? as c_int)
+    let fd = thread
+        .with_current_fd_table(|files| {
+            let mut table = files.write();
+            if table.count() as u64 >= max_nofile {
+                return Err(AxError::TooManyOpenFiles);
+            }
+            let entry = FileDescriptor::new(f, cloexec);
+            table.add(entry).map_err(|_| AxError::TooManyOpenFiles)
+        })
+        .ok_or(AxError::TooManyOpenFiles)??;
+    thread.clear_fd_cache();
+    Ok(fd as c_int)
 }
 
 /// Close a file by `fd`.
 pub fn close_file_like(fd: c_int) -> AxResult {
-    let f = current_fd_table()
-        .write()
-        .remove(fd as usize)
+    let curr = current();
+    let thread = curr.as_thread();
+    let f = thread
+        .with_current_fd_table(|files| files.write().remove(fd as usize))
+        .flatten()
         .ok_or(AxError::BadFileDescriptor)?;
+    thread.clear_fd_cache();
+    #[cfg(debug_assertions)]
     debug!("close_file_like <= count: {}", Arc::strong_count(&f.inner));
     f.close();
     Ok(())

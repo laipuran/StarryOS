@@ -12,12 +12,12 @@ use bitflags::bitflags;
 use linux_raw_sys::general::*;
 use starry_vm::{VmMutPtr, VmPtr, vm_read_slice};
 
+use super::stat::UserPathBuf;
 use crate::{
     file::{
-        Directory, File, FileLike, Pipe, add_file_like, close_file_like, current_fd_table,
-        get_file_like, lease::Lease, locks, with_fs_at,
+        Directory, File, FileLike, Pipe, add_file_like, clear_current_fd_cache, close_file_like,
+        current_fd_table, get_file_like, lease::Lease, locks, with_fs_at,
     },
-    mm::vm_load_string,
     pseudofs::{Device, dev::tty},
     task::AsThread,
 };
@@ -185,7 +185,9 @@ pub fn sys_openat(
     flags: i32,
     mode: __kernel_mode_t,
 ) -> AxResult<isize> {
-    let path = vm_load_string(path)?;
+    let mut path_buf = UserPathBuf::new();
+    let path = path_buf.load(path)?.ok_or(AxError::BadAddress)?;
+    #[cfg(debug_assertions)]
     debug!("sys_openat <= {dirfd} {path:?} {flags:#o} {mode:#o}");
 
     let mode = mode & !current().as_thread().proc_data.umask();
@@ -195,9 +197,43 @@ pub fn sys_openat(
     let fsgid = credentials.fsgid;
     let gid = fsgid;
     let mut truncate = false;
-    with_fs_at(dirfd, &path, |fs| {
+    let fast_existing = flags as u32 & (O_CREAT | O_PATH | O_NOFOLLOW) == 0;
+    with_fs_at(dirfd, path, |fs| {
+        if fast_existing {
+            let loc = fs.resolve(path)?;
+            let access_mode = flags as u32 & O_ACCMODE;
+            if loc.is_read_only()
+                && (access_mode != O_RDONLY || flags as u32 & O_TRUNC != 0)
+                && !matches!(
+                    loc.node_type(),
+                    NodeType::Fifo
+                        | NodeType::CharacterDevice
+                        | NodeType::BlockDevice
+                        | NodeType::Socket
+                )
+            {
+                return Err(AxError::ReadOnlyFilesystem);
+            }
+            if uid != 0 {
+                check_open_permissions(
+                    &loc.metadata()?,
+                    uid,
+                    fsgid,
+                    access_mode != O_WRONLY,
+                    access_mode != O_RDONLY || flags as u32 & O_TRUNC != 0,
+                )?;
+            }
+            let mut options = flags_to_options(flags, mode, (uid, gid));
+            // Never sleep for a lease while holding FS_CONTEXT, or truncate
+            // the inode before its holder has relinquished the lease.
+            if flags as u32 & O_TRUNC != 0 && loc.node_type() == NodeType::RegularFile {
+                truncate = true;
+                options.truncate(false);
+            }
+            return options.open_loc(loc);
+        }
         let existing = if flags as u32 & O_CREAT != 0 {
-            match fs.resolve(path.as_str()) {
+            match fs.resolve(path) {
                 Ok(existing) => Some(existing),
                 Err(AxError::NotFound) => None,
                 Err(error) => return Err(error),
@@ -206,7 +242,7 @@ pub fn sys_openat(
             None
         };
         let gid = if flags as u32 & O_CREAT != 0 {
-            let (parent, _) = fs.resolve_parent(axfs_ng_vfs::path::Path::new(path.as_str()))?;
+            let (parent, _) = fs.resolve_parent(axfs_ng_vfs::path::Path::new(path))?;
             let metadata = parent.metadata()?;
             if existing.is_none() {
                 check_create_file_parent(&parent, uid, gid)?;
@@ -227,13 +263,13 @@ pub fn sys_openat(
         let mut options = flags_to_options(effective_flags, mode, (uid, gid));
         if flags as u32 & O_NOFOLLOW != 0
             && flags as u32 & O_PATH == 0
-            && let Ok(loc) = fs.resolve_no_follow(path.as_str())
+            && let Ok(loc) = fs.resolve_no_follow(path)
             && loc.metadata()?.node_type == NodeType::Symlink
         {
             return Err(AxError::FilesystemLoop);
         }
         if flags as u32 & O_PATH == 0
-            && let Some(loc) = existing.or_else(|| fs.resolve(path.as_str()).ok())
+            && let Some(loc) = existing.or_else(|| fs.resolve(path).ok())
         {
             let access_mode = flags as u32 & O_ACCMODE;
             if loc.is_read_only()
@@ -270,12 +306,12 @@ pub fn sys_openat(
             // then reopen read-only so the returned descriptor has Linux
             // O_RDONLY semantics.
             flags_to_options(effective_flags | O_WRONLY as c_int, mode, (uid, gid))
-                .open(fs, path.as_str())?;
+                .open(fs, path)?;
             let read_flags =
                 effective_flags & !(O_CREAT as c_int | O_EXCL as c_int | O_TRUNC as c_int);
-            flags_to_options(read_flags, mode, (uid, gid)).open(fs, path.as_str())
+            flags_to_options(read_flags, mode, (uid, gid)).open(fs, path)
         } else {
-            options.open(fs, path.as_str())
+            options.open(fs, path)
         }
     })
     .and_then(|it| add_to_fd(it, flags as _, truncate))
@@ -310,7 +346,8 @@ pub fn sys_openat2(
         }
     }
 
-    let path_string = vm_load_string(path)?;
+    let mut path_buf = UserPathBuf::new();
+    let path_string = path_buf.load(path)?.ok_or(AxError::BadAddress)?;
     const RESOLVE_NO_XDEV: u64 = 0x01;
     const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
     const RESOLVE_NO_SYMLINKS: u64 = 0x04;
@@ -360,13 +397,13 @@ pub fn sys_openat2(
     }
 
     if how.resolve & (RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS) != 0 {
-        with_fs_at(dirfd, &path_string, |fs| {
+        with_fs_at(dirfd, path_string, |fs| {
             if how.resolve & RESOLVE_NO_XDEV != 0 {
                 let start_device = fs.current_dir().metadata()?.device;
-                let target = match fs.resolve(&path_string) {
+                let target = match fs.resolve(path_string) {
                     Ok(target) => target,
                     Err(AxError::NotFound) => {
-                        fs.resolve_parent(axfs_ng_vfs::path::Path::new(&path_string))?
+                        fs.resolve_parent(axfs_ng_vfs::path::Path::new(path_string))?
                             .0
                     }
                     Err(error) => return Err(error),
@@ -378,7 +415,7 @@ pub fn sys_openat2(
 
             if how.resolve & RESOLVE_NO_SYMLINKS != 0
                 && fs
-                    .resolve_no_follow(&path_string)
+                    .resolve_no_follow(path_string)
                     .is_ok_and(|target| target.node_type() == NodeType::Symlink)
             {
                 return Err(AxError::FilesystemLoop);
@@ -387,7 +424,7 @@ pub fn sys_openat2(
             if how.resolve & RESOLVE_NO_MAGICLINKS != 0
                 && path_string.starts_with("/proc/")
                 && fs
-                    .resolve_no_follow(&path_string)
+                    .resolve_no_follow(path_string)
                     .is_ok_and(|target| target.node_type() == NodeType::Symlink)
             {
                 return Err(AxError::FilesystemLoop);
@@ -409,6 +446,7 @@ pub fn sys_open(path: *const c_char, flags: i32, mode: __kernel_mode_t) -> AxRes
 }
 
 pub fn sys_close(fd: c_int) -> AxResult<isize> {
+    #[cfg(debug_assertions)]
     debug!("sys_close <= {fd}");
     close_file_like(fd)?;
     Ok(0)
@@ -427,7 +465,9 @@ pub fn sys_close_range(first: u32, last: u32, flags: u32) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
     let flags = CloseRangeFlags::from_bits(flags).ok_or(AxError::InvalidInput)?;
+    #[cfg(debug_assertions)]
     debug!("sys_close_range <= fds: [{first}, {last}], flags: {flags:?}");
+    clear_current_fd_cache();
     let files = if flags.contains(CloseRangeFlags::UNSHARE) {
         current().as_thread().unshare_fd_table()
     } else {
@@ -501,6 +541,7 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> AxResult<isize> {
         return Err(AxError::InvalidInput);
     }
 
+    clear_current_fd_cache();
     let files = current_fd_table();
     let mut fd_table = files.write();
     let mut f = fd_table
