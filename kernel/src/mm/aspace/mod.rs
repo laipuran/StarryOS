@@ -358,11 +358,11 @@ impl AddrSpace {
         if let Some(area) = self.areas.find(vaddr) {
             let flags = area.flags();
             if flags.contains(access_flags) {
-                let page_size = area.backend().page_size();
-                let populate_result = area.backend().populate(
-                    VirtAddrRange::from_start_size(vaddr.align_down(page_size), page_size as _),
+                let populate_result = area.backend().populate_fault(
+                    vaddr,
                     flags,
                     access_flags,
+                    area.va_range(),
                     &mut self.pt.cursor(),
                 );
                 return match populate_result {
