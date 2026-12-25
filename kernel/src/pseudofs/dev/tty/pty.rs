@@ -11,7 +11,7 @@ use super::{
     Tty,
     terminal::{
         Terminal,
-        ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite},
+        ldisc::{self, ProcessMode, TtyConfig, TtyRead, TtyWrite},
     },
 };
 
@@ -76,9 +76,13 @@ pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>) {
         TtyConfig {
             reader: PtyReader::new(master_to_slave),
             writer: PtyWriter::new(slave_to_master, poll_rx_master),
-            process_mode: ProcessMode::External(Box::new(move |waker| {
-                poll_rx_slave.register(&waker)
-            })),
+            process_mode: ProcessMode::External(ldisc::ExternalPoller {
+                register: {
+                    let poll_rx_slave = poll_rx_slave.clone();
+                    Box::new(move |waker| poll_rx_slave.register(waker))
+                },
+                unregister: Box::new(move |waker| poll_rx_slave.unregister(waker)),
+            }),
         },
     );
 

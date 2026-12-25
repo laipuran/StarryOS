@@ -3,11 +3,23 @@ use super::*;
 use crate::socket::tcp::Socket;
 
 impl InterfaceInner {
+    #[allow(dead_code)]
     pub(crate) fn process_tcp<'frame>(
         &mut self,
         sockets: &mut SocketSet,
         ip_repr: IpRepr,
         ip_payload: &'frame [u8],
+    ) -> Option<Packet<'frame>> {
+        let checksum = self.caps.checksum;
+        self.process_tcp_with_caps(sockets, ip_repr, ip_payload, checksum)
+    }
+
+    pub(crate) fn process_tcp_with_caps<'frame>(
+        &mut self,
+        sockets: &mut SocketSet,
+        ip_repr: IpRepr,
+        ip_payload: &'frame [u8],
+        checksum: ChecksumCapabilities,
     ) -> Option<Packet<'frame>> {
         let (src_addr, dst_addr) = (ip_repr.src_addr(), ip_repr.dst_addr());
         let tcp_packet = check!(TcpPacket::new_checked(ip_payload));
@@ -15,7 +27,7 @@ impl InterfaceInner {
             &tcp_packet,
             &src_addr,
             &dst_addr,
-            &self.caps.checksum
+            &checksum
         ));
 
         for tcp_socket in sockets

@@ -1,30 +1,20 @@
-use alloc::vec;
 use core::task::Waker;
 
 use axpoll::PollSet;
-use smoltcp::{
-    storage::{PacketBuffer, PacketMetadata},
-    time::Instant,
-    wire::IpAddress,
-};
+use smoltcp::{time::Instant, wire::IpAddress};
 
-use crate::{
-    consts::{SOCKET_BUFFER_SIZE, STANDARD_MTU},
-    device::Device,
-};
+use crate::device::Device;
 
+/// Local loopback device. Unicast loopback traffic is delivered directly by
+/// the router without device buffers; this device keeps the waker registered
+/// by waiters that still observe loopback progress.
 pub struct LoopbackDevice {
-    buffer: PacketBuffer<'static, ()>,
     poll: PollSet,
 }
+
 impl LoopbackDevice {
     pub fn new() -> Self {
-        let buffer = PacketBuffer::new(
-            vec![PacketMetadata::EMPTY; SOCKET_BUFFER_SIZE],
-            vec![0u8; STANDARD_MTU * SOCKET_BUFFER_SIZE],
-        );
         Self {
-            buffer,
             poll: PollSet::new(),
         }
     }
@@ -35,34 +25,24 @@ impl Device for LoopbackDevice {
         "lo"
     }
 
-    fn recv(&mut self, buffer: &mut PacketBuffer<()>, _timestamp: Instant) -> bool {
-        self.buffer.dequeue().ok().is_some_and(|(_, rx_buf)| {
-            let Ok(dst) = buffer.enqueue(rx_buf.len(), ()) else {
-                return false;
-            };
-            dst.copy_from_slice(rx_buf);
-            true
-        })
+    fn is_loopback(&self) -> bool {
+        true
     }
 
-    fn send(&mut self, next_hop: IpAddress, packet: &[u8], _timestamp: Instant) -> bool {
-        match self.buffer.enqueue(packet.len(), ()) {
-            Ok(tx_buf) => {
-                tx_buf.copy_from_slice(packet);
-                self.poll.wake();
-                true
-            }
-            Err(_) => {
-                warn!(
-                    "Loopback device buffer is full, dropping packet to {}",
-                    next_hop
-                );
-                false
-            }
-        }
+    fn send(&mut self, next_hop: IpAddress, _packet: &[u8], _timestamp: Instant) -> bool {
+        warn!("unexpected send through loopback device to {}", next_hop);
+        false
     }
 
     fn register_waker(&self, waker: &Waker) {
         self.poll.register(waker);
+    }
+
+    fn unregister_waker(&self, waker: &Waker) {
+        self.poll.unregister(waker);
+    }
+
+    fn wake(&self) {
+        self.poll.wake();
     }
 }

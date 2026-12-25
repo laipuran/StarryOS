@@ -194,4 +194,10 @@ impl Pollable for Signalfd {
             self.poll_rx.register(context.waker());
         }
     }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        if events.contains(IoEvents::IN) {
+            self.poll_rx.unregister(waker);
+        }
+    }
 }

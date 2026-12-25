@@ -70,6 +70,7 @@ define_options! {
     SendTimeout(Duration),
     ReceiveTimeout(Duration),
     SendBufferForce(usize),
+    ReceiveBufferForce(usize),
     PassCredentials(bool),
     PeerCredentials(UnixCredentials),
 

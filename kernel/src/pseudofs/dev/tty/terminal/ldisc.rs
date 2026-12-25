@@ -26,6 +26,11 @@ const BUF_SIZE: usize = 80;
 type ReadBuf = Arc<ringbuf::StaticRb<u8, BUF_SIZE>>;
 
 /// How should we process inputs?
+pub struct ExternalPoller {
+    pub register: Box<dyn Fn(&Waker) + Send + Sync>,
+    pub unregister: Box<dyn Fn(&Waker) + Send + Sync>,
+}
+
 pub enum ProcessMode {
     /// Process inputs only on call to `read`
     ///
@@ -39,7 +44,7 @@ pub enum ProcessMode {
     ///
     /// In this mode a dedicated task is spawned to handle inputs. When there's
     /// nothing to read the argument is invoked to register rx waker.
-    External(Box<dyn Fn(Waker) + Send + Sync>),
+    External(ExternalPoller),
     /// Do not process inputs.
     ///
     /// This is only used by the master side of pseudo tty. The argument is the
@@ -241,6 +246,12 @@ impl Pollable for WaitPollable<'_> {
             context.waker().wake_by_ref();
         }
     }
+
+    fn unregister(&self, waker: &Waker, _events: IoEvents) {
+        if let Some(set) = self.0 {
+            set.unregister(waker);
+        }
+    }
 }
 
 impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
@@ -267,7 +278,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         let mut task_stop = None;
         let processor = match config.process_mode {
             ProcessMode::Manual => Processor::Manual(reader),
-            ProcessMode::External(register) => {
+            ProcessMode::External(poller) => {
                 let poll_rx = Arc::new(PollSet::new());
                 let stop = Arc::new(AtomicBool::new(false));
                 let stop_task = stop.clone();
@@ -276,6 +287,7 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                         let poll_rx = poll_rx.clone();
                         let poll_tx = poll_tx.clone();
                         move || {
+                            let mut last_waker: Option<Waker> = None;
                             block_on(poll_fn(|cx| {
                                 if stop_task.load(Ordering::Acquire) {
                                     return Poll::Ready(());
@@ -284,7 +296,8 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                                     poll_rx.wake();
                                 }
                                 poll_tx.register(cx.waker());
-                                register(cx.waker().clone());
+                                (poller.register)(cx.waker());
+                                last_waker = Some(cx.waker().clone());
                                 // TaskStop stores the flag before waking
                                 // poll_tx. Re-check after registering so a stop
                                 // either becomes visible here or its wake sees
@@ -296,7 +309,11 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
                                     poll_rx.wake();
                                 }
                                 Poll::Pending
-                            }))
+                            }));
+                            if let Some(waker) = last_waker.take() {
+                                (poller.unregister)(&waker);
+                                poll_tx.unregister(&waker);
+                            }
                         }
                     },
                     "tty-reader".into(),
@@ -352,6 +369,15 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             }
             Processor::External(set) | Processor::None(_, set) => {
                 set.register(waker);
+            }
+        }
+    }
+
+    pub fn unregister_rx_waker(&self, waker: &Waker) {
+        match &self.processor {
+            Processor::Manual(_) => {}
+            Processor::External(set) | Processor::None(_, set) => {
+                set.unregister(waker);
             }
         }
     }

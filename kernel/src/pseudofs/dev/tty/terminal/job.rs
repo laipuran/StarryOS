@@ -86,4 +86,10 @@ impl Pollable for JobControl {
             self.poll_fg.register(context.waker());
         }
     }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        if events.contains(IoEvents::IN) {
+            self.poll_fg.unregister(waker);
+        }
+    }
 }

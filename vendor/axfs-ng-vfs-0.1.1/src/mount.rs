@@ -278,4 +278,6 @@ impl Pollable for Location {
     fn poll(&self) -> IoEvents;
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents);
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents);
 }

@@ -75,4 +75,8 @@ impl Pollable for Socket {
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
         self.0.register(context, events);
     }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        self.0.unregister(waker, events);
+    }
 }

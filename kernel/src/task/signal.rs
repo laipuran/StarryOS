@@ -162,13 +162,10 @@ pub fn with_blocked_signals<R>(
     let sig = &curr.as_thread().signal;
 
     let old_blocked = blocked.map(|set| sig.set_blocked(set));
-    // Temporarily unblocking a signal that was already pending must interrupt
-    // the call before it sleeps; returning to user mode clears task interrupt.
-    let result = if blocked.is_some() && has_deliverable_signal() {
-        Err(AxError::Interrupted)
-    } else {
-        f()
-    };
+    // Callers poll for ready events before checking pending signals so that
+    // ready descriptors win over an already-pending signal (Linux semantics),
+    // and validate descriptors before any signal check.
+    let result = f();
     if let Some(old) = old_blocked {
         sig.set_blocked(old);
     }

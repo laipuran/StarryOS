@@ -259,6 +259,13 @@ impl InterfaceInner {
             );
         }
 
+        let checksum = if ipv6_packet.src_addr().is_loopback()
+            && ipv6_packet.dst_addr().is_loopback()
+        {
+            ChecksumCapabilities::ignored()
+        } else {
+            self.caps.checksum
+        };
         self.process_nxt_hdr(
             sockets,
             meta,
@@ -266,6 +273,7 @@ impl InterfaceInner {
             next_header,
             handled_by_raw_socket,
             ip_payload,
+            checksum,
         )
     }
 
@@ -337,21 +345,27 @@ impl InterfaceInner {
         nxt_hdr: IpProtocol,
         handled_by_raw_socket: bool,
         ip_payload: &'frame [u8],
+        checksum: ChecksumCapabilities,
     ) -> Option<Packet<'frame>> {
         match nxt_hdr {
-            IpProtocol::Icmpv6 => self.process_icmpv6(sockets, ipv6_repr, ip_payload),
+            IpProtocol::Icmpv6 => {
+                self.process_icmpv6_with_caps(sockets, ipv6_repr, ip_payload, checksum)
+            }
 
             #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
-            IpProtocol::Udp => self.process_udp(
+            IpProtocol::Udp => self.process_udp_with_caps(
                 sockets,
                 meta,
                 handled_by_raw_socket,
                 ipv6_repr.into(),
                 ip_payload,
+                checksum,
             ),
 
             #[cfg(feature = "socket-tcp")]
-            IpProtocol::Tcp => self.process_tcp(sockets, ipv6_repr.into(), ip_payload),
+            IpProtocol::Tcp => {
+                self.process_tcp_with_caps(sockets, ipv6_repr.into(), ip_payload, checksum)
+            }
 
             #[cfg(feature = "socket-raw")]
             _ if handled_by_raw_socket => None,
@@ -372,18 +386,30 @@ impl InterfaceInner {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn process_icmpv6<'frame>(
+        &mut self,
+        sockets: &mut SocketSet,
+        ip_repr: Ipv6Repr,
+        ip_payload: &'frame [u8],
+    ) -> Option<Packet<'frame>> {
+        let checksum = self.caps.checksum;
+        self.process_icmpv6_with_caps(sockets, ip_repr, ip_payload, checksum)
+    }
+
+    pub(super) fn process_icmpv6_with_caps<'frame>(
         &mut self,
         _sockets: &mut SocketSet,
         ip_repr: Ipv6Repr,
         ip_payload: &'frame [u8],
+        checksum: ChecksumCapabilities,
     ) -> Option<Packet<'frame>> {
         let icmp_packet = check!(Icmpv6Packet::new_checked(ip_payload));
         let icmp_repr = check!(Icmpv6Repr::parse(
             &ip_repr.src_addr,
             &ip_repr.dst_addr,
             &icmp_packet,
-            &self.caps.checksum,
+            &checksum,
         ));
 
         #[cfg(feature = "socket-icmp")]

@@ -74,6 +74,8 @@ bitflags! {
     /// See [`SocketOps::send`].
     #[derive(Default, Debug, Clone, Copy)]
     pub struct SendFlags: u32 {
+        /// Nonblocking operation for this call only.
+        const DONTWAIT = 0x01;
     }
 }
 
@@ -89,6 +91,8 @@ bitflags! {
         /// the real size of the datagram, even when it is larger than the
         /// buffer.
         const TRUNCATE = 0x02;
+        /// Nonblocking operation for this call only.
+        const DONTWAIT = 0x04;
     }
 }
 
@@ -221,6 +225,17 @@ impl Pollable for Socket {
             Socket::Unix(unix) => unix.register(context, events),
             #[cfg(feature = "vsock")]
             Socket::Vsock(vsock) => vsock.register(context, events),
+        }
+    }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        match self {
+            Socket::RawV6(raw) => raw.unregister(waker, events),
+            Socket::Tcp(tcp) => tcp.unregister(waker, events),
+            Socket::Udp(udp) => udp.unregister(waker, events),
+            Socket::Unix(unix) => unix.unregister(waker, events),
+            #[cfg(feature = "vsock")]
+            Socket::Vsock(vsock) => vsock.unregister(waker, events),
         }
     }
 }

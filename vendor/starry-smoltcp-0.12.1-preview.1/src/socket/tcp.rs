@@ -612,6 +612,35 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Consume the socket and return its receive and transmit buffers.
+    pub fn into_buffers(self) -> (SocketBuffer<'a>, SocketBuffer<'a>) {
+        (self.rx_buffer, self.tx_buffer)
+    }
+
+    /// Resize the receive buffer, preserving queued data.
+    pub fn set_rx_buffer_size(&mut self, size: usize) -> Result<(), ()> {
+        if self.rx_buffer.capacity() == size {
+            return Ok(());
+        }
+        self.rx_buffer.resize_capacity(size).map_err(|_| ())?;
+        if self.tuple.is_none()
+            && matches!(self.state, State::Closed | State::Listen | State::SynSent)
+        {
+            let rx_cap_log2 =
+                mem::size_of::<usize>() * 8 - size.leading_zeros() as usize;
+            self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        }
+        Ok(())
+    }
+
+    /// Resize the transmit buffer, preserving queued data.
+    pub fn set_tx_buffer_size(&mut self, size: usize) -> Result<(), ()> {
+        if self.tx_buffer.capacity() == size {
+            return Ok(());
+        }
+        self.tx_buffer.resize_capacity(size).map_err(|_| ())
+    }
+
     /// Enable or disable TCP Timestamp.
     pub fn set_tsval_generator(&mut self, generator: Option<TcpTimestampGenerator>) {
         self.tsval_generator = generator;
@@ -2220,6 +2249,19 @@ impl<'a> Socket<'a> {
     }
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
+        if self.tx_buffer.is_empty()
+            && self.remote_last_seq == self.local_seq_no
+            && !matches!(
+                self.state,
+                State::SynSent
+                    | State::SynReceived
+                    | State::FinWait1
+                    | State::Closing
+                    | State::LastAck
+            )
+        {
+            return false;
+        }
         let ip_header_len = match self.tuple.unwrap().local.addr {
             #[cfg(feature = "proto-ipv4")]
             IpAddress::Ipv4(_) => crate::wire::IPV4_HEADER_LEN,
@@ -2228,7 +2270,13 @@ impl<'a> Socket<'a> {
         };
 
         // Max segment size we're able to send due to MTU limitations.
-        let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
+        let remote_addr = self.tuple.unwrap().remote.addr;
+        let mut local_mss = cx.ip_mtu_for(&remote_addr) - ip_header_len - TCP_HEADER_LEN;
+        if remote_addr.is_loopback() {
+            // Keep payload sizes 8-byte aligned so loopback copies stay on
+            // the aligned word-copy fast path.
+            local_mss &= !7;
+        }
 
         // The effective max segment size, taking into account our and remote's limits.
         let effective_mss = local_mss.min(self.remote_mss);
@@ -2368,11 +2416,13 @@ impl<'a> Socket<'a> {
             .pre_transmit(cx.now());
 
         // Check if any state needs to be changed because of a timer.
+        let mut seq_to_transmit = self.seq_to_transmit(cx);
         if self.timed_out(cx.now()) {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
-        } else if !self.seq_to_transmit(cx) && self.timer.should_retransmit(cx.now()) {
+            seq_to_transmit = false;
+        } else if !seq_to_transmit && self.timer.should_retransmit(cx.now()) {
             // If a retransmit timer expired, we should resend data starting at the last ACK.
             net_debug!("retransmitting");
 
@@ -2394,10 +2444,11 @@ impl<'a> Socket<'a> {
             self.congestion_controller
                 .inner_mut()
                 .on_retransmit(cx.now());
+            seq_to_transmit = self.seq_to_transmit(cx);
         }
 
         // Decide whether we're sending a packet.
-        if self.seq_to_transmit(cx) {
+        if seq_to_transmit {
             // If we have data to transmit and it fits into partner's window, do it.
             tcp_trace!("outgoing segment will send data or flags");
         } else if self.ack_to_transmit() && self.delayed_ack_expired(cx.now()) {
@@ -2520,9 +2571,12 @@ impl<'a> Socket<'a> {
                 // 1. remote window
                 // 2. MSS the remote is willing to accept, probably determined by their MTU
                 // 3. MSS we can send, determined by our MTU.
-                let size = win_limit
-                    .min(self.remote_mss)
-                    .min(cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN);
+                let mut mtu_mss =
+                    cx.ip_mtu_for(&tuple.remote.addr) - ip_repr.header_len() - TCP_HEADER_LEN;
+                if tuple.remote.addr.is_loopback() {
+                    mtu_mss &= !7;
+                }
+                let size = win_limit.min(self.remote_mss).min(mtu_mss);
 
                 let offset = self.remote_last_seq - self.local_seq_no;
                 repr.payload = self.tx_buffer.get_allocated(offset, size);
@@ -2584,7 +2638,11 @@ impl<'a> Socket<'a> {
 
         if repr.control == TcpControl::Syn {
             // Fill the MSS option. See RFC 6691 for an explanation of this calculation.
-            let max_segment_size = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
+            let mut max_segment_size =
+                cx.ip_mtu_for(&ip_repr.dst_addr()) - ip_repr.header_len() - TCP_HEADER_LEN;
+            if ip_repr.dst_addr().is_loopback() {
+                max_segment_size &= !7;
+            }
             repr.max_seg_size = Some(max_segment_size as u16);
         }
 

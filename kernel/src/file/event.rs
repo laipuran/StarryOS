@@ -123,4 +123,13 @@ impl Pollable for EventFd {
             self.poll_tx.register(context.waker());
         }
     }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        if events.contains(IoEvents::IN) {
+            self.poll_rx.unregister(waker);
+        }
+        if events.contains(IoEvents::OUT) {
+            self.poll_tx.unregister(waker);
+        }
+    }
 }

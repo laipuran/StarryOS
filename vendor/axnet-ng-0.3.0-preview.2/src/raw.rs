@@ -2,7 +2,7 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::{
     net::{Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::atomic::{AtomicU32, Ordering},
-    task::Context,
+    task::{Context, Waker},
 };
 
 use axerrno::{AxError, AxResult, LinuxError};
@@ -16,7 +16,7 @@ use smoltcp::{
 use spin::RwLock;
 
 use crate::{
-    CMsgData, RecvFlags, RecvOptions, SOCKET_SET, SendOptions, Shutdown, SocketAddrEx, SocketOps,
+    CMsgData, RecvFlags, RecvOptions, SOCKET_SET, SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketOps,
     general::GeneralOptions,
     get_service,
     options::{Configurable, GetSocketOption, SetSocketOption},
@@ -277,15 +277,19 @@ impl SocketOps for RawV6Socket {
             let sum = raw::ipv6_checksum(&view, self.protocol, view.payload());
             bytes[IPV6_HEADER_LEN + n..IPV6_HEADER_LEN + n + 2].copy_from_slice(&sum.to_be_bytes());
         }
-        self.general.send_poller(self, || {
+        let force_nonblock = options.flags.contains(SendFlags::DONTWAIT);
+        self.general.send_poller_with(self, force_nonblock, || {
             poll_interfaces();
-            get_service().send_loopback_v6(&bytes)
+            get_service().send_loopback_v6(bytes.clone())?;
+            poll_interfaces();
+            Ok(())
         })?;
         Ok(len)
     }
 
     fn recv(&self, mut dst: impl Write, mut options: RecvOptions) -> AxResult<usize> {
-        self.general.recv_poller(self, || {
+        let force_nonblock = options.flags.contains(RecvFlags::DONTWAIT);
+        self.general.recv_poller_with(self, force_nonblock, || {
             poll_interfaces();
             if self.state.read().read_closed {
                 return Ok(0);
@@ -347,6 +351,13 @@ impl Pollable for RawV6Socket {
         if events.contains(IoEvents::IN) {
             self.close_event.register(cx.waker());
             self.general.register_waker(cx.waker());
+        }
+    }
+
+    fn unregister(&self, waker: &Waker, events: IoEvents) {
+        if events.contains(IoEvents::IN) {
+            self.close_event.unregister(waker);
+            self.general.unregister_waker(waker);
         }
     }
 }

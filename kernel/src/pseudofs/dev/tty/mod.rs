@@ -250,6 +250,15 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
             self.ldisc.lock().register_rx_waker(context.waker());
         }
     }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        if !self.is_ptm {
+            self.terminal.job_control.unregister(waker, events);
+        }
+        if events.contains(IoEvents::IN) {
+            self.ldisc.lock().unregister_rx_waker(waker);
+        }
+    }
 }
 
 pub struct CurrentTty;

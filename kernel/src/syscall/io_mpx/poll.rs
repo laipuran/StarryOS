@@ -1,20 +1,126 @@
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
+use core::{task::Context, time::Duration};
 
 use axerrno::{AxError, AxResult};
 use axhal::time::TimeValue;
-use axpoll::IoEvents;
+use axpoll::{IoEvents, Pollable};
 use axtask::future::{self, block_on, poll_io};
 use linux_raw_sys::general::{POLLNVAL, pollfd, timespec};
 use starry_signal::SignalSet;
 
-use super::FdPollSet;
+use super::interrupted_now;
 use crate::{
-    file::get_file_like,
+    file::{FileLike, get_file_like},
     mm::{UserConstPtr, UserPtr, nullable},
     syscall::signal::check_sigset_size,
     task::with_blocked_signals,
     time::TimeValueLike,
 };
+
+const STACK_POLL_FDS: usize = 8;
+
+struct PollEntry {
+    file: Arc<dyn FileLike>,
+    events: IoEvents,
+    index: usize,
+}
+
+// The inline slot array is intentionally larger than the fallback `Vec`
+// handle; avoiding a heap allocation on every poll is the point.
+#[allow(clippy::large_enum_variant)]
+/// Resolved poll entries, kept inline for small fd counts so an immediately
+/// ready or zero-timeout poll does not allocate.
+enum PollEntries {
+    Stack {
+        slots: [Option<PollEntry>; STACK_POLL_FDS],
+        len: usize,
+    },
+    Heap(Vec<PollEntry>),
+}
+
+impl PollEntries {
+    fn new() -> Self {
+        Self::Stack {
+            slots: [const { None }; STACK_POLL_FDS],
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Stack { len, .. } => *len,
+            Self::Heap(entries) => entries.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> &PollEntry {
+        match self {
+            Self::Stack { slots, .. } => slots[index].as_ref().unwrap(),
+            Self::Heap(entries) => &entries[index],
+        }
+    }
+
+    fn push(&mut self, entry: PollEntry) {
+        match self {
+            Self::Stack { slots, len } if *len < STACK_POLL_FDS => {
+                slots[*len] = Some(entry);
+                *len += 1;
+            }
+            Self::Stack { slots, len } => {
+                let mut entries = Vec::with_capacity(*len + 1);
+                for slot in slots.iter_mut() {
+                    if let Some(entry) = slot.take() {
+                        entries.push(entry);
+                    }
+                }
+                entries.push(entry);
+                *self = Self::Heap(entries);
+            }
+            Self::Heap(entries) => entries.push(entry),
+        }
+    }
+}
+
+impl Pollable for PollEntries {
+    fn poll(&self) -> IoEvents {
+        unreachable!()
+    }
+
+    fn register(&self, context: &mut Context<'_>, _events: IoEvents) {
+        for index in 0..self.len() {
+            let entry = self.get(index);
+            entry.file.register(context, entry.events);
+        }
+    }
+
+    fn unregister(&self, waker: &core::task::Waker, _events: IoEvents) {
+        for index in 0..self.len() {
+            let entry = self.get(index);
+            entry.file.unregister(waker, entry.events);
+        }
+    }
+}
+
+fn poll_once(entries: &PollEntries, poll_fds: &mut [pollfd]) -> usize {
+    let mut res = 0usize;
+    for index in 0..entries.len() {
+        let entry = entries.get(index);
+        let mut result = entry.file.poll();
+        if result.contains(IoEvents::IN) {
+            result |= IoEvents::RDNORM;
+        }
+        if result.contains(IoEvents::OUT) {
+            result |= IoEvents::WRNORM;
+        }
+        result &= entry.events;
+
+        poll_fds[entry.index].revents = result.bits() as _;
+        if result.bits() != 0 {
+            res += 1;
+        }
+    }
+    res
+}
 
 fn do_poll(
     poll_fds: &mut [pollfd],
@@ -23,57 +129,58 @@ fn do_poll(
 ) -> AxResult<isize> {
     debug!("do_poll fds={poll_fds:?} timeout={timeout:?}");
 
-    let mut res = 0isize;
-    let mut fds = Vec::with_capacity(poll_fds.len());
-    let mut revents = Vec::with_capacity(poll_fds.len());
-    for fd in poll_fds.iter_mut() {
-        if fd.fd == -1 {
-            // Skip -1
+    let mut nval = 0usize;
+    let mut entries = PollEntries::new();
+    for (index, fd) in poll_fds.iter_mut().enumerate() {
+        if fd.fd < 0 {
+            // Linux ignores negative descriptors and clears revents.
+            fd.revents = 0;
             continue;
         }
         match get_file_like(fd.fd) {
-            Ok(f) => {
-                fds.push((
-                    f,
-                    IoEvents::from_bits(fd.events as _).ok_or(AxError::InvalidInput)?
-                        | IoEvents::ALWAYS_POLL,
-                ));
-                revents.push(&mut fd.revents);
+            Ok(file) => {
+                let events = IoEvents::from_bits(fd.events as _).ok_or(AxError::InvalidInput)?
+                    | IoEvents::ALWAYS_POLL;
+                entries.push(PollEntry {
+                    file,
+                    events,
+                    index,
+                });
             }
             Err(_) => {
                 // If the fd is invalid, set revents to POLLNVAL
                 fd.revents = POLLNVAL as _;
-                res += 1;
+                nval += 1;
             }
         }
     }
-    if res > 0 {
-        return Ok(res);
+    if nval > 0 {
+        // Linux still reports ready valid descriptors alongside POLLNVAL, but
+        // never blocks once any descriptor is invalid.
+        let ready = poll_once(&entries, poll_fds);
+        return Ok((nval + ready) as isize);
     }
-    let fds = FdPollSet(fds);
 
     with_blocked_signals(sigmask, || {
+        // Already-ready descriptors win over a pending signal, matching
+        // Linux; only an otherwise blocking call reports EINTR.
+        let ready = poll_once(&entries, poll_fds);
+        if ready > 0 {
+            return Ok(ready as isize);
+        }
+        if interrupted_now() {
+            return Err(AxError::Interrupted);
+        }
+        if timeout == Some(Duration::ZERO) {
+            return Ok(0);
+        }
+
         match block_on(future::timeout(
             timeout,
-            poll_io(&fds, IoEvents::empty(), false, || {
-                let mut res = 0usize;
-                for ((fd, events), revents) in fds.0.iter().zip(revents.iter_mut()) {
-                    let mut result = fd.poll();
-                    if result.contains(IoEvents::IN) {
-                        result |= IoEvents::RDNORM;
-                    }
-                    if result.contains(IoEvents::OUT) {
-                        result |= IoEvents::WRNORM;
-                    }
-                    result &= *events;
-
-                    **revents = result.bits() as _;
-                    if **revents != 0 {
-                        res += 1;
-                    }
-                }
+            poll_io(&entries, IoEvents::empty(), false, || {
+                let res = poll_once(&entries, poll_fds);
                 if res > 0 {
-                    Ok(res as _)
+                    Ok(res as isize)
                 } else {
                     Err(AxError::WouldBlock)
                 }

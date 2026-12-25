@@ -104,7 +104,14 @@ impl InterfaceInner {
         ipv4_packet: &Ipv4Packet<&'a [u8]>,
         frag: &'a mut FragmentsBuffer,
     ) -> Option<Packet<'a>> {
-        let ipv4_repr = check!(Ipv4Repr::parse(ipv4_packet, &self.caps.checksum));
+        let checksum = if ipv4_packet.src_addr().is_loopback()
+            && ipv4_packet.dst_addr().is_loopback()
+        {
+            ChecksumCapabilities::ignored()
+        } else {
+            self.caps.checksum
+        };
+        let ipv4_repr = check!(Ipv4Repr::parse(ipv4_packet, &checksum));
         if !self.is_unicast_v4(ipv4_repr.src_addr) && !ipv4_repr.src_addr.is_unspecified() {
             // Discard packets with non-unicast source addresses but allow unspecified
             net_debug!("non-unicast or unspecified source address");
@@ -180,7 +187,7 @@ impl InterfaceInner {
                             &udp_packet,
                             &ipv4_repr.src_addr.into(),
                             &ipv4_repr.dst_addr.into(),
-                            &self.caps.checksum
+                            &checksum
                         ));
                         dhcp_socket.process(self, &ipv4_repr, &udp_repr, udp_packet.payload());
                         return None;
@@ -234,18 +241,27 @@ impl InterfaceInner {
         }
 
         match ipv4_repr.next_header {
-            IpProtocol::Icmp => self.process_icmpv4(sockets, ipv4_repr, ip_payload),
+            IpProtocol::Icmp => {
+                self.process_icmpv4_with_caps(sockets, ipv4_repr, ip_payload, checksum)
+            }
 
             #[cfg(feature = "multicast")]
             IpProtocol::Igmp => self.process_igmp(ipv4_repr, ip_payload),
 
             #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
-            IpProtocol::Udp => {
-                self.process_udp(sockets, meta, handled_by_raw_socket, ip_repr, ip_payload)
-            }
+            IpProtocol::Udp => self.process_udp_with_caps(
+                sockets,
+                meta,
+                handled_by_raw_socket,
+                ip_repr,
+                ip_payload,
+                checksum,
+            ),
 
             #[cfg(feature = "socket-tcp")]
-            IpProtocol::Tcp => self.process_tcp(sockets, ip_repr, ip_payload),
+            IpProtocol::Tcp => {
+                self.process_tcp_with_caps(sockets, ip_repr, ip_payload, checksum)
+            }
 
             _ if handled_by_raw_socket => None,
 
@@ -329,14 +345,26 @@ impl InterfaceInner {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn process_icmpv4<'frame>(
+        &mut self,
+        sockets: &mut SocketSet,
+        ip_repr: Ipv4Repr,
+        ip_payload: &'frame [u8],
+    ) -> Option<Packet<'frame>> {
+        let checksum = self.caps.checksum;
+        self.process_icmpv4_with_caps(sockets, ip_repr, ip_payload, checksum)
+    }
+
+    pub(super) fn process_icmpv4_with_caps<'frame>(
         &mut self,
         _sockets: &mut SocketSet,
         ip_repr: Ipv4Repr,
         ip_payload: &'frame [u8],
+        checksum: ChecksumCapabilities,
     ) -> Option<Packet<'frame>> {
         let icmp_packet = check!(Icmpv4Packet::new_checked(ip_payload));
-        let icmp_repr = check!(Icmpv4Repr::parse(&icmp_packet, &self.caps.checksum));
+        let icmp_repr = check!(Icmpv4Repr::parse(&icmp_packet, &checksum));
 
         #[cfg(feature = "socket-icmp")]
         let mut handled_by_icmp_socket = false;

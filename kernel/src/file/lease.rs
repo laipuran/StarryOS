@@ -16,7 +16,7 @@ use core::{
 use axerrno::{AxError, AxResult};
 use axfs_ng_vfs::{Location, NodeType};
 use axhal::time::monotonic_time;
-use axpoll::PollSet;
+use axpoll::{PollSet, PollSetGuard};
 use axtask::future::{block_on, interruptible, timeout};
 use kspin::SpinNoPreempt;
 use linux_raw_sys::general::{F_RDLCK, F_UNLCK, F_WRLCK, POLL_MSG};
@@ -131,6 +131,7 @@ impl Lease {
             }
             // Recheck after delivery, before parking. A new conflicting lease
             // must be processed by the outer loop rather than slept through.
+            let mut guard = PollSetGuard::new(&CHANGED);
             let wait = poll_fn(|cx| {
                 let leases = LEASES.lock();
                 let Some(inode) = leases.get(&key) else {
@@ -147,6 +148,7 @@ impl Lease {
                     return Poll::Ready(());
                 }
                 CHANGED.register(cx.waker());
+                guard.arm(cx.waker());
                 Poll::Pending
             });
             let remaining = next.map(|deadline| deadline.saturating_sub(monotonic_time()));

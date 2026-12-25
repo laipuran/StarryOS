@@ -250,6 +250,84 @@ impl<'a, H> PacketBuffer<'a, H> {
         self.payload_ring.clear();
         self.metadata_ring.clear();
     }
+
+    /// Allocate a replacement owned buffer with the requested payload
+    /// capacity and copy all queued packets in FIFO order. All fallible
+    /// allocations happen before the original buffers are modified, so an
+    /// error leaves this buffer unchanged.
+    #[cfg(feature = "alloc")]
+    pub fn try_clone_with_payload_capacity(
+        &self,
+        payload_capacity: usize,
+    ) -> Result<PacketBuffer<'a, H>, Full>
+    where
+        H: Clone,
+    {
+        let meta_len = self.metadata_ring.len();
+        let mut meta_offset = 0usize;
+        let mut required_payload = 0usize;
+        while meta_offset < meta_len {
+            let chunk = self
+                .metadata_ring
+                .get_allocated(meta_offset, meta_len - meta_offset);
+            if chunk.is_empty() {
+                return Err(Full);
+            }
+            for metadata in chunk {
+                if !metadata.is_padding() {
+                    required_payload = required_payload
+                        .checked_add(metadata.size)
+                        .ok_or(Full)?;
+                }
+            }
+            meta_offset += chunk.len();
+        }
+        if payload_capacity < required_payload {
+            return Err(Full);
+        }
+
+        let metadata_count = self.metadata_ring.capacity();
+        let mut metadata = alloc::vec::Vec::new();
+        metadata
+            .try_reserve_exact(metadata_count)
+            .map_err(|_| Full)?;
+        metadata.resize(metadata_count, PacketMetadata::EMPTY);
+
+        let mut payload = alloc::vec::Vec::new();
+        payload
+            .try_reserve_exact(payload_capacity)
+            .map_err(|_| Full)?;
+        payload.resize(payload_capacity, 0u8);
+
+        let mut new_buffer = PacketBuffer::new(metadata, payload);
+        let mut payload_offset = 0usize;
+        meta_offset = 0;
+        while meta_offset < meta_len {
+            let chunk = self
+                .metadata_ring
+                .get_allocated(meta_offset, meta_len - meta_offset);
+            if chunk.is_empty() {
+                return Err(Full);
+            }
+            for metadata in chunk {
+                let size = metadata.size;
+                if metadata.is_padding() {
+                    payload_offset = payload_offset.checked_add(size).ok_or(Full)?;
+                    continue;
+                }
+                let header = metadata.header.as_ref().ok_or(Full)?;
+                let data = self.payload_ring.get_allocated(payload_offset, size);
+                if data.len() != size {
+                    return Err(Full);
+                }
+                let dst = new_buffer.enqueue(size, header.clone()).map_err(|_| Full)?;
+                dst.copy_from_slice(data);
+                payload_offset = payload_offset.checked_add(size).ok_or(Full)?;
+            }
+            meta_offset += chunk.len();
+        }
+        Ok(new_buffer)
+    }
 }
 
 #[cfg(test)]

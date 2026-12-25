@@ -8,14 +8,17 @@ use axnet::{
     SocketOps,
 };
 use linux_raw_sys::net::{
-    MSG_ERRQUEUE, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_RIGHTS, SOL_SOCKET, cmsghdr, msghdr, sockaddr,
-    socklen_t,
+    MSG_DONTWAIT, MSG_ERRQUEUE, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_RIGHTS, SOL_SOCKET, cmsghdr,
+    msghdr, sockaddr, socklen_t,
 };
 
 use super::addr::SocketAddrExt;
 use crate::{
     file::{FileLike, Socket, add_file_like},
-    mm::{IoVec, IoVectorBuf, UserConstPtr, UserPtr, VmBytes, VmBytesMut},
+    mm::{
+        IoVec, IoVectorBuf, UserConstPtr, UserPtr, VmBytes, VmBytesMut, read_user_value,
+        write_user_value,
+    },
     syscall::net::{CMsg, CMsgBuilder},
 };
 
@@ -41,11 +44,15 @@ fn send_impl(
     {
         return Err(AxError::InvalidInput);
     }
+    let mut send_flags = SendFlags::empty();
+    if flags & MSG_DONTWAIT != 0 {
+        send_flags |= SendFlags::DONTWAIT;
+    }
     let sent = socket.send(
         &mut src,
         SendOptions {
             to: addr,
-            flags: SendFlags::default(),
+            flags: send_flags,
             cmsg,
         },
     )?;
@@ -107,8 +114,14 @@ fn recv_impl(
 ) -> AxResult<isize> {
     debug!("sys_recv <= fd: {fd}, flags: {flags}");
 
+    let has_remote_addr = !addr.is_null();
+    let addrlen_ptr = if has_remote_addr {
+        addrlen.address().as_usize() as *mut socklen_t
+    } else {
+        core::ptr::null_mut()
+    };
     let socket = Socket::from_fd(fd)?;
-    if !addr.is_null() && *addrlen.get_as_mut()? > i32::MAX as socklen_t {
+    if has_remote_addr && read_user_value::<socklen_t>(addrlen_ptr)? > i32::MAX as socklen_t {
         return Err(AxError::InvalidInput);
     }
     match &socket.0 {
@@ -136,10 +149,12 @@ fn recv_impl(
     if flags & MSG_TRUNC != 0 {
         recv_flags |= RecvFlags::TRUNCATE;
     }
+    if flags & MSG_DONTWAIT != 0 {
+        recv_flags |= RecvFlags::DONTWAIT;
+    }
 
     let mut cmsg = Vec::new();
 
-    let has_remote_addr = !addr.is_null();
     let mut remote_addr =
         has_remote_addr.then(|| SocketAddrEx::Ip((Ipv4Addr::UNSPECIFIED, 0).into()));
     let mut remote_addr_is_set = false;
@@ -161,9 +176,11 @@ fn recv_impl(
         // Stream transports do not provide a sender address; Linux reports
         // a zero length without touching the user address buffer.
         if remote_addr_is_set {
-            remote_addr.write_to_user(addr, addrlen.get_as_mut()?)?;
+            let mut len = read_user_value::<socklen_t>(addrlen_ptr)?;
+            remote_addr.write_to_user(addr, &mut len)?;
+            write_user_value(addrlen_ptr, &len)?;
         } else {
-            *addrlen.get_as_mut()? = 0;
+            write_user_value::<socklen_t>(addrlen_ptr, &0)?;
         }
     }
 

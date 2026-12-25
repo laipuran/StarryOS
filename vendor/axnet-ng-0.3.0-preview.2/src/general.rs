@@ -1,14 +1,16 @@
 use core::{
+    future::poll_fn,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-    task::Waker,
+    task::{Poll, Waker},
     time::Duration,
 };
 
-use axerrno::AxResult;
-use axpoll::{IoEvents, Pollable};
-use axtask::future::{block_on, poll_io, timeout};
+use axerrno::{AxError, AxResult};
+use axpoll::{IoEvents, PollGuard, Pollable};
+use axtask::future::{block_on, interruptible, timeout};
 
 use crate::{
+    consts::MAX_SOCK_BUF as MAX_SOCK_BUFFER,
     get_service,
     options::{Configurable, GetSocketOption, SetSocketOption},
 };
@@ -21,6 +23,10 @@ pub(crate) struct GeneralOptions {
     reuse_address: AtomicBool,
     /// Whether out-of-band data is received inline.
     oob_inline: AtomicBool,
+    /// Whether outgoing traffic must use directly connected routes only.
+    dont_route: AtomicBool,
+    send_buffer_size: AtomicU64,
+    receive_buffer_size: AtomicU64,
 
     send_timeout_nanos: AtomicU64,
     recv_timeout_nanos: AtomicU64,
@@ -38,6 +44,9 @@ impl GeneralOptions {
             nonblock: AtomicBool::new(false),
             reuse_address: AtomicBool::new(false),
             oob_inline: AtomicBool::new(false),
+            dont_route: AtomicBool::new(false),
+            send_buffer_size: AtomicU64::new(64 * 1024),
+            receive_buffer_size: AtomicU64::new(64 * 1024),
 
             send_timeout_nanos: AtomicU64::new(0),
             recv_timeout_nanos: AtomicU64::new(0),
@@ -52,6 +61,10 @@ impl GeneralOptions {
 
     pub fn reuse_address(&self) -> bool {
         self.reuse_address.load(Ordering::Relaxed)
+    }
+
+    pub fn dont_route(&self) -> bool {
+        self.dont_route.load(Ordering::Relaxed)
     }
 
     pub fn send_timeout(&self) -> Option<Duration> {
@@ -76,15 +89,117 @@ impl GeneralOptions {
         get_service().register_waker(self.device_mask(), waker);
     }
 
+    /// Register a waker for transport I/O.
+    ///
+    /// Socket-local wakers handle local/loopback events, so the shared
+    /// loopback device poll set is skipped to avoid waking unrelated tasks.
+    pub fn register_io_waker(&self, waker: &Waker) {
+        get_service().register_io_waker(self.device_mask(), waker);
+    }
+
+    /// Register only device wakeups (no protocol timer scan) for sockets
+    /// without stack-level timers, such as UDP.
+    pub fn register_device_waker(&self, waker: &Waker) {
+        get_service().register_device_waker(self.device_mask(), waker);
+    }
+
+    pub fn unregister_waker(&self, waker: &Waker) {
+        get_service().unregister_waker(self.device_mask(), waker);
+    }
+
+    pub fn unregister_io_waker(&self, waker: &Waker) {
+        get_service().unregister_io_waker(self.device_mask(), waker);
+    }
+
+    pub fn unregister_device_waker(&self, waker: &Waker) {
+        get_service().unregister_device_waker(self.device_mask(), waker);
+    }
+
+    fn wait_io<P: Pollable, F: FnMut() -> AxResult<T>, T>(
+        &self,
+        pollable: &P,
+        events: IoEvents,
+        timeout_duration: Option<Duration>,
+        force_nonblocking: bool,
+        mut f: F,
+    ) -> AxResult<T> {
+        match f() {
+            Ok(value) => return Ok(value),
+            Err(AxError::WouldBlock) => {}
+            Err(error) => return Err(error),
+        }
+        crate::poll_interfaces();
+        match f() {
+            Ok(value) => return Ok(value),
+            Err(AxError::WouldBlock) => {}
+            Err(error) => return Err(error),
+        }
+        if self.nonblocking() || force_nonblocking {
+            return Err(AxError::WouldBlock);
+        }
+        let mut registration = PollGuard::new(pollable, events);
+        let wait = async {
+            let result = interruptible(poll_fn(|cx| {
+                if axtask::future::take_deferred_wake() {
+                    crate::poll_interfaces();
+                }
+                match f() {
+                    Ok(value) => Poll::Ready(Ok(value)),
+                    Err(AxError::WouldBlock) => {
+                        registration.arm(cx.waker());
+                        pollable.register(cx, events);
+                        let mut attempts = 0usize;
+                        while attempts < 4 && axtask::future::take_deferred_wake() {
+                            crate::poll_interfaces();
+                            match f() {
+                                Ok(value) => return Poll::Ready(Ok(value)),
+                                Err(AxError::WouldBlock) => {}
+                                Err(error) => return Poll::Ready(Err(error)),
+                            }
+                            registration.arm(cx.waker());
+                            pollable.register(cx, events);
+                            attempts += 1;
+                        }
+                        if axtask::future::has_deferred_wake() {
+                            // Never sleep with an unconsumed deferred advance.
+                            // Leave the flag set and self-wake so the next poll
+                            // runs poll_interfaces before trying to block.
+                            cx.waker().wake_by_ref();
+                        }
+                        match f() {
+                            Ok(value) => Poll::Ready(Ok(value)),
+                            Err(AxError::WouldBlock) => Poll::Pending,
+                            Err(error) => Poll::Ready(Err(error)),
+                        }
+                    }
+                    Err(error) => Poll::Ready(Err(error)),
+                }
+            }))
+            .await;
+            result.map_err(AxError::from)?
+        };
+        block_on(timeout(timeout_duration, wait))?
+    }
+
     pub fn send_poller<P: Pollable, F: FnMut() -> AxResult<T>, T>(
         &self,
         pollable: &P,
         f: F,
     ) -> AxResult<T> {
-        block_on(timeout(
-            self.send_timeout(),
-            poll_io(pollable, IoEvents::OUT, self.nonblocking(), f),
-        ))?
+        self.send_poller_with(pollable, false, f)
+    }
+
+    pub fn send_poller_with<P: Pollable, F: FnMut() -> AxResult<T>, T>(
+        &self,
+        pollable: &P,
+        force_nonblocking: bool,
+        f: F,
+    ) -> AxResult<T> {
+        let timeout = self.send_timeout();
+        let result = self.wait_io(pollable, IoEvents::OUT, timeout, force_nonblocking, f)?;
+        // Flush newly queued transmit data while the caller is still active.
+        crate::poll_interfaces();
+        Ok(result)
     }
 
     pub fn recv_poller<P: Pollable, F: FnMut() -> AxResult<T>, T>(
@@ -92,10 +207,17 @@ impl GeneralOptions {
         pollable: &P,
         f: F,
     ) -> AxResult<T> {
-        block_on(timeout(
-            self.recv_timeout(),
-            poll_io(pollable, IoEvents::IN, self.nonblocking(), f),
-        ))?
+        self.recv_poller_with(pollable, false, f)
+    }
+
+    pub fn recv_poller_with<P: Pollable, F: FnMut() -> AxResult<T>, T>(
+        &self,
+        pollable: &P,
+        force_nonblocking: bool,
+        f: F,
+    ) -> AxResult<T> {
+        let timeout = self.recv_timeout();
+        self.wait_io(pollable, IoEvents::IN, timeout, force_nonblocking, f)
     }
 }
 impl Configurable for GeneralOptions {
@@ -114,6 +236,15 @@ impl Configurable for GeneralOptions {
             }
             O::OobInline(oob_inline) => {
                 **oob_inline = self.oob_inline.load(Ordering::Relaxed);
+            }
+            O::DontRoute(dont_route) => {
+                **dont_route = self.dont_route();
+            }
+            O::SendBuffer(size) | O::SendBufferForce(size) => {
+                **size = self.send_buffer_size.load(Ordering::Relaxed) as usize;
+            }
+            O::ReceiveBuffer(size) | O::ReceiveBufferForce(size) => {
+                **size = self.receive_buffer_size.load(Ordering::Relaxed) as usize;
             }
             O::SendTimeout(timeout) => {
                 **timeout = Duration::from_nanos(self.send_timeout_nanos.load(Ordering::Relaxed));
@@ -139,6 +270,17 @@ impl Configurable for GeneralOptions {
             O::OobInline(oob_inline) => {
                 self.oob_inline.store(*oob_inline, Ordering::Relaxed);
             }
+            O::DontRoute(dont_route) => {
+                self.dont_route.store(*dont_route, Ordering::Relaxed);
+            }
+            O::SendBuffer(size) | O::SendBufferForce(size) => {
+                self.send_buffer_size
+                    .store((*size).min(MAX_SOCK_BUFFER) as u64, Ordering::Relaxed);
+            }
+            O::ReceiveBuffer(size) | O::ReceiveBufferForce(size) => {
+                self.receive_buffer_size
+                    .store((*size).min(MAX_SOCK_BUFFER) as u64, Ordering::Relaxed);
+            }
             O::SendTimeout(timeout) => {
                 self.send_timeout_nanos
                     .store(timeout.as_nanos() as u64, Ordering::Relaxed);
@@ -146,9 +288,6 @@ impl Configurable for GeneralOptions {
             O::ReceiveTimeout(timeout) => {
                 self.recv_timeout_nanos
                     .store(timeout.as_nanos() as u64, Ordering::Relaxed);
-            }
-            O::SendBuffer(_) | O::SendBufferForce(_) | O::ReceiveBuffer(_) => {
-                // TODO(mivik): implement buffer size options
             }
             _ => return Ok(false),
         }

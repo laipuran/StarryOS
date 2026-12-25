@@ -36,6 +36,18 @@ pub fn handle_syscall(uctx: &mut UserContext, thr: &Thread) {
         const SYS_PWRITEV: usize = Sysno::pwritev as usize;
         const SYS_PREADV2: usize = Sysno::preadv2 as usize;
         const SYS_PWRITEV2: usize = Sysno::pwritev2 as usize;
+        const SYS_BIND: usize = Sysno::bind as usize;
+        const SYS_CONNECT: usize = Sysno::connect as usize;
+        const SYS_LISTEN: usize = Sysno::listen as usize;
+        const SYS_SHUTDOWN: usize = Sysno::shutdown as usize;
+        const SYS_GETSOCKNAME: usize = Sysno::getsockname as usize;
+        const SYS_GETPEERNAME: usize = Sysno::getpeername as usize;
+        const SYS_SENDTO: usize = Sysno::sendto as usize;
+        const SYS_RECVFROM: usize = Sysno::recvfrom as usize;
+        const SYS_SENDMSG: usize = Sysno::sendmsg as usize;
+        const SYS_RECVMSG: usize = Sysno::recvmsg as usize;
+        const SYS_GETSOCKOPT: usize = Sysno::getsockopt as usize;
+        const SYS_SETSOCKOPT: usize = Sysno::setsockopt as usize;
 
         let sysno = uctx.sysno();
         #[cfg(debug_assertions)]
@@ -88,6 +100,48 @@ pub fn handle_syscall(uctx: &mut UserContext, thr: &Thread) {
                 uctx.arg1() as _,
                 uctx.arg2() as _,
                 uctx.arg3() as _,
+                uctx.arg4() as _,
+            ),
+            SYS_BIND => sys_bind(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
+            SYS_CONNECT => sys_connect(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
+            SYS_LISTEN => sys_listen(uctx.arg0() as _, uctx.arg1() as _),
+            SYS_SHUTDOWN => sys_shutdown(uctx.arg0() as _, uctx.arg1() as _),
+            SYS_GETSOCKNAME => {
+                sys_getsockname(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2().into())
+            }
+            SYS_GETPEERNAME => {
+                sys_getpeername(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2().into())
+            }
+            SYS_SENDTO => sys_sendto(
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3() as _,
+                uctx.arg4().into(),
+                uctx.arg5() as _,
+            ),
+            SYS_RECVFROM => sys_recvfrom(
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3() as _,
+                uctx.arg4().into(),
+                uctx.arg5().into(),
+            ),
+            SYS_SENDMSG => sys_sendmsg(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
+            SYS_RECVMSG => sys_recvmsg(uctx.arg0() as _, uctx.arg1().into(), uctx.arg2() as _),
+            SYS_GETSOCKOPT => sys_getsockopt(
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3().into(),
+                uctx.arg4().into(),
+            ),
+            SYS_SETSOCKOPT => sys_setsockopt(
+                uctx.arg0() as _,
+                uctx.arg1() as _,
+                uctx.arg2() as _,
+                uctx.arg3().into(),
                 uctx.arg4() as _,
             ),
             _ => return handle_other_syscall(uctx, thr),

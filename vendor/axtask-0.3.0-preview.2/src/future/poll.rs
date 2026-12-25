@@ -1,7 +1,7 @@
 use core::{future::poll_fn, task::Poll};
 
 use axerrno::{AxError, AxResult};
-use axpoll::{IoEvents, Pollable};
+use axpoll::{IoEvents, PollGuard, Pollable};
 
 /// A helper to wrap a synchronous non-blocking I/O function into an
 /// asynchronous function.
@@ -20,47 +20,100 @@ pub async fn poll_io<P: Pollable, F: FnMut() -> AxResult<T>, T>(
     non_blocking: bool,
     mut f: F,
 ) -> AxResult<T> {
-    super::interruptible(poll_fn(move |cx| match f() {
-        Ok(value) => Poll::Ready(Ok(value)),
-        Err(AxError::WouldBlock) => {
-            if non_blocking {
-                return Poll::Ready(Err(AxError::WouldBlock));
+    let mut registration = PollGuard::new(pollable, events);
+    super::interruptible(poll_fn(move |cx| {
+        super::process_deferred_wake();
+        match f() {
+            Ok(value) => Poll::Ready(Ok(value)),
+            Err(AxError::WouldBlock) => {
+                if non_blocking {
+                    return Poll::Ready(Err(AxError::WouldBlock));
+                }
+                registration.arm(cx.waker());
+                pollable.register(cx, events);
+                for _ in 0..4 {
+                    if !super::process_deferred_wake() {
+                        break;
+                    }
+                    match f() {
+                        Ok(value) => return Poll::Ready(Ok(value)),
+                        Err(AxError::WouldBlock) => {}
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
+                    registration.arm(cx.waker());
+                    pollable.register(cx, events);
+                }
+                if super::has_deferred_wake() {
+                    // Do not sleep while deferred state still needs advancing;
+                    // the next poll will process it before trying to block.
+                    cx.waker().wake_by_ref();
+                }
+                match f() {
+                    Ok(value) => Poll::Ready(Ok(value)),
+                    Err(AxError::WouldBlock) => Poll::Pending,
+                    Err(e) => Poll::Ready(Err(e)),
+                }
             }
-            pollable.register(cx, events);
-            match f() {
-                Ok(value) => Poll::Ready(Ok(value)),
-                Err(AxError::WouldBlock) => Poll::Pending,
-                Err(e) => Poll::Ready(Err(e)),
-            }
+            Err(e) => Poll::Ready(Err(e)),
         }
-        Err(e) => Poll::Ready(Err(e)),
     }))
     .await?
 }
 
 #[cfg(feature = "irq")]
+use alloc::{
+    collections::{BTreeMap, btree_map::Entry},
+    sync::Arc,
+};
+#[cfg(feature = "irq")]
+use axpoll::PollSet;
+#[cfg(feature = "irq")]
+use kspin::SpinNoIrq;
+
+#[cfg(feature = "irq")]
+static POLL_IRQ: SpinNoIrq<BTreeMap<usize, Arc<PollSet>>> = SpinNoIrq::new(BTreeMap::new());
+
+#[cfg(feature = "irq")]
+fn irq_hook(irq: usize) {
+    super::mark_deferred_wake();
+    // Clone the Arc under the lock, then wake outside it. The PollSet itself
+    // is IRQ-safe and its wake path performs no heap allocation/free.
+    let poll_set = POLL_IRQ.lock().get(&irq).map(Arc::clone);
+    if let Some(poll_set) = poll_set {
+        poll_set.wake();
+    }
+}
+
+#[cfg(feature = "irq")]
 /// Registers a waker for the given IRQ number.
 pub fn register_irq_waker(irq: usize, waker: &core::task::Waker) {
-    use alloc::collections::{BTreeMap, btree_map::Entry};
-
-    use axpoll::PollSet;
-    use kspin::SpinNoIrq;
-
-    static POLL_IRQ: SpinNoIrq<BTreeMap<usize, PollSet>> = SpinNoIrq::new(BTreeMap::new());
-
-    fn irq_hook(irq: usize) {
-        if let Some(s) = POLL_IRQ.lock().get(&irq) {
-            s.wake();
+    let newly_registered = {
+        let mut map = POLL_IRQ.lock();
+        match map.entry(irq) {
+            Entry::Vacant(e) => {
+                let poll_set = e.insert(Arc::new(PollSet::new()));
+                poll_set.register(waker);
+                true
+            }
+            Entry::Occupied(e) => {
+                e.get().register(waker);
+                false
+            }
         }
+    };
+    if newly_registered {
+        // Install both the hook and the waiter before enabling the line so an
+        // early interrupt cannot observe a half-initialized map.
+        axhal::irq::register_irq_hook(irq_hook);
+        axhal::irq::set_enable(irq, true);
     }
+}
 
-    match POLL_IRQ.lock().entry(irq) {
-        Entry::Vacant(e) => {
-            axhal::irq::register_irq_hook(irq_hook);
-            axhal::irq::set_enable(irq, true);
-            e.insert(PollSet::new())
-        }
-        Entry::Occupied(e) => e.into_mut(),
+/// Removes a waker registered for the given IRQ line.
+#[cfg(feature = "irq")]
+pub fn unregister_irq_waker(irq: usize, waker: &core::task::Waker) {
+    let poll_set = POLL_IRQ.lock().get(&irq).map(Arc::clone);
+    if let Some(poll_set) = poll_set {
+        poll_set.unregister(waker);
     }
-    .register(waker);
 }

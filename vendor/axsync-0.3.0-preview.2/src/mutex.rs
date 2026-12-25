@@ -2,7 +2,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use axtask::{future::block_on, yield_now};
+use axtask::future::block_on;
 use event_listener::{Event, listener};
 
 /// A [`lock_api::RawMutex`] implementation.
@@ -88,16 +88,16 @@ struct Spin(u32);
 impl Spin {
     #[inline]
     fn spin(&mut self) -> bool {
-        if self.0 >= 10 {
+        if self.0 >= 4 {
             return false;
         }
         self.0 += 1;
-        if self.0 <= 3 {
-            for _ in 0..(1 << self.0) {
-                core::hint::spin_loop();
-            }
-        } else {
-            yield_now();
+        // A short bounded spin handles tiny handoff races. Do not yield here:
+        // on a uniprocessor the holder may already be runnable, and yielding
+        // leaves the waiter queued behind the holder for a full scheduling
+        // quantum before it ever registers on the event. Block instead.
+        for _ in 0..(1 << self.0) {
+            core::hint::spin_loop();
         }
         true
     }

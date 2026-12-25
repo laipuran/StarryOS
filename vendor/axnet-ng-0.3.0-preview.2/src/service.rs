@@ -1,19 +1,17 @@
-use alloc::{boxed::Box, vec::Vec};
-use core::{
-    pin::Pin,
-    task::{Context, Waker},
-};
+use alloc::{sync::Arc, vec::Vec};
+use core::task::Waker;
 
 use axerrno::{AxError, AxResult, LinuxError};
 use axhal::time::{NANOS_PER_MICROS, TimeValue, wall_time_nanos};
-use axtask::future::sleep_until;
+use axpoll::PollSet;
+use axtask::future::{TimerWaker, mark_deferred_wake, register_timer_waker};
 use smoltcp::{
     iface::{Interface, MulticastError, SocketHandle, SocketSet},
     time::Instant,
     wire::{HardwareAddress, IpAddress, IpListenEndpoint, Ipv4Address},
 };
 
-use crate::{SOCKET_SET, options::Ipv4MulticastGroup, router::Router};
+use crate::{LISTEN_TABLE, SOCKET_SET, options::Ipv4MulticastGroup, router::Router};
 
 fn now() -> Instant {
     Instant::from_micros_const((wall_time_nanos() / NANOS_PER_MICROS) as i64)
@@ -57,10 +55,14 @@ struct SocketMembership {
     device_index: usize,
 }
 
+const MAX_LOCAL_ROUNDS: usize = 64;
+
 pub struct Service {
     pub iface: Interface,
     router: Router,
-    timeout: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    timeout: Option<TimerWaker>,
+    timeout_at: Option<Instant>,
+    timer_waiters: Arc<PollSet>,
     multicast_memberships: Vec<SocketMembership>,
 }
 impl Service {
@@ -73,39 +75,64 @@ impl Service {
             router,
             multicast_memberships: Vec::new(),
             timeout: None,
+            timeout_at: None,
+            timer_waiters: Arc::new(PollSet::new()),
         }
     }
 
+    /// Poll the interface for at most `MAX_LOCAL_ROUNDS` local delivery rounds.
+    /// Returns true when pending work remains so the caller can yield, release
+    /// the stack locks, and continue in bounded batches.
     pub fn poll(&mut self, sockets: &mut SocketSet) -> bool {
         let timestamp = now();
-
+        let mut rounds = 0usize;
         self.router.poll(timestamp);
-        self.iface.poll(timestamp, &mut self.router, sockets);
-        self.router.dispatch(timestamp)
+        loop {
+            self.iface.poll(timestamp, &mut self.router, sockets);
+            if self.iface.take_loopback_udp_blocked() {
+                crate::set_udp_rx_pressure();
+            }
+            LISTEN_TABLE.wake_accept_ready(sockets);
+            if !self.router.dispatch(timestamp) {
+                return self.router.has_pending();
+            }
+            rounds += 1;
+            if rounds >= MAX_LOCAL_ROUNDS {
+                return true;
+            }
+            // Do not starve external ingress during long local bursts.
+            if rounds % 32 == 0 {
+                self.router.poll(timestamp);
+            }
+        }
     }
 
-    // Loopback has no Ethernet MTU. Submit the complete packet to the local
-    // device and let normal ingress demultiplex it before the sender can close.
-    pub fn send_loopback_v6(&mut self, packet: &[u8]) -> axerrno::AxResult {
+    // Loopback has no Ethernet MTU. Enqueue the complete packet on the local
+    // ingress queue; the caller polls interfaces after releasing the service
+    // lock so no spin/blocking lock is held across a poll or wake.
+    pub fn send_loopback_v6(&mut self, packet: alloc::vec::Vec<u8>) -> axerrno::AxResult {
         let dst = IpAddress::Ipv6(core::net::Ipv6Addr::LOCALHOST);
         let rule = self
             .router
             .table
             .lookup(&dst)
             .ok_or(axerrno::LinuxError::ENETUNREACH)?;
-        if !self.router.devices[rule.dev].send(dst, packet, now()) {
+        let frame = crate::device::Frame::new(packet);
+        if !self.router.deliver_local(frame, rule.dev) {
             return Err(axerrno::AxError::WouldBlock);
         }
-        let mut sockets = SOCKET_SET.inner.lock();
-        while self.poll(&mut sockets) {}
         Ok(())
     }
 
-    pub fn get_source_address(&self, dst_addr: &IpAddress) -> IpAddress {
-        let Some(rule) = self.router.table.lookup(dst_addr) else {
-            panic!("no route to destination: {dst_addr}");
-        };
-        rule.src
+    pub fn route_uses_gateway(&self, dst_addr: &IpAddress) -> bool {
+        self.router
+            .table
+            .lookup(dst_addr)
+            .is_some_and(|rule| rule.via.is_some())
+    }
+
+    pub fn get_source_address(&self, dst_addr: &IpAddress) -> Option<IpAddress> {
+        self.router.table.lookup(dst_addr).map(|rule| rule.src)
     }
 
     pub fn device_mask_for(&self, endpoint: &IpListenEndpoint) -> u32 {
@@ -239,27 +266,91 @@ impl Service {
     }
 
     pub fn register_waker(&mut self, mask: u32, waker: &Waker) {
-        let next = self.iface.poll_at(now(), &SOCKET_SET.inner.lock());
+        self.register_waker_inner(mask, false, waker);
+    }
 
-        if let Some(t) = next {
-            let next = TimeValue::from_micros(t.total_micros() as _);
+    /// Register only stack timers and non-loopback device wakeups. Sockets
+    /// whose data plane uses their own smoltcp waker must not join the shared
+    /// loopback poll set.
+    pub fn register_io_waker(&mut self, mask: u32, waker: &Waker) {
+        self.register_waker_inner(mask, true, waker);
+    }
 
-            // drop old timeout future
-            self.timeout = None;
+    pub fn register_device_waker(&mut self, mask: u32, waker: &Waker) {
+        for (i, device) in self.router.devices.iter().enumerate() {
+            if mask & (1 << i) != 0 && !device.is_loopback() {
+                device.register_waker(waker);
+            }
+        }
+    }
 
-            let mut fut = Box::pin(sleep_until(next));
-            let mut cx = Context::from_waker(waker);
+    pub fn unregister_waker(&mut self, mask: u32, waker: &Waker) {
+        self.unregister_waker_inner(mask, false, waker);
+    }
 
-            if fut.as_mut().poll(&mut cx).is_ready() {
-                waker.wake_by_ref();
-                return;
-            } else {
-                self.timeout = Some(fut);
+    pub fn unregister_io_waker(&mut self, mask: u32, waker: &Waker) {
+        self.unregister_waker_inner(mask, true, waker);
+    }
+
+    pub fn unregister_device_waker(&mut self, mask: u32, waker: &Waker) {
+        for (i, device) in self.router.devices.iter().enumerate() {
+            if mask & (1 << i) != 0 && !device.is_loopback() {
+                device.unregister_waker(waker);
+            }
+        }
+    }
+
+    fn unregister_waker_inner(&mut self, mask: u32, skip_loopback: bool, waker: &Waker) {
+        self.timer_waiters.unregister(waker);
+        for (i, device) in self.router.devices.iter().enumerate() {
+            if mask & (1 << i) != 0 && !(skip_loopback && device.is_loopback()) {
+                device.unregister_waker(waker);
+            }
+        }
+    }
+
+    fn register_waker_inner(&mut self, mask: u32, skip_loopback: bool, waker: &Waker) {
+        let now_instant = now();
+        let next = self.iface.poll_at(now_instant, &SOCKET_SET.inner.lock());
+
+        match next {
+            Some(t) if t <= now_instant => {
+                // The stack needs an immediate poll rather than an armed timer.
+                // Mark deferred state so the registration caller advances the
+                // stack after releasing the service/socket locks; waking only
+                // this waker here causes block_on to spin on the same expired
+                // deadline without ever running the interface poll.
+                self.timeout = None;
+                self.timeout_at = None;
+                mark_deferred_wake();
+            }
+            Some(t) => {
+                if self.timeout_at != Some(t) || self.timeout.is_none() {
+                    self.timeout = None;
+                    let next = TimeValue::from_micros(t.total_micros() as _);
+                    let timer_waker = Waker::from(self.timer_waiters.clone());
+                    let timer = register_timer_waker(next, &timer_waker);
+                    if timer.is_expired() {
+                        self.timeout = None;
+                        self.timeout_at = None;
+                        mark_deferred_wake();
+                    } else {
+                        self.timeout = Some(timer);
+                        self.timeout_at = Some(t);
+                        self.timer_waiters.register(waker);
+                    }
+                } else {
+                    self.timer_waiters.register(waker);
+                }
+            }
+            None => {
+                self.timeout = None;
+                self.timeout_at = None;
             }
         }
 
         for (i, device) in self.router.devices.iter().enumerate() {
-            if mask & (1 << i) != 0 {
+            if mask & (1 << i) != 0 && !(skip_loopback && device.is_loopback()) {
                 device.register_waker(waker);
             }
         }

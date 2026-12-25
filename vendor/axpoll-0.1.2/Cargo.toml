@@ -49,6 +49,9 @@ path = "tests/tests.rs"
 version = "2.10"
 default-features = false
 
+[dependencies.kspin]
+version = "0.1"
+
 [dependencies.linux-raw-sys]
 version = "0.12"
 features = [

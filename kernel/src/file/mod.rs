@@ -285,8 +285,27 @@ pub fn with_fd_object<R>(
 
 /// Get a file-like object by `fd`.
 pub fn get_file_like(fd: c_int) -> AxResult<Arc<dyn FileLike>> {
-    current()
-        .as_thread()
+    let curr = current();
+    let thread = curr.as_thread();
+    if let Some(ptr) = thread.cached_fd(fd) {
+        // SAFETY: the owner-only fd table cannot be mutated between its
+        // syscalls; the cache is cleared before any fd-mutating syscall.
+        return Ok(unsafe { (*ptr).inner.clone() });
+    }
+    if !thread.files_are_shared()
+        && let Some(table) = thread.current_fd_table_ptr()
+    {
+        let guard = table.read();
+        let Some(desc) = guard.get(fd as usize) else {
+            return Err(AxError::BadFileDescriptor);
+        };
+        let ptr = desc as *const FileDescriptor;
+        drop(guard);
+        thread.set_cached_fd(fd, ptr);
+        // SAFETY: same owner-only table lifetime invariant as above.
+        return Ok(unsafe { (*ptr).inner.clone() });
+    }
+    thread
         .with_current_fd_table(|table| table.read().get(fd as usize).map(|fd| fd.inner.clone()))
         .flatten()
         .ok_or(AxError::BadFileDescriptor)

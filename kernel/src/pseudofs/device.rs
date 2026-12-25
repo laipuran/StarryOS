@@ -169,4 +169,10 @@ impl Pollable for Device {
             pollable.register(context, events);
         }
     }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        if let Some(pollable) = self.ops.as_pollable() {
+            pollable.unregister(waker, events);
+        }
+    }
 }

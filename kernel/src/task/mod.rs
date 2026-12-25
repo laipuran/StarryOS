@@ -595,12 +595,14 @@ impl ProcessData {
 
     /// Waits until a SIGCONT resumes the process.
     pub fn wait_until_resumed(&self) {
+        let mut guard = axpoll::PollSetGuard::new(&self.resume_event);
         let _ =
             axtask::future::block_on(axtask::future::interruptible(core::future::poll_fn(|cx| {
                 if !self.is_stopped() {
                     return core::task::Poll::Ready(());
                 }
                 self.resume_event.register(cx.waker());
+                guard.arm(cx.waker());
                 if !self.is_stopped() {
                     core::task::Poll::Ready(())
                 } else {

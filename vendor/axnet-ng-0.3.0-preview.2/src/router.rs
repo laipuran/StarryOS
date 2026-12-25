@@ -1,9 +1,9 @@
-use alloc::{boxed::Box, collections::VecDeque, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use core::cell::RefCell;
 
 use smoltcp::{
     iface::SocketSet,
     phy::{DeviceCapabilities, Medium, PacketMeta},
-    storage::PacketMetadata,
     time::Instant,
     wire::{IpAddress, IpCidr, IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet, TcpPacket},
 };
@@ -11,7 +11,7 @@ use smoltcp::{
 use crate::{
     LISTEN_TABLE,
     consts::{SOCKET_BUFFER_SIZE, STANDARD_MTU},
-    device::Device,
+    device::{Device, Frame},
 };
 
 #[derive(Debug)]
@@ -33,8 +33,6 @@ impl Rule {
     }
 }
 
-type PacketBuffer = smoltcp::storage::PacketBuffer<'static, ()>;
-
 // TODO(mivik): optimize
 pub struct RouteTable {
     rules: Vec<Rule>,
@@ -45,11 +43,14 @@ impl RouteTable {
     }
 
     pub fn add_rule(&mut self, rule: Rule) {
-        let idx = self
-            .rules
-            .binary_search_by(|it| rule.filter.prefix_len().cmp(&it.filter.prefix_len()))
-            .unwrap_or_else(|idx| idx);
-        self.rules.insert(idx, rule);
+        // Longest prefix first so a direct subnet route wins over the default
+        // gateway route in `lookup`.
+        self.rules.push(rule);
+        self.rules.sort_by(|a, b| {
+            b.filter
+                .prefix_len()
+                .cmp(&a.filter.prefix_len())
+        });
     }
 
     pub fn lookup(&self, dst: &IpAddress) -> Option<&Rule> {
@@ -59,29 +60,32 @@ impl RouteTable {
     }
 }
 
+const RX_QUEUE_MAX: usize = SOCKET_BUFFER_SIZE * 4;
+const BUFFER_POOL_MAX: usize = SOCKET_BUFFER_SIZE / 2;
+
+fn recycle_buffer(pool: &RefCell<Vec<Vec<u8>>>, data: Vec<u8>) {
+    let mut pool = pool.borrow_mut();
+    if pool.len() < BUFFER_POOL_MAX {
+        pool.push(data);
+    }
+}
+
 pub struct Router {
-    rx_buffer: PacketBuffer,
-    tx_buffer: PacketBuffer,
     pub(crate) devices: Vec<Box<dyn Device>>,
     pub(crate) table: RouteTable,
-    rx_device_indices: VecDeque<usize>,
+    rx_queue: VecDeque<(Frame, usize)>,
+    tx_pending: VecDeque<Frame>,
+    pool: RefCell<Vec<Vec<u8>>>,
 }
+
 impl Router {
     pub fn new() -> Self {
-        let rx_buffer = PacketBuffer::new(
-            vec![PacketMetadata::EMPTY; SOCKET_BUFFER_SIZE],
-            vec![0u8; STANDARD_MTU * SOCKET_BUFFER_SIZE],
-        );
-        let tx_buffer = PacketBuffer::new(
-            vec![PacketMetadata::EMPTY; SOCKET_BUFFER_SIZE],
-            vec![0u8; STANDARD_MTU * SOCKET_BUFFER_SIZE],
-        );
         Self {
-            rx_buffer,
-            tx_buffer,
             devices: Vec::new(),
             table: RouteTable::new(),
-            rx_device_indices: VecDeque::with_capacity(SOCKET_BUFFER_SIZE),
+            rx_queue: VecDeque::new(),
+            tx_pending: VecDeque::new(),
+            pool: RefCell::new(Vec::new()),
         }
     }
 
@@ -95,72 +99,225 @@ impl Router {
     }
 
     pub fn poll(&mut self, timestamp: Instant) {
-        for (device_index, dev) in self.devices.iter_mut().enumerate() {
-            while !self.rx_buffer.is_full() && dev.recv(&mut self.rx_buffer, timestamp) {
-                self.rx_device_indices.push_back(device_index);
+        for device_index in 0..self.devices.len() {
+            while self.rx_queue.len() < RX_QUEUE_MAX {
+                let Some(frame) = self.devices[device_index].recv_packet(timestamp) else {
+                    break;
+                };
+                self.rx_queue.push_back((frame, device_index));
             }
         }
     }
 
+    fn wake_loopback(&self) {
+        for dev in &self.devices {
+            if dev.is_loopback() {
+                dev.wake();
+                break;
+            }
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.rx_queue.is_empty() || !self.tx_pending.is_empty()
+    }
+
+    pub fn deliver_local(&mut self, mut frame: Frame, device_index: usize) -> bool {
+        if self.rx_queue.len() >= RX_QUEUE_MAX {
+            return false;
+        }
+        // Local injection has no preceding link header.
+        frame.len = frame.len.min(frame.data.len());
+        self.rx_queue.push_back((frame, device_index));
+        if let Some(dev) = self.devices.get(device_index) {
+            if dev.is_loopback() {
+                dev.wake();
+            } else {
+                self.wake_loopback();
+            }
+        }
+        true
+    }
+
     pub fn dispatch(&mut self, timestamp: Instant) -> bool {
         let mut poll_next = false;
-        while let Ok(((), packet)) = self.tx_buffer.dequeue() {
-            match IpVersion::of_packet(packet).expect("got invalid IP packet") {
+        'packets: while let Some(frame) = self.tx_pending.pop_front() {
+            let bytes = &frame.data[..frame.len];
+            let Ok(version) = IpVersion::of_packet(bytes) else {
+                warn!("Dropping malformed IP packet");
+                recycle_buffer(&self.pool, frame.data);
+                continue 'packets;
+            };
+            match version {
                 IpVersion::Ipv4 => {
-                    let packet = smoltcp::wire::Ipv4Packet::new_checked(packet)
-                        .expect("got invalid IPv4 packet");
-                    let dst_addr = IpAddress::Ipv4(packet.dst_addr());
-                    if packet.dst_addr().is_broadcast() {
-                        let buf = packet.into_inner();
-                        for dev in &mut self.devices {
-                            poll_next |= dev.send(dst_addr, buf, timestamp);
-                        }
-                    } else {
-                        let Some(rule) = self.table.lookup(&dst_addr) else {
-                            warn!("No route found for destination: {}", dst_addr);
-                            continue;
-                        };
-                        let device_index = rule.dev;
-                        assert_eq!(rule.src, IpAddress::Ipv4(packet.src_addr()));
+                    let Ok(packet) = Ipv4Packet::new_checked(bytes) else {
+                        warn!("Dropping malformed IPv4 packet");
+                        recycle_buffer(&self.pool, frame.data);
+                        continue 'packets;
+                    };
+                    let (dst_addr, src_addr, is_broadcast, is_multicast, next_header) = {
+                        let dst = packet.dst_addr();
+                        (
+                            IpAddress::Ipv4(dst),
+                            IpAddress::Ipv4(packet.src_addr()),
+                            dst.is_broadcast(),
+                            dst.is_multicast(),
+                            packet.next_header(),
+                        )
+                    };
 
-                        let is_multicast = packet.dst_addr().is_multicast();
-                        let loopback = is_multicast && packet.next_header() != IpProtocol::Igmp;
-                        let next_hop = if is_multicast {
-                            dst_addr
-                        } else {
-                            rule.via.unwrap_or(dst_addr)
-                        };
-                        let buf = packet.into_inner();
-                        if loopback && !self.rx_buffer.is_full() {
-                            if let Ok(local_packet) = self.rx_buffer.enqueue(buf.len(), ()) {
-                                local_packet.copy_from_slice(buf);
-                                self.rx_device_indices.push_back(device_index);
-                                poll_next = true;
-                            }
+                    if is_broadcast {
+                        let loopback_dev =
+                            self.devices.iter().position(|dev| dev.is_loopback());
+                        if loopback_dev.is_some() && self.rx_queue.len() >= RX_QUEUE_MAX {
+                            self.tx_pending.push_front(frame);
+                            return true;
                         }
-                        let dev = &mut self.devices[device_index];
-                        poll_next |= dev.send(next_hop, buf, timestamp);
+                        for device_index in 0..self.devices.len() {
+                            if Some(device_index) == loopback_dev {
+                                continue;
+                            }
+                            poll_next |= self.devices[device_index].send(
+                                dst_addr,
+                                &frame.data[..frame.len],
+                                timestamp,
+                            );
+                        }
+                        if let Some(device_index) = loopback_dev {
+                            self.rx_queue.push_back((frame, device_index));
+                            self.wake_loopback();
+                            poll_next = true;
+                        } else {
+                            recycle_buffer(&self.pool, frame.data);
+                        }
+                        continue 'packets;
+                    }
+
+                    let Some(rule) = self.table.lookup(&dst_addr) else {
+                        warn!("No route found for destination: {}", dst_addr);
+                        recycle_buffer(&self.pool, frame.data);
+                        continue 'packets;
+                    };
+                    if rule.src != src_addr {
+                        warn!(
+                            "Dropping IPv4 packet with mismatched source {} (route expects {})",
+                            src_addr, rule.src
+                        );
+                        recycle_buffer(&self.pool, frame.data);
+                        continue 'packets;
+                    }
+                    let device_index = rule.dev;
+
+                    let loopback_copy = is_multicast && next_header != IpProtocol::Igmp;
+                    let next_hop = if is_multicast {
+                        dst_addr
+                    } else {
+                        rule.via.unwrap_or(dst_addr)
+                    };
+
+                    if loopback_copy {
+                        if self.rx_queue.len() >= RX_QUEUE_MAX {
+                            self.tx_pending.push_front(frame);
+                            return true;
+                        }
+                        let device_loopback = self.devices[device_index].is_loopback();
+                        if !device_loopback {
+                            let _ = self.devices[device_index].send(
+                                next_hop,
+                                &frame.data[..frame.len],
+                                timestamp,
+                            );
+                        }
+                        self.rx_queue.push_back((frame, device_index));
+                        self.wake_loopback();
+                        poll_next = true;
+                    } else if self.devices[device_index].is_loopback() {
+                        if self.rx_queue.len() >= RX_QUEUE_MAX {
+                            self.tx_pending.push_front(frame);
+                            return true;
+                        }
+                        self.rx_queue.push_back((frame, device_index));
+                        self.devices[device_index].wake();
+                        poll_next = true;
+                    } else {
+                        poll_next |= self.devices[device_index].send(
+                            next_hop,
+                            &frame.data[..frame.len],
+                            timestamp,
+                        );
+                        recycle_buffer(&self.pool, frame.data);
                     }
                 }
                 IpVersion::Ipv6 => {
-                    let packet = smoltcp::wire::Ipv6Packet::new_checked(packet)
-                        .expect("got invalid IPv6 packet");
-                    let dst_addr = IpAddress::Ipv6(packet.dst_addr());
-                    if packet.dst_addr().is_multicast() {
-                        let buf = packet.into_inner();
-                        for dev in &mut self.devices {
-                            poll_next |= dev.send(dst_addr, buf, timestamp);
+                    let Ok(packet) = Ipv6Packet::new_checked(bytes) else {
+                        warn!("Dropping malformed IPv6 packet");
+                        recycle_buffer(&self.pool, frame.data);
+                        continue 'packets;
+                    };
+                    let (dst_addr, src_addr, is_multicast) = {
+                        let dst = packet.dst_addr();
+                        (
+                            IpAddress::Ipv6(dst),
+                            IpAddress::Ipv6(packet.src_addr()),
+                            dst.is_multicast(),
+                        )
+                    };
+                    if is_multicast {
+                        let loopback_dev =
+                            self.devices.iter().position(|dev| dev.is_loopback());
+                        if loopback_dev.is_some() && self.rx_queue.len() >= RX_QUEUE_MAX {
+                            self.tx_pending.push_front(frame);
+                            return true;
                         }
+                        for device_index in 0..self.devices.len() {
+                            if Some(device_index) == loopback_dev {
+                                continue;
+                            }
+                            poll_next |= self.devices[device_index].send(
+                                dst_addr,
+                                &frame.data[..frame.len],
+                                timestamp,
+                            );
+                        }
+                        if let Some(device_index) = loopback_dev {
+                            self.rx_queue.push_back((frame, device_index));
+                            self.wake_loopback();
+                            poll_next = true;
+                        } else {
+                            recycle_buffer(&self.pool, frame.data);
+                        }
+                        continue 'packets;
+                    }
+                    let Some(rule) = self.table.lookup(&dst_addr) else {
+                        warn!("No route found for destination: {}", dst_addr);
+                        recycle_buffer(&self.pool, frame.data);
+                        continue 'packets;
+                    };
+                    if rule.src != src_addr {
+                        warn!(
+                            "Dropping IPv6 packet with mismatched source {} (route expects {})",
+                            src_addr, rule.src
+                        );
+                        recycle_buffer(&self.pool, frame.data);
+                        continue 'packets;
+                    }
+                    let next_hop = rule.via.unwrap_or(dst_addr);
+                    let device_index = rule.dev;
+                    if self.devices[device_index].is_loopback() {
+                        if self.rx_queue.len() >= RX_QUEUE_MAX {
+                            self.tx_pending.push_front(frame);
+                            return true;
+                        }
+                        self.rx_queue.push_back((frame, device_index));
+                        self.devices[device_index].wake();
+                        poll_next = true;
                     } else {
-                        let Some(rule) = self.table.lookup(&dst_addr) else {
-                            warn!("No route found for destination: {}", dst_addr);
-                            continue;
-                        };
-                        assert_eq!(rule.src, IpAddress::Ipv6(packet.src_addr()));
-
-                        let next_hop = rule.via.unwrap_or(dst_addr);
-                        let dev = &mut self.devices[rule.dev];
-                        poll_next |= dev.send(next_hop, packet.into_inner(), timestamp);
+                        poll_next |= self.devices[device_index].send(
+                            next_hop,
+                            &frame.data[..frame.len],
+                            timestamp,
+                        );
+                        recycle_buffer(&self.pool, frame.data);
                     }
                 }
             }
@@ -169,22 +326,31 @@ impl Router {
     }
 }
 
-pub struct TxToken<'a>(&'a mut PacketBuffer);
+pub struct TxToken<'a> {
+    pool: &'a RefCell<Vec<Vec<u8>>>,
+    pending: &'a mut VecDeque<Frame>,
+}
 
 impl smoltcp::phy::TxToken for TxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        f(self
-            .0
-            .enqueue(len, ())
-            .expect("This was checked before creating the TxToken"))
+        let mut data = self.pool.borrow_mut().pop().unwrap_or_default();
+        if data.len() < len {
+            data.resize(len, 0);
+        }
+        let result = f(&mut data[..len]);
+        self.pending.push_back(Frame { data, len });
+        result
     }
 }
 
 fn snoop_tcp_packet(buf: &[u8], sockets: &mut SocketSet<'_>) {
-    let (protocol, src_addr, dst_addr, payload) = match IpVersion::of_packet(buf).unwrap() {
+    let Ok(version) = IpVersion::of_packet(buf) else {
+        return;
+    };
+    let (protocol, src_addr, dst_addr, payload) = match version {
         IpVersion::Ipv4 => {
             let packet = Ipv4Packet::new_unchecked(buf);
             (
@@ -217,24 +383,30 @@ fn snoop_tcp_packet(buf: &[u8], sockets: &mut SocketSet<'_>) {
     }
 }
 
-pub struct RxToken<'a>(&'a [u8], u32);
+pub struct RxToken<'a> {
+    frame: Frame,
+    device: u32,
+    pool: &'a RefCell<Vec<Vec<u8>>>,
+}
 
-impl<'a> smoltcp::phy::RxToken for RxToken<'a> {
+impl smoltcp::phy::RxToken for RxToken<'_> {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(self.0)
+        let result = f(&self.frame.data[..self.frame.len]);
+        recycle_buffer(self.pool, self.frame.data);
+        result
     }
 
     fn meta(&self) -> PacketMeta {
         let mut meta = PacketMeta::default();
-        meta.id = self.1;
+        meta.id = self.device;
         meta
     }
 
     fn preprocess(&self, sockets: &mut SocketSet) {
-        snoop_tcp_packet(self.0, sockets);
+        snoop_tcp_packet(&self.frame.data[..self.frame.len], sockets);
     }
 }
 
@@ -243,26 +415,31 @@ impl smoltcp::phy::Device for Router {
     type TxToken<'a> = TxToken<'a>;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if self.tx_buffer.is_full() {
+        if self.tx_pending.len() >= SOCKET_BUFFER_SIZE {
             return None;
         }
-
-        let ((), packet) = self.rx_buffer.dequeue().ok()?;
-        let device_index = self
-            .rx_device_indices
-            .pop_front()
-            .expect("each queued packet has an ingress device");
+        let (frame, device_index) = self.rx_queue.pop_front()?;
         Some((
-            RxToken(packet, device_index as u32),
-            TxToken(&mut self.tx_buffer),
+            RxToken {
+                frame,
+                device: device_index as u32,
+                pool: &self.pool,
+            },
+            TxToken {
+                pool: &self.pool,
+                pending: &mut self.tx_pending,
+            },
         ))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        if self.tx_buffer.is_full() {
+        if self.tx_pending.len() >= SOCKET_BUFFER_SIZE {
             None
         } else {
-            Some(TxToken(&mut self.tx_buffer))
+            Some(TxToken {
+                pool: &self.pool,
+                pending: &mut self.tx_pending,
+            })
         }
     }
 
@@ -289,7 +466,6 @@ mod tests {
             PacketBuffer as UdpPacketBuffer, PacketMetadata as UdpPacketMetadata,
             Socket as UdpSocket,
         },
-        storage::PacketBuffer,
         time::Instant,
         wire::{
             HardwareAddress, IpAddress, IpCidr, IpProtocol, IpRepr, Ipv4Address, Ipv4Cidr,
@@ -298,17 +474,13 @@ mod tests {
     };
 
     use super::{Router, Rule};
-    use crate::device::Device;
+    use crate::device::{Device, Frame};
 
     struct TestDevice(Option<Arc<AtomicUsize>>);
 
     impl Device for TestDevice {
         fn name(&self) -> &str {
             "test"
-        }
-
-        fn recv(&mut self, _buffer: &mut PacketBuffer<'_, ()>, _timestamp: Instant) -> bool {
-            false
         }
 
         fn send(&mut self, _next_hop: IpAddress, _packet: &[u8], _timestamp: Instant) -> bool {
@@ -376,11 +548,7 @@ mod tests {
         })
         .emit(&mut packet, &ChecksumCapabilities::default());
 
-        router
-            .tx_buffer
-            .enqueue(packet.len(), ())
-            .unwrap()
-            .copy_from_slice(&packet);
+        router.tx_pending.push_back(Frame::new(packet));
         assert!(router.dispatch(timestamp));
         assert_eq!(physical_sends.load(Ordering::Relaxed), 1);
         iface.poll_ingress_single(timestamp, &mut router, &mut sockets);

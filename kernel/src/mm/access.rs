@@ -3,7 +3,7 @@ use core::{
     alloc::Layout,
     ffi::c_char,
     hint::unlikely,
-    mem::{MaybeUninit, transmute},
+    mem::{MaybeUninit, align_of, size_of, transmute},
     ptr, slice, str,
     sync::atomic::AtomicU32,
 };
@@ -347,6 +347,33 @@ impl VmBytes {
     pub fn new(ptr: *const u8, len: usize) -> Self {
         Self { ptr, len }
     }
+}
+
+/// Read a plain-old-data value from user space without taking the address
+/// space lock or walking the mapping tree.
+#[inline(always)]
+pub(crate) fn read_user_value<T: Copy>(ptr: *const T) -> AxResult<T> {
+    if (ptr as usize) & (align_of::<T>() - 1) != 0 {
+        return Err(AxError::BadAddress);
+    }
+    let mut out = MaybeUninit::<T>::zeroed();
+    let dst = unsafe {
+        slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<u8>, size_of::<T>())
+    };
+    copy_from_user(ptr as *const u8, dst).map_err(|_| AxError::BadAddress)?;
+    // SAFETY: `T` is a plain data type and copy_from_user initialized all bytes.
+    Ok(unsafe { out.assume_init() })
+}
+
+/// Write a plain-old-data value to user space without taking the address
+/// space lock or walking the mapping tree.
+#[inline(always)]
+pub(crate) fn write_user_value<T: Copy>(ptr: *mut T, value: &T) -> AxResult<()> {
+    if (ptr as usize) & (align_of::<T>() - 1) != 0 {
+        return Err(AxError::BadAddress);
+    }
+    let src = unsafe { slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) };
+    copy_to_user(ptr as *mut u8, src).map_err(|_| AxError::BadAddress)
 }
 
 #[inline(always)]

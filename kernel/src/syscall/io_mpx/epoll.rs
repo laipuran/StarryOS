@@ -9,6 +9,7 @@ use linux_raw_sys::general::{
 };
 use starry_signal::SignalSet;
 
+use super::interrupted_now;
 use crate::{
     file::{
         FileLike,
@@ -96,18 +97,39 @@ fn do_epoll_wait(
     }
     let events = events.get_as_mut_slice(maxevents as usize)?;
 
-    with_blocked_signals(
-        nullable!(sigmask.get_as_ref())?.copied(),
-        || match block_on(future::timeout(
+    with_blocked_signals(nullable!(sigmask.get_as_ref())?.copied(), || {
+        // Ready events win over a pending signal (Linux semantics). This
+        // single readiness check also handles timeout 0 without block_on.
+        match epoll.poll_events(events) {
+            Ok(n) => return Ok(n as isize),
+            Err(AxError::WouldBlock) => {}
+            Err(err) => return Err(err),
+        }
+        if timeout == Some(Duration::ZERO) {
+            return Ok(0);
+        }
+        if interrupted_now() {
+            return Err(AxError::Interrupted);
+        }
+
+        // The synchronous check already saw WouldBlock; skip poll_io's first
+        // immediate callback so it registers the waker and polls again without
+        // a redundant intermediate ready-queue scan.
+        let mut skip_initial_poll = true;
+        match block_on(future::timeout(
             timeout,
             poll_io(epoll.as_ref(), IoEvents::IN, false, || {
+                if skip_initial_poll {
+                    skip_initial_poll = false;
+                    return Err(AxError::WouldBlock);
+                }
                 epoll.poll_events(events)
             }),
         )) {
             Ok(r) => r.map(|n| n as _),
             Err(_) => Ok(0),
-        },
-    )
+        }
+    })
 }
 
 pub fn sys_epoll_pwait(

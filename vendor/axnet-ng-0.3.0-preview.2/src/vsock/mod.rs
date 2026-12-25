@@ -62,6 +62,13 @@ impl Pollable for VsockTransport {
             // VsockTransport::Dgram(dgram) => dgram.register(context, events),
         }
     }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        match self {
+            VsockTransport::Stream(stream) => stream.unregister(waker, events),
+            // VsockTransport::Dgram(dgram) => dgram.unregister(waker, events),
+        }
+    }
 }
 
 /// A network socket using the vsock protocol.
@@ -142,5 +149,9 @@ impl Pollable for VsockSocket {
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
         self.transport.register(context, events);
+    }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        self.transport.unregister(waker, events);
     }
 }

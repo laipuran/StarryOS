@@ -79,6 +79,13 @@ impl Pollable for Transport {
             Transport::Dgram(dgram) => dgram.register(context, events),
         }
     }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        match self {
+            Transport::Stream(stream) => stream.unregister(waker, events),
+            Transport::Dgram(dgram) => dgram.unregister(waker, events),
+        }
+    }
 }
 
 /// Holds binding state for stream and datagram transports at a Unix address.
@@ -332,5 +339,9 @@ impl Pollable for UnixSocket {
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
         self.transport.register(context, events);
+    }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        self.transport.unregister(waker, events);
     }
 }

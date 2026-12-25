@@ -23,6 +23,7 @@ mod general;
 mod listen_table;
 /// Socket option types and the [`Configurable`](options::Configurable) trait.
 pub mod options;
+mod pool;
 /// IPv6 raw sockets.
 pub mod raw;
 mod router;
@@ -131,6 +132,12 @@ pub fn init_network(mut net_devs: AxDeviceContainer<AxNetDevice>) {
         )));
 
         router.add_rule(Rule::new(
+            eth0_ip.into(),
+            None,
+            eth0_dev,
+            eth0_ip.address().into(),
+        ));
+        router.add_rule(Rule::new(
             Ipv4Cidr::new(Ipv4Address::UNSPECIFIED, 0).into(),
             Some(GATEWAY.parse().expect("Invalid gateway address")),
             eth0_dev,
@@ -159,6 +166,7 @@ pub fn init_network(mut net_devs: AxDeviceContainer<AxNetDevice>) {
         }
     });
     SERVICE.call_once(|| Mutex::new(service));
+    axtask::future::set_deferred_wake_handler(poll_interfaces);
 }
 
 /// Init vsock subsystem by vsock devices.
@@ -177,6 +185,109 @@ pub fn init_vsock(mut vsock_devs: AxDeviceContainer<AxVsockDevice>) {
 }
 
 /// Poll all network interfaces for new events.
+/// Backpressure for loopback UDP receive queues.
+static UDP_RX_PRESSURE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static UDP_PRESSURE_WAITERS: axpoll::PollSet = axpoll::PollSet::new();
+
+pub(crate) fn udp_rx_pressure() -> bool {
+    UDP_RX_PRESSURE.load(core::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn set_udp_rx_pressure() {
+    UDP_RX_PRESSURE.store(true, core::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn register_udp_pressure_waker(waker: &core::task::Waker) {
+    UDP_PRESSURE_WAITERS.register(waker);
+}
+
+pub(crate) fn unregister_udp_pressure_waker(waker: &core::task::Waker) {
+    UDP_PRESSURE_WAITERS.unregister(waker);
+}
+
+pub(crate) fn udp_socket_pressured(socket: &smoltcp::socket::udp::Socket<'_>) -> bool {
+    let capacity = socket.payload_recv_capacity();
+    capacity != 0 && socket.recv_queue().saturating_mul(4) >= capacity.saturating_mul(3)
+}
+
+/// Whether all destination loopback sockets matching this endpoint are near
+/// their receive limit. If another matching socket still has capacity, do not
+/// block the sender because at least that socket can receive the datagram.
+pub(crate) fn loopback_udp_destination_congested(dst: smoltcp::wire::IpEndpoint) -> bool {
+    if !dst.addr.is_loopback() {
+        return false;
+    }
+    let sockets = SOCKET_SET.inner.lock();
+    let mut matched = false;
+    let mut all_pressured = true;
+    for (_, socket) in sockets.iter() {
+        let smoltcp::socket::Socket::Udp(udp) = socket else {
+            continue;
+        };
+        let endpoint = udp.endpoint();
+        let address_matches = match endpoint.addr {
+            None => true,
+            Some(addr) => addr.is_unspecified() || addr == dst.addr,
+        };
+        if address_matches && endpoint.port == dst.port {
+            matched = true;
+            if !udp_socket_pressured(udp) {
+                all_pressured = false;
+                break;
+            }
+        }
+    }
+    matched && all_pressured
+}
+
+/// Re-evaluate UDP receive backpressure after a destination queue changed.
+/// The high watermark (75%) is used symmetrically: as soon as a receiving
+/// socket drops below 75%, `wake_waiters` wakes blocked senders so one
+/// unrelated socket at 50–75% can never pin them. The flag clear and scan are
+/// serialized under the socket-set lock with `Service::poll`'s set path.
+pub(crate) fn recompute_udp_rx_pressure(wake_waiters: bool) {
+    if !UDP_RX_PRESSURE.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let (cleared, any_pressured) = {
+        let sockets = SOCKET_SET.inner.lock();
+        let any_pressured = sockets.iter().any(|(_, socket)| match socket {
+            smoltcp::socket::Socket::Udp(udp) => udp_socket_pressured(udp),
+            _ => false,
+        });
+        let cleared = if any_pressured {
+            false
+        } else {
+            UDP_RX_PRESSURE.swap(false, core::sync::atomic::Ordering::AcqRel)
+        };
+        (cleared, any_pressured)
+    };
+    if wake_waiters || cleared || !any_pressured {
+        UDP_PRESSURE_WAITERS.wake();
+    }
+}
+
 pub fn poll_interfaces() {
-    while get_service().poll(&mut SOCKET_SET.inner.lock()) {}
+    loop {
+        let more = {
+            let mut service = get_service();
+            let mut sockets = SOCKET_SET.inner.lock();
+            // Outer service/socket-set task mutexes are acquired above,
+            // outside no_preempt. Every lock used inside Service::poll
+            // (listener entries, pending ports, socket pool, poll sets, IRQ
+            // wakers and allocator) is SpinNoIrq/non-blocking, so disabling
+            // preemption here cannot hit an axsync slow path or block_on.
+            let guard = axtask::no_preempt();
+            let more = service.poll(&mut sockets);
+            drop(sockets);
+            drop(service);
+            drop(guard);
+            more
+        };
+        if !more {
+            break;
+        }
+        axtask::yield_now();
+    }
 }

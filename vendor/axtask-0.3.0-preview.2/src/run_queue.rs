@@ -256,10 +256,10 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
         // otherwise, the task is already unblocked by other cores.
         // Note:
         // target task can not be insert into the run queue until it finishes its scheduling process.
-        if self
+        let inserted = self
             .inner
-            .put_task_with_state(task, TaskState::Blocked, resched)
-        {
+            .put_task_with_state(task.clone(), TaskState::Blocked, resched);
+        if inserted {
             // Since now, the task to be unblocked is in the `Ready` state.
             let cpu_id = self.inner.cpu_id;
             if let Some(task_id_name) = task_id_name {
@@ -271,6 +271,13 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
                 #[cfg(feature = "preempt")]
                 crate::current().set_preempt_pending(true);
             }
+        } else if resched && self.inner.cpu_id == this_cpu_id() && task.is_ready() {
+            // The woken task was already placed on this run queue (for
+            // example, timer-preempted just before blocking). Still honor the
+            // wakeup preemption request so the current task does not hold the
+            // CPU for a full quantum while the woken task waits behind it.
+            #[cfg(feature = "preempt")]
+            crate::current().set_preempt_pending(true);
         }
     }
 }

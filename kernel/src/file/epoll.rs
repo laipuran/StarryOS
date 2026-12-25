@@ -23,7 +23,7 @@ use axerrno::{AxError, AxResult};
 use axpoll::{IoEvents, PollSet, Pollable};
 use bitflags::bitflags;
 use hashbrown::HashMap;
-use kspin::SpinNoPreempt;
+use kspin::SpinNoIrq;
 use linux_raw_sys::general::{EPOLLET, EPOLLONESHOT, epoll_event};
 
 use crate::file::{Directory, File, FileLike, get_file_like};
@@ -142,8 +142,12 @@ impl Eq for EntryKey {}
 struct EpollInterest {
     key: EntryKey,
     event: EpollEvent,
-    mode: SpinNoPreempt<TriggerMode>,
+    mode: SpinNoIrq<TriggerMode>,
     in_ready_queue: AtomicBool,
+    /// Strong reference to the current waker registered in the watched file.
+    /// Keeping it here also prevents the last Arc from being dropped from an
+    /// IRQ-time PollSet wake.
+    registered_waker: SpinNoIrq<Option<Waker>>,
 }
 
 impl EpollInterest {
@@ -151,19 +155,15 @@ impl EpollInterest {
         Self {
             key,
             event,
-            mode: SpinNoPreempt::new(TriggerMode::from_flags(flags)),
+            mode: SpinNoIrq::new(TriggerMode::from_flags(flags)),
             in_ready_queue: AtomicBool::new(false),
+            registered_waker: SpinNoIrq::new(None),
         }
     }
 
     #[inline]
     fn is_enabled(&self) -> bool {
         self.mode.lock().is_enabled()
-    }
-
-    #[inline]
-    fn is_in_queue(&self) -> bool {
-        self.in_ready_queue.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -233,31 +233,62 @@ impl Wake for InterestWaker {
         };
 
         if interest.try_mark_in_queue() {
-            epoll
-                .ready_queue
-                .lock()
-                .push_back(Arc::downgrade(&interest));
+            let weak = Arc::downgrade(&interest);
+            let queued = {
+                let mut queue = epoll.ready_queue.lock();
+                if queue.len() < queue.capacity() {
+                    queue.push_back(weak);
+                    true
+                } else {
+                    false
+                }
+            };
+            if !queued {
+                // Never allocate in IRQ context: roll back the queued mark and
+                // ask the task side to scan interests for ready entries.
+                interest.mark_not_in_queue();
+                epoll.overflow.store(true, Ordering::Release);
+            }
             trace!(
                 "Epoll: fd={} added to ready queue, events={:?} wake up poller",
                 interest.key.fd, interest.event.events
             );
+            // Wake after releasing ready_queue/POLL_IRQ-style locks.
             epoll.poll_ready.wake();
         }
     }
 }
 
 struct EpollInner {
-    interests: SpinNoPreempt<HashMap<EntryKey, Arc<EpollInterest>>>,
-    ready_queue: SpinNoPreempt<VecDeque<Weak<EpollInterest>>>,
+    interests: SpinNoIrq<HashMap<EntryKey, Arc<EpollInterest>>>,
+    ready_queue: SpinNoIrq<VecDeque<Weak<EpollInterest>>>,
+    overflow: AtomicBool,
     poll_ready: PollSet,
 }
 
 impl Default for EpollInner {
     fn default() -> Self {
         Self {
-            interests: SpinNoPreempt::new(HashMap::new()),
-            ready_queue: SpinNoPreempt::new(VecDeque::new()),
+            interests: SpinNoIrq::new(HashMap::new()),
+            // Preallocate the common queue capacity so IRQ wake only pushes
+            // into existing storage; overflow is handled by the task side.
+            ready_queue: SpinNoIrq::new(VecDeque::with_capacity(64)),
+            overflow: AtomicBool::new(false),
             poll_ready: PollSet::new(),
+        }
+    }
+}
+
+impl Drop for EpollInner {
+    fn drop(&mut self) {
+        let interests: Vec<_> = self.interests.lock().values().cloned().collect();
+        for interest in interests {
+            if let Some(file) = interest.key.get_file() {
+                let waker = interest.registered_waker.lock().take();
+                if let Some(waker) = waker {
+                    file.unregister(&waker, interest.event.events);
+                }
+            }
         }
     }
 }
@@ -272,6 +303,16 @@ impl Epoll {
         Self::default()
     }
 
+    fn unregister_interest_waker(interest: &Arc<EpollInterest>) {
+        let Some(file) = interest.key.get_file() else {
+            return;
+        };
+        let old = interest.registered_waker.lock().take();
+        if let Some(old) = old {
+            file.unregister(&old, interest.event.events);
+        }
+    }
+
     // only register waker, not add to ready queue
     fn register_waker_only(&self, interest: &Arc<EpollInterest>) {
         let Some(file) = interest.key.get_file() else {
@@ -279,6 +320,7 @@ impl Epoll {
         };
 
         if !interest.is_enabled() {
+            Self::unregister_interest_waker(interest);
             return;
         }
 
@@ -288,6 +330,10 @@ impl Epoll {
         }));
 
         let mut context = Context::from_waker(&waker);
+        let old = interest.registered_waker.lock().replace(waker.clone());
+        if let Some(old) = old {
+            file.unregister(&old, interest.event.events);
+        }
         file.register(&mut context, interest.event.events);
     }
 
@@ -312,6 +358,10 @@ impl Epoll {
             waker.wake_by_ref();
         } else {
             let mut context = Context::from_waker(&waker);
+            let old = interest.registered_waker.lock().replace(waker.clone());
+            if let Some(old) = old {
+                file.unregister(&old, interest.event.events);
+            }
             file.register(&mut context, interest.event.events);
 
             let current = file.poll() & interest.event.events;
@@ -374,15 +424,16 @@ impl Epoll {
         let key = EntryKey::new(fd)?;
         let interest = Arc::new(EpollInterest::new(key.clone(), event, flags));
 
-        let mut guard = self.inner.interests.lock();
-        let old = guard.get_mut(&key).ok_or(AxError::NotFound)?;
+        let old = {
+            let mut guard = self.inner.interests.lock();
+            let old = guard.get_mut(&key).ok_or(AxError::NotFound)?;
 
-        // update new interest if old already in ready queue
-        if old.is_in_queue() {
-            interest.in_ready_queue.store(true, Ordering::Release);
-        }
-        *old = Arc::clone(&interest);
-        drop(guard);
+            // `ready_queue` only stores a weak reference to the old interest.
+            // Replace it, then unregister its stored waker outside the map lock.
+            core::mem::replace(old, Arc::clone(&interest))
+        };
+        old.mark_not_in_queue();
+        Self::unregister_interest_waker(&old);
         trace!(
             "Epoll: modify fd={}, events={:?}",
             fd, interest.event.events
@@ -394,13 +445,38 @@ impl Epoll {
 
     pub fn delete(&self, fd: i32) -> AxResult<()> {
         let key = EntryKey::new(fd)?;
-        self.inner
+        let old = self
+            .inner
             .interests
             .lock()
             .remove(&key)
             .ok_or(AxError::NotFound)?;
+        old.mark_not_in_queue();
+        Self::unregister_interest_waker(&old);
         trace!("Epoll: delete fd={fd}");
         Ok(())
+    }
+
+    fn pump_overflow_flagged(&self) {
+        let interests: Vec<_> = self.inner.interests.lock().values().cloned().collect();
+        for interest in interests {
+            if !interest.is_enabled() {
+                continue;
+            }
+            let Some(file) = interest.key.get_file() else {
+                continue;
+            };
+            if (file.poll() & interest.event.events).is_empty() {
+                continue;
+            }
+            if interest.try_mark_in_queue() {
+                // Task context: growing the preallocated ring here is safe.
+                self.inner
+                    .ready_queue
+                    .lock()
+                    .push_back(Arc::downgrade(&interest));
+            }
+        }
     }
 
     pub fn poll_events(&self, out: &mut [epoll_event]) -> AxResult<usize> {
@@ -414,6 +490,10 @@ impl Epoll {
             };
 
             let Some(weak_interest) = weak_interest else {
+                if self.inner.overflow.swap(false, Ordering::AcqRel) {
+                    self.pump_overflow_flagged();
+                    continue;
+                }
                 break;
             };
 
@@ -493,6 +573,12 @@ impl Pollable for Epoll {
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
         if events.contains(IoEvents::IN) {
             self.inner.poll_ready.register(context.waker());
+        }
+    }
+
+    fn unregister(&self, waker: &Waker, events: IoEvents) {
+        if events.contains(IoEvents::IN) {
+            self.inner.poll_ready.unregister(waker);
         }
     }
 }

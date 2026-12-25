@@ -1,6 +1,6 @@
-use alloc::{borrow::Cow, format, sync::Arc};
+use alloc::{borrow::Cow, collections::VecDeque, format, sync::Arc};
 use core::{
-    mem,
+    mem::{self, MaybeUninit},
     sync::atomic::{AtomicBool, Ordering},
     task::{Context, Waker},
 };
@@ -12,6 +12,7 @@ use axtask::{
     current,
     future::{block_on, poll_io},
 };
+use kspin::SpinNoIrq;
 use linux_raw_sys::{
     general::{PIPE_BUF, POLL_IN, POLL_OUT, S_IFIFO},
     ioctl::FIONREAD,
@@ -35,77 +36,58 @@ use crate::{
 };
 
 const RING_BUFFER_INIT_SIZE: usize = 65536; // 64 KiB
-const WAITER_SLOTS: usize = 64;
+const WAKE_CHUNK: usize = 32;
 
-struct WaitInner {
-    slots: [Option<Waker>; WAITER_SLOTS],
-    evict: usize,
-    len: usize,
-}
-
-/// Fixed-capacity wait set that does not allocate when registering or waking.
-struct WaitSet(spin::Mutex<WaitInner>);
+/// Dynamically sized wait set with explicit unregister and allocation-free
+/// wake. Wakers are popped into a small inline buffer and woken outside the
+/// IRQ-safe lock, mirroring axpoll::PollSet.
+struct WaitSet(SpinNoIrq<VecDeque<Waker>>);
 
 impl WaitSet {
     fn new() -> Self {
-        Self(spin::Mutex::new(WaitInner {
-            slots: [const { None }; WAITER_SLOTS],
-            evict: 0,
-            len: 0,
-        }))
+        Self(SpinNoIrq::new(VecDeque::new()))
     }
 
     fn register(&self, waker: &Waker) {
-        let displaced = {
-            let mut inner = self.0.lock();
-            let idx = if inner.len < WAITER_SLOTS {
-                inner
-                    .slots
-                    .iter()
-                    .position(Option::is_none)
-                    .expect("free waiter slot")
-            } else {
-                let idx = inner.evict;
-                inner.evict = (idx + 1) % WAITER_SLOTS;
-                idx
-            };
-            let old = inner.slots[idx].replace(waker.clone());
-            if old.is_none() {
-                inner.len += 1;
-            }
-            old
-        };
-        if let Some(old) = displaced
-            && !old.will_wake(waker)
-        {
-            old.wake();
+        let mut inner = self.0.lock();
+        if !inner.iter().any(|existing| existing.will_wake(waker)) {
+            inner.push_back(waker.clone());
         }
     }
 
-    fn wake(&self) -> usize {
-        // Snapshot the current waiters before waking them. Waking can run a
-        // waiter immediately (preemption), and that waiter may register again
-        // in this set; it must not be picked up by the same wake call. Swap in
-        // a fresh fixed-size table without heap allocation in the critical
-        // section so allocation failure cannot panic in wake/drop paths.
-        let mut woken = 0;
-        let old = {
+    fn unregister(&self, waker: &Waker) {
+        let removed = {
             let mut inner = self.0.lock();
-            if inner.len == 0 {
-                return 0;
-            }
-            mem::replace(
-                &mut *inner,
-                WaitInner {
-                    slots: [const { None }; WAITER_SLOTS],
-                    evict: 0,
-                    len: 0,
-                },
-            )
+            let Some(index) = inner.iter().position(|existing| existing.will_wake(waker)) else {
+                return;
+            };
+            inner.remove(index)
         };
-        for waker in old.slots.into_iter().flatten() {
-            woken += 1;
-            waker.wake();
+        drop(removed);
+    }
+
+    fn wake(&self) -> usize {
+        let target = { self.0.lock().len() };
+        let mut woken = 0usize;
+        while woken < target {
+            let mut chunk = MaybeUninit::<[MaybeUninit<Waker>; WAKE_CHUNK]>::uninit();
+            let slots = chunk.as_mut_ptr() as *mut MaybeUninit<Waker>;
+            let count = {
+                let mut inner = self.0.lock();
+                let count = (target - woken).min(WAKE_CHUNK).min(inner.len());
+                for i in 0..count {
+                    let waker = inner.pop_front().expect("wait queue length checked");
+                    unsafe { slots.add(i).write(MaybeUninit::new(waker)) };
+                }
+                count
+            };
+            if count == 0 {
+                break;
+            }
+            for i in 0..count {
+                unsafe { (*slots.add(i)).assume_init_read() }.wake();
+            }
+            woken += count;
         }
         woken
     }
@@ -425,5 +407,15 @@ impl Pollable for Pipe {
             self.shared.poll_tx.register(context.waker());
         }
         self.shared.poll_close.register(context.waker());
+    }
+
+    fn unregister(&self, waker: &Waker, events: IoEvents) {
+        if events.contains(IoEvents::IN) {
+            self.shared.poll_rx.unregister(waker);
+        }
+        if events.contains(IoEvents::OUT) {
+            self.shared.poll_tx.unregister(waker);
+        }
+        self.shared.poll_close.unregister(waker);
     }
 }

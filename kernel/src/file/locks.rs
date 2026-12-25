@@ -8,7 +8,7 @@ use core::{
 
 use axerrno::{AxError, AxResult, LinuxError};
 use axfs::FileFlags;
-use axpoll::PollSet;
+use axpoll::{PollSet, PollSetGuard};
 use axtask::future::{block_on, interruptible};
 use kspin::SpinNoPreempt;
 use linux_raw_sys::general::{
@@ -73,16 +73,13 @@ struct WaitingLock {
 struct LockTable {
     locks: Vec<RecordLock>,
     waiting: Vec<WaitingLock>,
-    // PollSet uses a plain spin mutex. Both wake and register must run under
-    // the table's preemption guard or a waiter can spin on a preempted waker.
-    changed: PollSet,
 }
 
 static RECORD_LOCKS: SpinNoPreempt<LockTable> = SpinNoPreempt::new(LockTable {
     locks: Vec::new(),
     waiting: Vec::new(),
-    changed: PollSet::new(),
 });
+static RECORD_CHANGED: PollSet = PollSet::new();
 
 fn lock_range(file: &dyn FileLike, lock: &flock64) -> AxResult<(u64, u64)> {
     let base = match lock.l_whence {
@@ -195,7 +192,7 @@ fn release_locks(owner: Owner, key: Option<LockKey>) {
         .locks
         .retain(|l| l.owner != owner || key.is_some_and(|key| key != l.key));
     if table.locks.len() != before {
-        table.changed.wake();
+        RECORD_CHANGED.wake();
     }
 }
 
@@ -279,7 +276,7 @@ pub fn fcntl_record_lock(
         return Ok(());
     }
 
-    let try_lock = |waker: Option<&Waker>| {
+    let try_lock = |waker: Option<(&Waker, &mut PollSetGuard<'_>)>| {
         let mut table = RECORD_LOCKS.lock();
         if kind == F_UNLCK as i16 || !table.locks.iter().any(|l| request.conflicts(l)) {
             if ofd && kind != F_UNLCK as i16 {
@@ -288,14 +285,14 @@ pub fn fcntl_record_lock(
             update_owned_locks(&mut table, request);
             // An unlock or a downgrade may let other owners proceed.
             if kind != F_WRLCK as i16 {
-                table.changed.wake();
+                RECORD_CHANGED.wake();
             }
             return Poll::Ready(Ok(()));
         }
         if matches!(command, F_SETLK | F_OFD_SETLK) {
             return Poll::Ready(Err(AxError::WouldBlock));
         }
-        let Some(waker) = waker else {
+        let Some((waker, guard)) = waker else {
             return Poll::Pending;
         };
         // Only POSIX locks have process owners for deadlock detection.
@@ -321,13 +318,17 @@ pub fn fcntl_record_lock(
             table.waiting.push(WaitingLock { pid, blockers });
         }
         // Register while holding the same lock that protects the conflict.
-        table.changed.register(waker);
+        RECORD_CHANGED.register(waker);
+        guard.arm(waker);
         Poll::Pending
     };
     if let Poll::Ready(result) = try_lock(None) {
         return result;
     }
-    let result = block_on(interruptible(poll_fn(|cx| try_lock(Some(cx.waker())))));
+    let mut guard = PollSetGuard::new(&RECORD_CHANGED);
+    let result = block_on(interruptible(poll_fn(|cx| {
+        try_lock(Some((cx.waker(), &mut guard)))
+    })));
     if !ofd {
         remove_waiter(&mut RECORD_LOCKS.lock(), pid);
     }

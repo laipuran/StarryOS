@@ -2511,6 +2511,10 @@ impl Pollable for File {
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
         self.inner.location().register(context, events)
     }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        self.inner.location().unregister(waker, events)
+    }
 }
 
 #[cfg(feature = "times")]

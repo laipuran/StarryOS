@@ -200,7 +200,7 @@ impl Checksum {
 }
 
 /// A description of checksum behavior for every supported protocol.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub struct ChecksumCapabilities {

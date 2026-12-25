@@ -2,20 +2,20 @@ use alloc::{string::String, vec};
 use core::task::Waker;
 
 use axdriver::prelude::*;
-use axtask::future::register_irq_waker;
+use axtask::future::{register_irq_waker, unregister_irq_waker};
 use hashbrown::HashMap;
 use smoltcp::{
     storage::{PacketBuffer, PacketMetadata},
     time::{Duration, Instant},
     wire::{
         ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol,
-        EthernetRepr, IpAddress, Ipv4Cidr,
+        EthernetRepr, IpAddress, Ipv4Cidr, Ipv4Packet,
     },
 };
 
 use crate::{
     consts::{ETHERNET_MAX_PENDING_PACKETS, STANDARD_MTU},
-    device::Device,
+    device::{Device, Frame},
 };
 
 const EMPTY_MAC: EthernetAddress = EthernetAddress([0; 6]);
@@ -100,16 +100,11 @@ impl EthernetDevice {
         }
     }
 
-    fn handle_frame(
-        &mut self,
-        frame: &[u8],
-        buffer: &mut PacketBuffer<()>,
-        timestamp: Instant,
-    ) -> bool {
+    fn handle_frame(&mut self, frame: &[u8], timestamp: Instant) -> Option<Frame> {
         let frame = EthernetFrame::new_unchecked(frame);
         let Ok(repr) = EthernetRepr::parse(&frame) else {
             warn!("Dropping malformed Ethernet frame");
-            return false;
+            return None;
         };
 
         if !repr.dst_addr.is_broadcast()
@@ -117,22 +112,27 @@ impl EthernetDevice {
             && repr.dst_addr != EMPTY_MAC
             && repr.dst_addr != self.hardware_address()
         {
-            return false;
+            return None;
         }
 
         match repr.ethertype {
             EthernetProtocol::Ipv4 => {
-                let Ok(dst) = buffer.enqueue(frame.payload().len(), ()) else {
-                    return false;
+                let payload = frame.payload();
+                let Ok(packet) = Ipv4Packet::new_checked(payload) else {
+                    return None;
                 };
-                dst.copy_from_slice(frame.payload());
-                return true;
+                // Loopback-addressed traffic is only valid from the internal
+                // loopback path, where checksums are intentionally elided.
+                if packet.src_addr().is_loopback() || packet.dst_addr().is_loopback() {
+                    return None;
+                }
+                return Some(Frame::new(payload.to_vec()));
             }
             EthernetProtocol::Arp => self.process_arp(frame.payload(), timestamp),
             _ => {}
         }
 
-        false
+        None
     }
 
     fn request_arp(&mut self, target_ip: IpAddress) {
@@ -262,7 +262,7 @@ impl Device for EthernetDevice {
         &self.name
     }
 
-    fn recv(&mut self, buffer: &mut PacketBuffer<()>, timestamp: Instant) -> bool {
+    fn recv_packet(&mut self, timestamp: Instant) -> Option<Frame> {
         loop {
             let rx_buf = match self.inner.receive() {
                 Ok(buf) => buf,
@@ -270,7 +270,7 @@ impl Device for EthernetDevice {
                     if !matches!(err, DevError::Again) {
                         warn!("receive failed: {:?}", err);
                     }
-                    return false;
+                    return None;
                 }
             };
             trace!(
@@ -279,10 +279,10 @@ impl Device for EthernetDevice {
                 rx_buf.packet()
             );
 
-            let result = self.handle_frame(rx_buf.packet(), buffer, timestamp);
+            let result = self.handle_frame(rx_buf.packet(), timestamp);
             self.inner.recycle_rx_buffer(rx_buf).unwrap();
-            if result {
-                return true;
+            if result.is_some() {
+                return result;
             }
         }
     }
@@ -353,6 +353,12 @@ impl Device for EthernetDevice {
     fn register_waker(&self, waker: &Waker) {
         if let Some(irq) = self.inner.irq_num() {
             register_irq_waker(irq, waker);
+        }
+    }
+
+    fn unregister_waker(&self, waker: &Waker) {
+        if let Some(irq) = self.inner.irq_num() {
+            unregister_irq_waker(irq, waker);
         }
     }
 }

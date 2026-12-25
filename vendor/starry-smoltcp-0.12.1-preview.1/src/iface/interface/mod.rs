@@ -146,6 +146,8 @@ pub struct InterfaceInner {
     routes: Routes,
     #[cfg(feature = "multicast")]
     multicast: multicast::State,
+    /// Set when a loopback UDP receive queue is close to full.
+    pub(crate) loopback_udp_blocked: bool,
 }
 
 /// Configuration structure used for creating a network interface.
@@ -253,6 +255,7 @@ impl Interface {
                 neighbor_cache: NeighborCache::new(),
                 #[cfg(feature = "multicast")]
                 multicast: multicast::State::new(),
+                loopback_udp_blocked: false,
                 #[cfg(feature = "medium-ieee802154")]
                 sequence_no,
                 #[cfg(feature = "medium-ieee802154")]
@@ -273,6 +276,11 @@ impl Interface {
     /// The context is needed for some socket methods.
     pub fn context(&mut self) -> &mut InterfaceInner {
         &mut self.inner
+    }
+
+    /// Take and clear the loopback UDP receive backpressure flag.
+    pub fn take_loopback_udp_blocked(&mut self) -> bool {
+        core::mem::take(&mut self.inner.loopback_udp_blocked)
     }
 
     /// Get the HardwareAddress address of the interface.
@@ -660,13 +668,14 @@ impl Interface {
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
     ) -> PollResult {
-        let _caps = device.capabilities();
+        let caps = device.capabilities();
 
         enum EgressError {
             Exhausted,
             Dispatch,
         }
 
+        let max_burst = caps.max_burst_size.unwrap_or(64).max(1);
         let mut result = PollResult::None;
         for item in sockets.items_mut() {
             if !item
@@ -677,97 +686,112 @@ impl Interface {
             }
 
             let mut neighbor_addr = None;
-            let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
-                neighbor_addr = Some(response.ip_repr().dst_addr());
-                let t = device.transmit(inner.now).ok_or_else(|| {
-                    net_debug!("failed to transmit IP: device exhausted");
-                    EgressError::Exhausted
-                })?;
+            let mut budget = max_burst;
+            loop {
+                let mut emitted = false;
+                let outcome: Result<(), EgressError> = {
+                    let mut respond =
+                        |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
+                            neighbor_addr = Some(response.ip_repr().dst_addr());
+                            let t = device.transmit(inner.now).ok_or_else(|| {
+                                net_debug!("failed to transmit IP: device exhausted");
+                                EgressError::Exhausted
+                            })?;
 
-                inner
-                    .dispatch_ip(t, meta, response, &mut self.fragmenter)
-                    .map_err(|_| EgressError::Dispatch)?;
+                            inner
+                                .dispatch_ip(t, meta, response, &mut self.fragmenter)
+                                .map_err(|_| EgressError::Dispatch)?;
 
+                            emitted = true;
+                            Ok(())
+                        };
+
+                    match &mut item.socket {
+                        #[cfg(feature = "socket-raw")]
+                        Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
+                            respond(
+                                inner,
+                                PacketMeta::default(),
+                                Packet::new(ip, IpPayload::Raw(raw)),
+                            )
+                        }),
+                        #[cfg(feature = "socket-icmp")]
+                        Socket::Icmp(socket) => {
+                            socket.dispatch(&mut self.inner, |inner, response| match response {
+                                #[cfg(feature = "proto-ipv4")]
+                                (IpRepr::Ipv4(ipv4_repr), IcmpRepr::Ipv4(icmpv4_repr)) => respond(
+                                    inner,
+                                    PacketMeta::default(),
+                                    Packet::new_ipv4(ipv4_repr, IpPayload::Icmpv4(icmpv4_repr)),
+                                ),
+                                #[cfg(feature = "proto-ipv6")]
+                                (IpRepr::Ipv6(ipv6_repr), IcmpRepr::Ipv6(icmpv6_repr)) => respond(
+                                    inner,
+                                    PacketMeta::default(),
+                                    Packet::new_ipv6(ipv6_repr, IpPayload::Icmpv6(icmpv6_repr)),
+                                ),
+                                #[allow(unreachable_patterns)]
+                                _ => unreachable!(),
+                            })
+                        }
+                        #[cfg(feature = "socket-udp")]
+                        Socket::Udp(socket) => {
+                            socket.dispatch(&mut self.inner, |inner, meta, (ip, udp, payload)| {
+                                respond(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)))
+                            })
+                        }
+                        #[cfg(feature = "socket-tcp")]
+                        Socket::Tcp(socket) => {
+                            socket.dispatch(&mut self.inner, |inner, (ip, tcp)| {
+                                respond(
+                                    inner,
+                                    PacketMeta::default(),
+                                    Packet::new(ip, IpPayload::Tcp(tcp)),
+                                )
+                            })
+                        }
+                        #[cfg(feature = "socket-dhcpv4")]
+                        Socket::Dhcpv4(socket) => {
+                            socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {
+                                respond(
+                                    inner,
+                                    PacketMeta::default(),
+                                    Packet::new_ipv4(ip, IpPayload::Dhcpv4(udp, dhcp)),
+                                )
+                            })
+                        }
+                        #[cfg(feature = "socket-dns")]
+                        Socket::Dns(socket) => {
+                            socket.dispatch(&mut self.inner, |inner, (ip, udp, dns)| {
+                                respond(
+                                    inner,
+                                    PacketMeta::default(),
+                                    Packet::new(ip, IpPayload::Udp(udp, dns)),
+                                )
+                            })
+                        }
+                    }
+                };
+
+                match outcome {
+                    Err(EgressError::Exhausted) => return result,
+                    Err(EgressError::Dispatch) => {
+                        item.meta.neighbor_missing(
+                            self.inner.now,
+                            neighbor_addr.expect("non-IP response packet"),
+                        );
+                        break;
+                    }
+                    Ok(()) => {}
+                }
+                if !emitted {
+                    break;
+                }
                 result = PollResult::SocketStateChanged;
-
-                Ok(())
-            };
-
-            let result = match &mut item.socket {
-                #[cfg(feature = "socket-raw")]
-                Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
-                    respond(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Raw(raw)),
-                    )
-                }),
-                #[cfg(feature = "socket-icmp")]
-                Socket::Icmp(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, response| match response {
-                        #[cfg(feature = "proto-ipv4")]
-                        (IpRepr::Ipv4(ipv4_repr), IcmpRepr::Ipv4(icmpv4_repr)) => respond(
-                            inner,
-                            PacketMeta::default(),
-                            Packet::new_ipv4(ipv4_repr, IpPayload::Icmpv4(icmpv4_repr)),
-                        ),
-                        #[cfg(feature = "proto-ipv6")]
-                        (IpRepr::Ipv6(ipv6_repr), IcmpRepr::Ipv6(icmpv6_repr)) => respond(
-                            inner,
-                            PacketMeta::default(),
-                            Packet::new_ipv6(ipv6_repr, IpPayload::Icmpv6(icmpv6_repr)),
-                        ),
-                        #[allow(unreachable_patterns)]
-                        _ => unreachable!(),
-                    })
+                budget -= 1;
+                if budget == 0 {
+                    break;
                 }
-                #[cfg(feature = "socket-udp")]
-                Socket::Udp(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, meta, (ip, udp, payload)| {
-                        respond(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)))
-                    })
-                }
-                #[cfg(feature = "socket-tcp")]
-                Socket::Tcp(socket) => socket.dispatch(&mut self.inner, |inner, (ip, tcp)| {
-                    respond(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Tcp(tcp)),
-                    )
-                }),
-                #[cfg(feature = "socket-dhcpv4")]
-                Socket::Dhcpv4(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {
-                        respond(
-                            inner,
-                            PacketMeta::default(),
-                            Packet::new_ipv4(ip, IpPayload::Dhcpv4(udp, dhcp)),
-                        )
-                    })
-                }
-                #[cfg(feature = "socket-dns")]
-                Socket::Dns(socket) => socket.dispatch(&mut self.inner, |inner, (ip, udp, dns)| {
-                    respond(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Udp(udp, dns)),
-                    )
-                }),
-            };
-
-            match result {
-                Err(EgressError::Exhausted) => break, // Device buffer full.
-                Err(EgressError::Dispatch) => {
-                    // `NeighborCache` already takes care of rate limiting the neighbor discovery
-                    // requests from the socket. However, without an additional rate limiting
-                    // mechanism, we would spin on every socket that has yet to discover its
-                    // neighbor.
-                    item.meta.neighbor_missing(
-                        self.inner.now,
-                        neighbor_addr.expect("non-IP response packet"),
-                    );
-                }
-                Ok(()) => {}
             }
         }
         result
@@ -794,6 +818,17 @@ impl InterfaceInner {
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn ip_mtu(&self) -> usize {
         self.caps.ip_mtu()
+    }
+
+    /// Effective IP MTU for a destination. Local loopback packets are not
+    /// constrained by the external link MTU.
+    #[allow(unused)]
+    pub(crate) fn ip_mtu_for(&self, dst: &IpAddress) -> usize {
+        if dst.is_loopback() {
+            u16::MAX as usize
+        } else {
+            self.caps.ip_mtu()
+        }
     }
 
     #[allow(unused)] // unused depending on which sockets are enabled, and in tests
@@ -1181,7 +1216,15 @@ impl InterfaceInner {
 
         // Dispatch IP/Ethernet:
 
-        let caps = self.caps.clone();
+        let mut caps = self.caps.clone();
+        if ip_repr.src_addr().is_loopback() && ip_repr.dst_addr().is_loopback() {
+            // Loopback does not cross a physical link; skip software checksum
+            // computation on both ends. Keep this predicate identical to the
+            // RX checksum selection in process_ipv4/process_ipv6.
+            caps.checksum = ChecksumCapabilities::ignored();
+            caps.max_transmission_unit = u16::MAX as usize;
+        }
+        let ip_mtu = self.ip_mtu_for(&ip_repr.dst_addr());
 
         #[cfg(feature = "proto-ipv4-fragmentation")]
         let ipv4_id = self.next_ipv4_frag_ident();
@@ -1228,7 +1271,7 @@ impl InterfaceInner {
 
         // Emit function for the IP header and payload.
         let emit_ip = |repr: &IpRepr, tx_buffer: &mut [u8]| {
-            repr.emit(&mut *tx_buffer, &self.caps.checksum);
+            repr.emit(&mut *tx_buffer, &caps.checksum);
 
             let payload = &mut tx_buffer[repr.header_len()..];
             packet.emit_payload(repr, payload, &caps)
@@ -1240,7 +1283,7 @@ impl InterfaceInner {
             #[cfg(feature = "proto-ipv4")]
             IpRepr::Ipv4(repr) => {
                 // If we have an IPv4 packet, then we need to check if we need to fragment it.
-                if total_ip_len > self.caps.ip_mtu() {
+                if total_ip_len > ip_mtu {
                     #[cfg(feature = "proto-ipv4-fragmentation")]
                     {
                         net_debug!("start fragmentation");
@@ -1249,7 +1292,7 @@ impl InterfaceInner {
                         let tx_len = self.caps.max_transmission_unit;
 
                         let ip_header_len = repr.buffer_len();
-                        let first_frag_ip_len = self.caps.ip_mtu();
+                        let first_frag_ip_len = ip_mtu;
 
                         if frag.buffer.len() < total_ip_len {
                             net_debug!(
@@ -1338,7 +1381,7 @@ impl InterfaceInner {
             #[cfg(feature = "proto-ipv6")]
             IpRepr::Ipv6(_) => {
                 // Check if we need to fragment it.
-                if total_ip_len > self.caps.ip_mtu() {
+                if total_ip_len > ip_mtu {
                     net_debug!("IPv6 fragmentation support is unimplemented. Dropping.");
                     Ok(())
                 } else {

@@ -74,7 +74,8 @@ impl<'a> SocketSetWrapper<'a> {
     }
 
     pub fn remove(&self, handle: SocketHandle) {
-        self.inner.lock().remove(handle);
+        let socket = self.inner.lock().remove(handle);
+        crate::pool::recycle_socket(socket);
         debug!("socket {}: destroyed", handle);
     }
 }

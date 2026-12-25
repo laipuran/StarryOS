@@ -6,11 +6,13 @@
  * $a2 always holds the number of bytes not yet successfully copied from the
  * current copy position. 16-byte aligned ranges use an LSX 512-byte block
  * loop that temporarily saves vr0-vr3 on the stack and restores them on every
- * return path, including fault fixups. Remaining bytes use the 8-byte aligned
- * ld.d/st.d path (or byte loop when pointers are not 8-byte aligned); aligned
- * wide accesses cannot cross a page boundary. Each pair's fault fixup
- * subtracts its already-committed prefix before returning, preserving the
- * copied prefix and remaining count.
+ * return path, including fault fixups. 8-byte aligned ranges use an unrolled
+ * scalar word loop. Ranges with differing destination/source alignment copy
+ * a short prefix to 8-byte align dst, then use aligned shifts to assemble each
+ * destination word before falling back to the byte tail. Aligned wide accesses
+ * cannot cross a page boundary. Each load/store pair's fault fixup subtracts
+ * its already-committed prefix before returning, preserving the copied prefix
+ * and remaining count.
  */
 user_copy:
 	beqz	$a2, .Lreturn
@@ -163,12 +165,12 @@ user_copy:
 	vld	$vr2, $sp, 32
 	vld	$vr3, $sp, 48
 	addi.d	$sp, $sp, 64
-	b	.Lword64_check
+	b	.Lscalar_entry
 
 .Lscalar_entry:
 	or	$t8, $a0, $a1
 	andi	$t8, $t8, 7
-	bnez	$t8, .Lbyte_copy
+	bnez	$t8, .Lunaligned_entry
 
 	li.d	$t8, 256
 	bltu	$a2, $t8, .Lword64_check
@@ -363,6 +365,66 @@ user_copy:
 	addi.d	$a2, $a2, -8
 	bgeu	$a2, $t8, .Lword8
 
+	b	.Lbyte_copy
+
+/*
+ * Destination and source have different 8-byte alignment. Copy up to 7 prefix
+ * bytes until dst is word aligned, then assemble aligned destination words
+ * from two aligned source loads so every memory access stays naturally
+ * aligned. a2 is decremented only after a whole word commits, so fixups for
+ * the shift loop return the remaining count with the current word included.
+ */
+.Lunaligned_entry:
+	li.d	$t8, 16
+	bltu	$a2, $t8, .Lbyte_copy
+
+	andi	$t8, $a0, 7
+	beqz	$t8, .Lunalign_dst_done
+	sub.d	$t8, $zero, $t8
+	andi	$t8, $t8, 7
+.Lunalign_dst_loop:
+.Lald_ld:
+	ld.b	$t0, $a1, 0
+.Lald_st:
+	st.b	$t0, $a0, 0
+	addi.d	$a0, $a0, 1
+	addi.d	$a1, $a1, 1
+	addi.d	$a2, $a2, -1
+	addi.d	$t8, $t8, -1
+	bnez	$t8, .Lunalign_dst_loop
+
+.Lunalign_dst_done:
+	or	$t8, $a0, $a1
+	andi	$t8, $t8, 7
+	beqz	$t8, .Lscalar_entry
+
+	andi	$a3, $a1, 7
+	add.d	$t0, $a0, $a2
+	srli.d	$t1, $t0, 3
+	slli.d	$t1, $t1, 3
+	srli.d	$a4, $a1, 3
+	slli.d	$a4, $a4, 3
+	slli.d	$t3, $a3, 3
+	li.d	$t4, 64
+	sub.d	$t4, $t4, $t3
+.Lsh_first_load:
+	ld.d	$t5, $a4, 0
+.Lshift_loop:
+	srl.d	$t7, $t5, $t3
+.Lsh_next_load:
+	ld.d	$t6, $a4, 8
+	sll.d	$t5, $t6, $t4
+	or	$t7, $t7, $t5
+.Lsh_store:
+	st.d	$t7, $a0, 0
+	addi.d	$a0, $a0, 8
+	addi.d	$a4, $a4, 8
+	addi.d	$a2, $a2, -8
+	move	$t5, $t6
+	bltu	$a0, $t1, .Lshift_loop
+
+	add.d	$a1, $a4, $a3
+
 .Lbyte_copy:
 	beqz	$a2, .Lreturn
 .Lbyte_loop:
@@ -540,42 +602,42 @@ user_copy:
 	_asm_extable .Lld_31, .Lfix_31
 	_asm_extable .Lst_31, .Lfix_31
 .Lfix_32:
-	addi.d	$a2, $a2, -256
+	addi.d	$a2, $a2, -0
 	b	.Lreturn
 	_asm_extable .Lld_32, .Lfix_32
 	_asm_extable .Lst_32, .Lfix_32
 .Lfix_33:
-	addi.d	$a2, $a2, -264
+	addi.d	$a2, $a2, -8
 	b	.Lreturn
 	_asm_extable .Lld_33, .Lfix_33
 	_asm_extable .Lst_33, .Lfix_33
 .Lfix_34:
-	addi.d	$a2, $a2, -272
+	addi.d	$a2, $a2, -16
 	b	.Lreturn
 	_asm_extable .Lld_34, .Lfix_34
 	_asm_extable .Lst_34, .Lfix_34
 .Lfix_35:
-	addi.d	$a2, $a2, -280
+	addi.d	$a2, $a2, -24
 	b	.Lreturn
 	_asm_extable .Lld_35, .Lfix_35
 	_asm_extable .Lst_35, .Lfix_35
 .Lfix_36:
-	addi.d	$a2, $a2, -288
+	addi.d	$a2, $a2, -32
 	b	.Lreturn
 	_asm_extable .Lld_36, .Lfix_36
 	_asm_extable .Lst_36, .Lfix_36
 .Lfix_37:
-	addi.d	$a2, $a2, -296
+	addi.d	$a2, $a2, -40
 	b	.Lreturn
 	_asm_extable .Lld_37, .Lfix_37
 	_asm_extable .Lst_37, .Lfix_37
 .Lfix_38:
-	addi.d	$a2, $a2, -304
+	addi.d	$a2, $a2, -48
 	b	.Lreturn
 	_asm_extable .Lld_38, .Lfix_38
 	_asm_extable .Lst_38, .Lfix_38
 .Lfix_39:
-	addi.d	$a2, $a2, -312
+	addi.d	$a2, $a2, -56
 	b	.Lreturn
 	_asm_extable .Lld_39, .Lfix_39
 	_asm_extable .Lst_39, .Lfix_39
@@ -583,6 +645,11 @@ user_copy:
 	_asm_extable .Lst_tail, .Lreturn
 	_asm_extable .Lld_byte, .Lreturn
 	_asm_extable .Lst_byte, .Lreturn
+	_asm_extable .Lald_ld, .Lreturn
+	_asm_extable .Lald_st, .Lreturn
+	_asm_extable .Lsh_first_load, .Lreturn
+	_asm_extable .Lsh_next_load, .Lreturn
+	_asm_extable .Lsh_store, .Lreturn
 
 /* LSX path fixups: restore saved vr0-vr3 and return remaining count. */
 .Lvfix_0:

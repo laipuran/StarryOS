@@ -159,6 +159,36 @@ impl<'a> Socket<'a> {
             tx_waker: WakerRegistration::new(),
         }
     }
+    /// Resize the receive payload ring, preserving queued datagrams.
+    /// Allocation happens before the old queue is replaced; on failure the
+    /// existing receive queue is left untouched.
+    pub fn set_recv_buffer_size(&mut self, size: usize) -> Result<(), ()> {
+        if self.rx_buffer.payload_capacity() == size {
+            return Ok(());
+        }
+        let buffer = self
+            .rx_buffer
+            .try_clone_with_payload_capacity(size)
+            .map_err(|_| ())?;
+        self.rx_buffer = buffer;
+        Ok(())
+    }
+
+    /// Resize the transmit payload ring, preserving queued datagrams.
+    /// Allocation happens before the old queue is replaced; on failure the
+    /// existing transmit queue is left untouched.
+    pub fn set_send_buffer_size(&mut self, size: usize) -> Result<(), ()> {
+        if self.tx_buffer.payload_capacity() == size {
+            return Ok(());
+        }
+        let buffer = self
+            .tx_buffer
+            .try_clone_with_payload_capacity(size)
+            .map_err(|_| ())?;
+        self.tx_buffer = buffer;
+        Ok(())
+    }
+
     /// Join a multicast group on the supplied device identifier.
     #[cfg(all(feature = "multicast", feature = "packetmeta-id"))]
     pub fn join_multicast_group(
@@ -1171,6 +1201,67 @@ mod test {
         };
         socket.process(cx, PacketMeta::default(), &REMOTE_IP_REPR, &repr, &[]);
         assert_eq!(socket.recv(), Ok((&[][..], remote_metadata_with_local())));
+    }
+
+    #[test]
+    fn test_resize_preserves_queued_datagrams() {
+        let mut socket = socket(buffer(2), buffer(2));
+        assert_eq!(socket.bind(LOCAL_PORT), Ok(()));
+        socket
+            .tx_buffer
+            .enqueue(3, REMOTE_END.into())
+            .unwrap()
+            .copy_from_slice(b"abc");
+        socket
+            .tx_buffer
+            .enqueue(4, REMOTE_END.into())
+            .unwrap()
+            .copy_from_slice(b"defg");
+        assert_eq!(socket.set_send_buffer_size(64), Ok(()));
+        assert_eq!(socket.payload_send_capacity(), 64);
+        let (meta, payload) = socket.tx_buffer.dequeue().unwrap();
+        assert_eq!(meta.endpoint, REMOTE_END);
+        assert_eq!(payload, b"abc");
+        let (_, payload) = socket.tx_buffer.dequeue().unwrap();
+        assert_eq!(payload, b"defg");
+
+        socket
+            .rx_buffer
+            .enqueue(5, LOCAL_END.into())
+            .unwrap()
+            .copy_from_slice(b"hello");
+        assert_eq!(socket.set_recv_buffer_size(128), Ok(()));
+        assert_eq!(socket.payload_recv_capacity(), 128);
+        let (meta, payload) = socket.rx_buffer.dequeue().unwrap();
+        assert_eq!(meta.endpoint, LOCAL_END);
+        assert_eq!(payload, b"hello");
+    }
+
+    #[test]
+    fn test_resize_failure_preserves_queued_datagrams() {
+        let mut socket = socket(buffer(2), buffer(2));
+        assert_eq!(socket.bind(LOCAL_PORT), Ok(()));
+        socket
+            .rx_buffer
+            .enqueue(10, LOCAL_END.into())
+            .unwrap()
+            .copy_from_slice(b"0123456789");
+        let old_rx_capacity = socket.payload_recv_capacity();
+        assert_eq!(socket.set_recv_buffer_size(9), Err(()));
+        assert_eq!(socket.payload_recv_capacity(), old_rx_capacity);
+        let (_, payload) = socket.rx_buffer.dequeue().unwrap();
+        assert_eq!(payload, b"0123456789");
+
+        socket
+            .tx_buffer
+            .enqueue(10, REMOTE_END.into())
+            .unwrap()
+            .copy_from_slice(b"abcdefghij");
+        let old_tx_capacity = socket.payload_send_capacity();
+        assert_eq!(socket.set_send_buffer_size(9), Err(()));
+        assert_eq!(socket.payload_send_capacity(), old_tx_capacity);
+        let (_, payload) = socket.tx_buffer.dequeue().unwrap();
+        assert_eq!(payload, b"abcdefghij");
     }
 
     #[test]

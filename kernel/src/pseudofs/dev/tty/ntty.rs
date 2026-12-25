@@ -1,12 +1,12 @@
 use alloc::{boxed::Box, sync::Arc};
 
 use axsync::Mutex;
-use axtask::future::register_irq_waker;
+use axtask::future::{register_irq_waker, unregister_irq_waker};
 use lazy_static::lazy_static;
 
 use super::{
     Tty,
-    terminal::ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite},
+    terminal::ldisc::{self, ProcessMode, TtyConfig, TtyRead, TtyWrite},
 };
 
 pub type NTtyDriver = Tty<Console, Console>;
@@ -40,7 +40,10 @@ fn new_n_tty() -> Arc<NTtyDriver> {
             reader: Console,
             writer: Console,
             process_mode: if let Some(irq) = axhal::console::irq_num() {
-                ProcessMode::External(Box::new(move |waker| register_irq_waker(irq, &waker)) as _)
+                ProcessMode::External(ldisc::ExternalPoller {
+                    register: Box::new(move |waker| register_irq_waker(irq, waker)),
+                    unregister: Box::new(move |waker| unregister_irq_waker(irq, waker)),
+                })
             } else {
                 ProcessMode::Manual
             },

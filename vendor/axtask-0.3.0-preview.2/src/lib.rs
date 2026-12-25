@@ -58,3 +58,9 @@ cfg_if::cfg_if! {
         pub use self::api_s::{sleep, sleep_until, yield_now};
     }
 }
+
+/// Defer kernel preemption until the returned guard is dropped.
+#[cfg(feature = "multitask")]
+pub fn no_preempt() -> impl Drop {
+    kernel_guard::NoPreempt::new()
+}

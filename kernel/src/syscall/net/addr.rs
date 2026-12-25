@@ -13,7 +13,7 @@ use axnet::vsock::VsockAddr;
 use axnet::{SocketAddrEx, unix::UnixSocketAddr};
 use linux_raw_sys::net::*;
 
-use crate::mm::{UserConstPtr, UserPtr};
+use crate::mm::{UserConstPtr, UserPtr, copy_from_user, copy_to_user, read_user_value};
 
 /// Trait to extend [`SocketAddr`] and its variants with methods for reading
 /// from and writing to user space.
@@ -35,7 +35,9 @@ fn read_family(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> AxResult<u16
     if size_of::<__kernel_sa_family_t>() > addrlen as usize {
         return Err(AxError::InvalidInput);
     }
-    let family = *addr.cast::<__kernel_sa_family_t>().get_as_ref()?;
+    let family = read_user_value(
+        addr.cast::<__kernel_sa_family_t>().address().as_usize() as *const __kernel_sa_family_t
+    )?;
     Ok(family)
 }
 unsafe fn cast_to_slice<T>(value: &T) -> &[u8] {
@@ -46,9 +48,8 @@ fn fill_addr(addr: UserPtr<sockaddr>, addrlen: &mut socklen_t, data: &[u8]) -> A
         return Err(AxError::InvalidInput);
     }
     let len = (*addrlen as usize).min(data.len());
-    addr.cast::<u8>()
-        .get_as_mut_slice(len)?
-        .copy_from_slice(&data[..len]);
+    copy_to_user(addr.address().as_usize() as *mut u8, &data[..len])
+        .map_err(|_| AxError::BadAddress)?;
     *addrlen = data.len() as _;
     Ok(())
 }
@@ -93,8 +94,10 @@ pub(super) fn read_ipv4_bind(
         return Err(AxError::InvalidInput);
     }
     // Linux copies the entire supplied address, including trailing padding.
-    let bytes = addr.cast::<u8>().get_as_slice(len)?;
-    // SAFETY: the checked slice covers sockaddr_in, whose fields accept all bit patterns.
+    let mut bytes = [core::mem::MaybeUninit::<u8>::uninit(); 128];
+    copy_from_user(addr.address().as_usize() as *const u8, &mut bytes[..len])
+        .map_err(|_| AxError::BadAddress)?;
+    // SAFETY: the copied buffer covers sockaddr_in, whose fields accept all bit patterns.
     let addr_in = unsafe { bytes.as_ptr().cast::<sockaddr_in>().read_unaligned() };
     let v4 = decode_ipv4(&addr_in);
     match addr_in.sin_family as u32 {
@@ -111,12 +114,13 @@ impl SocketAddrExt for SocketAddrV4 {
         if addrlen != size_of::<sockaddr_in>() as socklen_t {
             return Err(AxError::InvalidInput);
         }
-        let addr_in = addr.cast::<sockaddr_in>().get_as_ref()?;
+        let addr_in =
+            read_user_value(addr.cast::<sockaddr_in>().address().as_usize() as *const sockaddr_in)?;
         if addr_in.sin_family as u32 != AF_INET {
             return Err(AxError::from(LinuxError::EAFNOSUPPORT));
         }
 
-        Ok(decode_ipv4(addr_in))
+        Ok(decode_ipv4(&addr_in))
     }
 
     fn write_to_user(&self, addr: UserPtr<sockaddr>, addrlen: &mut socklen_t) -> AxResult<()> {
@@ -141,7 +145,9 @@ impl SocketAddrExt for SocketAddrV6 {
         if addrlen != size_of::<sockaddr_in6>() as socklen_t {
             return Err(AxError::InvalidInput);
         }
-        let addr_in6 = addr.cast::<sockaddr_in6>().get_as_ref()?;
+        let addr_in6 = read_user_value(
+            addr.cast::<sockaddr_in6>().address().as_usize() as *const sockaddr_in6
+        )?;
         if addr_in6.sin6_family as u32 != AF_INET6 {
             return Err(AxError::from(LinuxError::EAFNOSUPPORT));
         }
@@ -179,9 +185,23 @@ impl SocketAddrExt for UnixSocketAddr {
         if read_family(addr, addrlen)? as u32 != AF_UNIX {
             return Err(AxError::from(LinuxError::EAFNOSUPPORT));
         }
+        if addrlen as usize > size_of::<sockaddr_un>() {
+            return Err(AxError::InvalidInput);
+        }
         let offset = size_of::<__kernel_sa_family_t>();
-        let ptr = UserConstPtr::<u8>::from(addr.address().as_usize() + offset);
-        let data = ptr.get_as_slice(addrlen as usize - offset)?;
+        let ptr = addr.address().as_usize() + offset;
+        let len = addrlen as usize - offset;
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(len).map_err(|_| AxError::NoMemory)?;
+        raw.resize(len, 0u8);
+        copy_from_user(ptr as *const u8, unsafe {
+            core::slice::from_raw_parts_mut(
+                raw.as_mut_ptr() as *mut core::mem::MaybeUninit<u8>,
+                len,
+            )
+        })
+        .map_err(|_| AxError::BadAddress)?;
+        let data = raw.as_slice();
         Ok(if data.is_empty() {
             Self::Unnamed
         } else if data[0] == 0 {
@@ -245,7 +265,8 @@ impl SocketAddrExt for VsockAddr {
             return Err(AxError::InvalidInput);
         }
 
-        let addr_vsock = addr.cast::<sockaddr_vm>().get_as_ref()?;
+        let addr_vsock =
+            read_user_value(addr.cast::<sockaddr_vm>().address().as_usize() as *const sockaddr_vm)?;
         if addr_vsock.svm_family as u32 != AF_VSOCK {
             return Err(AxError::from(LinuxError::EAFNOSUPPORT));
         }

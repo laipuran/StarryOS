@@ -104,4 +104,10 @@ impl Pollable for PidFd {
             self.exit_event.register(context.waker());
         }
     }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        if events.contains(IoEvents::IN) {
+            self.exit_event.unregister(waker);
+        }
+    }
 }

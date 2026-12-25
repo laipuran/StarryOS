@@ -56,6 +56,15 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.storage.len()
     }
 
+    /// Consume the ring buffer and return its owned backing vector, if any.
+    #[cfg(feature = "alloc")]
+    pub fn into_owned_storage(self) -> Option<alloc::vec::Vec<T>> {
+        match self.storage {
+            ManagedSlice::Owned(storage) => Some(storage),
+            _ => None,
+        }
+    }
+
     /// Clear the ring buffer, and reset every element.
     pub fn reset(&mut self)
     where
@@ -404,6 +413,34 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
     fn from(slice: ManagedSlice<'a, T>) -> RingBuffer<'a, T> {
         RingBuffer::new(slice)
+    }
+}
+
+impl<'a> RingBuffer<'a, u8> {
+    /// Resize the owned storage while preserving queued elements in FIFO order.
+    #[cfg(feature = "alloc")]
+    pub fn resize_capacity(&mut self, new_capacity: usize) -> Result<(), Full> {
+        if new_capacity < self.length {
+            return Err(Full);
+        }
+        let managed::ManagedSlice::Owned(_) = &self.storage else {
+            return Err(Full);
+        };
+        let mut new_storage = alloc::vec::Vec::new();
+        new_storage
+            .try_reserve_exact(new_capacity)
+            .map_err(|_| Full)?;
+        new_storage.resize(new_capacity, 0);
+        let old_capacity = self.storage.len();
+        if old_capacity != 0 {
+            for i in 0..self.length {
+                let idx = (self.read_at + i) % old_capacity;
+                new_storage[i] = self.storage[idx];
+            }
+        }
+        self.storage = managed::ManagedSlice::Owned(new_storage);
+        self.read_at = 0;
+        Ok(())
     }
 }
 

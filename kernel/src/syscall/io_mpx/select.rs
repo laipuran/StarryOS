@@ -1,22 +1,15 @@
 use alloc::{sync::Arc, vec::Vec};
-use core::{
-    cell::Cell,
-    fmt, ptr,
-    task::{Context, Waker},
-    time::Duration,
-};
+use core::{cell::Cell, fmt, ptr, task::Context, time::Duration};
 
 use axerrno::{AxError, AxResult};
 use axpoll::{IoEvents, Pollable};
-use axtask::{
-    current,
-    future::{self, block_on, poll_io},
-};
+use axtask::future::{self, block_on, poll_io};
 use linux_raw_sys::general::*;
 use starry_signal::SignalSet;
 
+use super::interrupted_now;
 use crate::{
-    file::{FileLike, current_fd_table},
+    file::{FileLike, current_fd_table, get_file_like},
     mm::{UserConstPtr, UserPtr, nullable},
     syscall::signal::check_sigset_size,
     task::with_blocked_signals,
@@ -90,6 +83,12 @@ impl Pollable for SelectPollSet {
     fn register(&self, context: &mut Context<'_>, _events: IoEvents) {
         for entry in &self.files {
             entry.file.register(context, entry.events);
+        }
+    }
+
+    fn unregister(&self, waker: &core::task::Waker, _events: IoEvents) {
+        for entry in &self.files {
+            entry.file.unregister(waker, entry.events);
         }
     }
 }
@@ -222,6 +221,12 @@ impl Pollable for SingleFilePoll {
             file.register(context, self.events);
         }
     }
+
+    fn unregister(&self, waker: &core::task::Waker, _events: IoEvents) {
+        if let Some(file) = &self.file {
+            file.unregister(waker, self.events);
+        }
+    }
 }
 
 fn scan_fast_select(sets: &SelectSets) -> AxResult<Option<FastSelectInfo>> {
@@ -257,6 +262,7 @@ fn scan_fast_select(sets: &SelectSets) -> AxResult<Option<FastSelectInfo>> {
     let files = current_fd_table();
     let fd_table = files.read();
     let mut first: Option<&Arc<dyn FileLike>> = None;
+    let mut multiple = false;
     for word in 0..word_len {
         let mut bits = sets.read.0[word] | sets.write.0[word] | sets.except.0[word];
         while bits != 0 {
@@ -264,12 +270,17 @@ fn scan_fast_select(sets: &SelectSets) -> AxResult<Option<FastSelectInfo>> {
             bits &= bits - 1;
             let fd = (word << 6) + bit;
             let entry = fd_table.get(fd).ok_or(AxError::BadFileDescriptor)?;
-            match first {
-                None => first = Some(&entry.inner),
-                Some(file) if Arc::ptr_eq(file, &entry.inner) => {}
-                Some(_) => return Ok(None),
+            if !multiple {
+                match first {
+                    None => first = Some(&entry.inner),
+                    Some(file) if Arc::ptr_eq(file, &entry.inner) => {}
+                    Some(_) => multiple = true,
+                }
             }
         }
+    }
+    if multiple {
+        return Ok(None);
     }
     Ok(Some(FastSelectInfo {
         file: first.map(Arc::clone),
@@ -290,13 +301,8 @@ fn select_single_file(
     sigmask: Option<SignalSet>,
 ) -> AxResult<isize> {
     with_blocked_signals(sigmask, || {
-        // Keep the interruptible-syscall check that the async path performed
-        // before polling its first attempt.
-        let noop_cx = Context::from_waker(Waker::noop());
-        if current().poll_interrupt(&noop_cx).is_ready() {
-            return Err(AxError::Interrupted);
-        }
-
+        // Already-ready descriptors win over a pending signal, matching
+        // Linux; only an otherwise blocking call reports EINTR.
         let ready = info
             .file
             .as_ref()
@@ -305,6 +311,9 @@ fn select_single_file(
             let res = apply_select_masks(sets, ready);
             store_outputs(&mut readfds, &mut writefds, &mut exceptfds, sets);
             return Ok(res as isize);
+        }
+        if interrupted_now() {
+            return Err(AxError::Interrupted);
         }
         if timeout == Some(Duration::ZERO) {
             clear_select_sets(sets);
@@ -339,6 +348,42 @@ fn select_single_file(
             }
         }
     })
+}
+
+/// Polls every selected fd once in ascending fd order, filling the output sets
+/// directly without building `SelectPollSet` or its heap vectors. Returns the
+/// total number of ready bits written and `EBADF` for the first missing fd.
+fn poll_ready_fds(
+    sets: &SelectSets,
+    read_out: &mut FdSet,
+    write_out: &mut FdSet,
+    except_out: &mut FdSet,
+) -> AxResult<usize> {
+    let mut res = 0usize;
+    for word in 0..sets.word_len {
+        let mut bits = sets.read.0[word] | sets.write.0[word] | sets.except.0[word];
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let fd = (word << 6) + bit;
+            let mask = 1u64 << bit;
+            let file = get_file_like(fd as i32)?;
+            let ready = file.poll();
+            if ready.contains(IoEvents::IN) && sets.read.0[word] & mask != 0 {
+                read_out.0[word] |= mask;
+                res += 1;
+            }
+            if ready.contains(IoEvents::OUT) && sets.write.0[word] & mask != 0 {
+                write_out.0[word] |= mask;
+                res += 1;
+            }
+            if ready.contains(IoEvents::ERR) && sets.except.0[word] & mask != 0 {
+                except_out.0[word] |= mask;
+                res += 1;
+            }
+        }
+    }
+    Ok(res)
 }
 
 fn do_select(
@@ -392,77 +437,90 @@ fn do_select(
         );
     }
 
-    let files = current_fd_table();
-    let fd_table = files.read();
-    let mut fd_count = 0usize;
-    for word in 0..word_len {
-        fd_count +=
-            (sets.read.0[word] | sets.write.0[word] | sets.except.0[word]).count_ones() as usize;
-    }
-    let mut poll_set = SelectPollSet {
-        files: Vec::with_capacity(fd_count),
-        fds: Vec::with_capacity(fd_count),
-    };
-    for word in 0..word_len {
-        let mut bits = sets.read.0[word] | sets.write.0[word] | sets.except.0[word];
-        while bits != 0 {
-            let bit = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let fd = (word << 6) + bit;
-            let mask = 1u64 << bit;
-            let entry = fd_table.get(fd).ok_or(AxError::BadFileDescriptor)?;
-            let mut events = 0u32;
-            if sets.read.0[word] & mask != 0 {
-                events |= EV_IN;
-            }
-            if sets.write.0[word] & mask != 0 {
-                events |= EV_OUT;
-            }
-            if sets.except.0[word] & mask != 0 {
-                events |= EV_ERR;
-            }
-            let file_index = match poll_set.files.last_mut() {
-                Some(last) if Arc::ptr_eq(&last.file, &entry.inner) => {
-                    last.events |= IoEvents::from_bits_truncate(events);
-                    poll_set.files.len() - 1
-                }
-                _ => {
-                    poll_set.files.push(SelectFile {
-                        file: entry.inner.clone(),
-                        events: IoEvents::from_bits_truncate(events),
-                        ready: Cell::new(IoEvents::empty()),
-                    });
-                    poll_set.files.len() - 1
-                }
-            };
-            poll_set.fds.push(
-                fd as u32
-                    | ((file_index as u32) << PACK_FILE_SHIFT)
-                    | (events << PACK_EVENTS_SHIFT),
-            );
-        }
-    }
-
-    drop(fd_table);
-    clear_select_sets(&mut sets);
-
     with_blocked_signals(sigmask.copied(), || {
-        // Keep the interruptible-syscall check that the async path performed
-        // before polling its first attempt.
-        let noop_cx = Context::from_waker(Waker::noop());
-        if current().poll_interrupt(&noop_cx).is_ready() {
-            return Err(AxError::Interrupted);
-        }
-
-        let res = poll_select(&poll_set, &mut sets.read, &mut sets.write, &mut sets.except);
+        // Multi-file calls are often already ready or use a zero timeout (for
+        // example iperf's readiness polls). Check each fd once on the stack and
+        // write the result directly before allocating a blocking poll set.
+        // `scan_fast_select` already validated every selected fd before the
+        // signal-mask/EBADF checks, matching Linux's EBADF priority.
+        let mut ready_sets = SelectSets {
+            read: FdSet([0u64; FD_WORDS]),
+            write: FdSet([0u64; FD_WORDS]),
+            except: FdSet([0u64; FD_WORDS]),
+            word_len,
+            byte_len,
+        };
+        let res = poll_ready_fds(
+            &sets,
+            &mut ready_sets.read,
+            &mut ready_sets.write,
+            &mut ready_sets.except,
+        )?;
         if res > 0 {
-            store_outputs(&mut readfds, &mut writefds, &mut exceptfds, &sets);
+            store_outputs(&mut readfds, &mut writefds, &mut exceptfds, &ready_sets);
             return Ok(res as isize);
         }
+        if interrupted_now() {
+            return Err(AxError::Interrupted);
+        }
         if timeout == Some(Duration::ZERO) {
-            store_outputs(&mut readfds, &mut writefds, &mut exceptfds, &sets);
+            store_outputs(&mut readfds, &mut writefds, &mut exceptfds, &ready_sets);
             return Ok(0);
         }
+
+        let files = current_fd_table();
+        let fd_table = files.read();
+        let mut fd_count = 0usize;
+        for word in 0..word_len {
+            fd_count += (sets.read.0[word] | sets.write.0[word] | sets.except.0[word]).count_ones()
+                as usize;
+        }
+        let mut poll_set = SelectPollSet {
+            files: Vec::with_capacity(fd_count),
+            fds: Vec::with_capacity(fd_count),
+        };
+        for word in 0..word_len {
+            let mut bits = sets.read.0[word] | sets.write.0[word] | sets.except.0[word];
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let fd = (word << 6) + bit;
+                let mask = 1u64 << bit;
+                let entry = fd_table.get(fd).ok_or(AxError::BadFileDescriptor)?;
+                let mut events = 0u32;
+                if sets.read.0[word] & mask != 0 {
+                    events |= EV_IN;
+                }
+                if sets.write.0[word] & mask != 0 {
+                    events |= EV_OUT;
+                }
+                if sets.except.0[word] & mask != 0 {
+                    events |= EV_ERR;
+                }
+                let file_index = match poll_set.files.last_mut() {
+                    Some(last) if Arc::ptr_eq(&last.file, &entry.inner) => {
+                        last.events |= IoEvents::from_bits_truncate(events);
+                        poll_set.files.len() - 1
+                    }
+                    _ => {
+                        poll_set.files.push(SelectFile {
+                            file: entry.inner.clone(),
+                            events: IoEvents::from_bits_truncate(events),
+                            ready: Cell::new(IoEvents::empty()),
+                        });
+                        poll_set.files.len() - 1
+                    }
+                };
+                poll_set.fds.push(
+                    fd as u32
+                        | ((file_index as u32) << PACK_FILE_SHIFT)
+                        | (events << PACK_EVENTS_SHIFT),
+                );
+            }
+        }
+
+        drop(fd_table);
+        clear_select_sets(&mut sets);
 
         match block_on(future::timeout(
             timeout,

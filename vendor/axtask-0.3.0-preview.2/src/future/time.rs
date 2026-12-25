@@ -72,6 +72,21 @@ impl TimerRuntime {
         Some(key)
     }
 
+    fn add_waker(&mut self, deadline: TimeValue, waker: &Waker) -> Option<TimerKey> {
+        if deadline <= wall_time() {
+            return None;
+        }
+        let key = TimerKey {
+            deadline,
+            key: self.key,
+        };
+        self.wheel.insert(key, waker.clone());
+        self.key += 1;
+        #[cfg(feature = "irq")]
+        notify_timer_rearm(deadline);
+        Some(key)
+    }
+
     fn poll(&mut self, key: &TimerKey, cx: &mut Context<'_>) -> Poll<()> {
         if let Some(w) = self.wheel.get_mut(key) {
             *w = cx.waker().clone();
@@ -99,6 +114,12 @@ impl TimerRuntime {
         });
 
         let expired = core::mem::replace(&mut self.wheel, pending);
+        let had_expired = !expired.is_empty();
+        // Publish deferred state before waking so a woken waiter that polls
+        // immediately observes the need to advance interface/timer state.
+        if had_expired {
+            super::mark_deferred_wake();
+        }
         for (_, w) in expired {
             w.wake();
         }
@@ -189,6 +210,32 @@ pub async fn sleep_until(deadline: TimeValue) {
     if let Some(key) = key {
         TimerFuture(key).await;
     }
+}
+
+/// A registered timer waker that removes its deadline on drop.
+pub struct TimerWaker {
+    key: Option<TimerKey>,
+}
+
+impl TimerWaker {
+    /// Returns true when the deadline was already expired at registration.
+    pub fn is_expired(&self) -> bool {
+        self.key.is_none()
+    }
+}
+
+impl Drop for TimerWaker {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            with_current(|r| r.cancel(&key));
+        }
+    }
+}
+
+/// Register a waker for a timer deadline without allocating a future.
+pub fn register_timer_waker(deadline: TimeValue, waker: &Waker) -> TimerWaker {
+    let key = with_current(|r| r.add_waker(deadline, waker));
+    TimerWaker { key }
 }
 
 /// Error returned by [`timeout`] and [`timeout_at`].

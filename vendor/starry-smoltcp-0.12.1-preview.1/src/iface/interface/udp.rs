@@ -5,6 +5,7 @@ use crate::socket::dns::Socket as DnsSocket;
 use crate::socket::udp::Socket as UdpSocket;
 
 impl InterfaceInner {
+    #[allow(dead_code)]
     pub(super) fn process_udp<'frame>(
         &mut self,
         sockets: &mut SocketSet,
@@ -13,13 +14,34 @@ impl InterfaceInner {
         ip_repr: IpRepr,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
+        let checksum = self.caps.checksum;
+        self.process_udp_with_caps(
+            sockets,
+            meta,
+            handled_by_raw_socket,
+            ip_repr,
+            ip_payload,
+            checksum,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn process_udp_with_caps<'frame>(
+        &mut self,
+        sockets: &mut SocketSet,
+        meta: PacketMeta,
+        handled_by_raw_socket: bool,
+        ip_repr: IpRepr,
+        ip_payload: &'frame [u8],
+        checksum: ChecksumCapabilities,
+    ) -> Option<Packet<'frame>> {
         let (src_addr, dst_addr) = (ip_repr.src_addr(), ip_repr.dst_addr());
         let udp_packet = check!(UdpPacket::new_checked(ip_payload));
         let udp_repr = check!(UdpRepr::parse(
             &udp_packet,
             &src_addr,
             &dst_addr,
-            &self.caps.checksum
+            &checksum
         ));
 
         #[cfg(feature = "socket-udp")]
@@ -40,6 +62,14 @@ impl InterfaceInner {
                     }
                     received_any = true;
                     udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
+                    if src_addr.is_loopback()
+                        && dst_addr.is_loopback()
+                        && udp_socket.payload_recv_capacity() != 0
+                        && udp_socket.recv_queue() * 4
+                            >= udp_socket.payload_recv_capacity() * 3
+                    {
+                        self.loopback_udp_blocked = true;
+                    }
                 }
             }
             if received_any {

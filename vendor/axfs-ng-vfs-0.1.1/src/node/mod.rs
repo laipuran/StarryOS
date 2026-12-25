@@ -451,4 +451,11 @@ impl Pollable for DirEntry {
             Node::Dir(_) => {}
         }
     }
+
+    fn unregister(&self, waker: &core::task::Waker, events: IoEvents) {
+        match &self.0.node {
+            Node::File(file) => file.unregister(waker, events),
+            Node::Dir(_) => {}
+        }
+    }
 }

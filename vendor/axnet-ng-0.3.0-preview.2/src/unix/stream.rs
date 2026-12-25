@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, sync::Arc};
 use core::{
     sync::atomic::{AtomicBool, Ordering},
-    task::Context,
+    task::{Context, Waker},
 };
 
 use async_trait::async_trait;
@@ -15,7 +15,7 @@ use ringbuf::{
 };
 
 use crate::{
-    RecvOptions, SendOptions, Shutdown,
+    RecvFlags, RecvOptions, SendFlags, SendOptions, Shutdown,
     general::GeneralOptions,
     options::{Configurable, GetSocketOption, SetSocketOption, UnixCredentials},
     unix::{Transport, TransportOps, UnixSocketAddr},
@@ -183,6 +183,8 @@ impl TransportOps for StreamTransport {
         });
         *guard = Some((rx, poll));
         *self.local_addr.lock() = local_addr.clone();
+        drop(guard);
+        drop(slot);
         self.poll_state.wake();
         Ok(())
     }
@@ -199,6 +201,7 @@ impl TransportOps for StreamTransport {
                 .ok_or(AxError::NotConnected)?
                 .connect(local_addr.clone(), self.pid)?,
         );
+        drop(guard);
         self.poll_state.wake();
         Ok(())
     }
@@ -224,56 +227,76 @@ impl TransportOps for StreamTransport {
         }
         let size = src.remaining();
         let mut total = 0;
-        let non_blocking = self.general.nonblocking();
-        self.general.send_poller(self, || {
-            let mut guard = self.channel.lock();
-            let Some(chan) = guard.as_mut() else {
-                return Err(AxError::NotConnected);
-            };
-            if !chan.tx.read_is_held() {
-                return Err(AxError::BrokenPipe);
-            }
-
-            let count = {
-                let (left, right) = chan.tx.vacant_slices_mut();
-                let mut count = src.read(unsafe { left.assume_init_mut() })?;
-                if count >= left.len() {
-                    count += src.read(unsafe { right.assume_init_mut() })?;
+        let force_nonblock = options.flags.contains(SendFlags::DONTWAIT);
+        let non_blocking = self.general.nonblocking() || force_nonblock;
+        let result = self.general.send_poller_with(self, force_nonblock, || {
+            let (count, poll_update) = {
+                let mut guard = self.channel.lock();
+                let Some(chan) = guard.as_mut() else {
+                    return Err(AxError::NotConnected);
+                };
+                if !chan.tx.read_is_held() {
+                    return Err(AxError::BrokenPipe);
                 }
-                unsafe { chan.tx.advance_write_index(count) };
-                count
+
+                let count = {
+                    let (left, right) = chan.tx.vacant_slices_mut();
+                    let mut count = src.read(unsafe { left.assume_init_mut() })?;
+                    if count >= left.len() {
+                        count += src.read(unsafe { right.assume_init_mut() })?;
+                    }
+                    unsafe { chan.tx.advance_write_index(count) };
+                    count
+                };
+                (count, chan.poll_update.clone())
             };
             total += count;
             if count > 0 {
-                chan.poll_update.wake();
+                poll_update.wake();
             }
 
-            if count == size || non_blocking {
+            if total == size {
                 Ok(total)
+            } else if non_blocking {
+                if total > 0 {
+                    // A nonblocking/DONTWAIT send that committed bytes returns
+                    // the partial byte count instead of EAGAIN.
+                    Ok(total)
+                } else {
+                    Err(AxError::WouldBlock)
+                }
             } else {
                 Err(AxError::WouldBlock)
             }
-        })
+        });
+        match result {
+            Err(AxError::Interrupted | AxError::TimedOut) if total > 0 => Ok(total),
+            other => other,
+        }
     }
 
-    fn recv(&self, mut dst: impl Write, _options: RecvOptions) -> AxResult<usize> {
-        self.general.recv_poller(self, || {
-            let mut guard = self.channel.lock();
-            let Some(chan) = guard.as_mut() else {
-                return Err(AxError::NotConnected);
-            };
+    fn recv(&self, mut dst: impl Write, options: RecvOptions) -> AxResult<usize> {
+        let force_nonblock = options.flags.contains(RecvFlags::DONTWAIT);
+        self.general.recv_poller_with(self, force_nonblock, || {
+            let (count, poll_update) = {
+                let mut guard = self.channel.lock();
+                let Some(chan) = guard.as_mut() else {
+                    return Err(AxError::NotConnected);
+                };
 
-            let count = {
-                let (left, right) = chan.rx.as_slices();
-                let mut count = dst.write(left)?;
-                if count >= left.len() {
-                    count += dst.write(right)?;
-                }
-                unsafe { chan.rx.advance_read_index(count) };
-                count
+                let count = {
+                    let (left, right) = chan.rx.as_slices();
+                    let mut count = dst.write(left)?;
+                    if count >= left.len() {
+                        count += dst.write(right)?;
+                    }
+                    unsafe { chan.rx.advance_read_index(count) };
+                    count
+                };
+                (count, chan.poll_update.clone())
             };
             if count > 0 {
-                chan.poll_update.wake();
+                poll_update.wake();
                 Ok(count)
             } else {
                 Err(AxError::WouldBlock)
@@ -292,9 +315,11 @@ impl TransportOps for StreamTransport {
         }
         if self.rx_closed.load(Ordering::Acquire)
             && self.tx_closed.load(Ordering::Acquire)
-            && let Some(chan) = self.channel.lock().take()
         {
-            chan.poll_update.wake();
+            let chan = { self.channel.lock().take() };
+            if let Some(chan) = chan {
+                chan.poll_update.wake();
+            }
         }
         Ok(())
     }
@@ -320,23 +345,49 @@ impl Pollable for StreamTransport {
     }
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
-        if let Some(chan) = self.channel.lock().as_ref() {
-            if events.intersects(IoEvents::IN | IoEvents::OUT) {
-                chan.poll_update.register(context.waker());
+        if events.intersects(IoEvents::IN | IoEvents::OUT) {
+            let poll_update = self.channel.lock().as_ref().map(|chan| chan.poll_update.clone());
+            if let Some(poll_update) = poll_update {
+                poll_update.register(context.waker());
+            } else if events.contains(IoEvents::IN) {
+                let poll_new_conn = self
+                    .conn_rx
+                    .lock()
+                    .as_ref()
+                    .map(|(_, poll)| poll.clone());
+                if let Some(poll_new_conn) = poll_new_conn {
+                    poll_new_conn.register(context.waker());
+                }
             }
-        } else if let Some((_, poll_new_conn)) = self.conn_rx.lock().as_ref()
-            && events.contains(IoEvents::IN)
-        {
-            poll_new_conn.register(context.waker());
         }
         self.poll_state.register(context.waker());
+    }
+
+    fn unregister(&self, waker: &Waker, events: IoEvents) {
+        if events.intersects(IoEvents::IN | IoEvents::OUT) {
+            let poll_update = self.channel.lock().as_ref().map(|chan| chan.poll_update.clone());
+            if let Some(poll_update) = poll_update {
+                poll_update.unregister(waker);
+            } else if events.contains(IoEvents::IN) {
+                let poll_new_conn = self
+                    .conn_rx
+                    .lock()
+                    .as_ref()
+                    .map(|(_, poll)| poll.clone());
+                if let Some(poll_new_conn) = poll_new_conn {
+                    poll_new_conn.unregister(waker);
+                }
+            }
+        }
+        self.poll_state.unregister(waker);
     }
 }
 
 impl Drop for StreamTransport {
     fn drop(&mut self) {
-        if let Some(chan) = self.channel.lock().as_ref() {
-            chan.poll_update.wake();
+        let poll_update = self.channel.lock().as_ref().map(|chan| chan.poll_update.clone());
+        if let Some(poll_update) = poll_update {
+            poll_update.wake();
         }
         let local_addr = self.local_addr.lock().clone();
         super::release_abstract_stream(&local_addr);

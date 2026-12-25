@@ -1,4 +1,4 @@
-use core::mem::{offset_of, size_of};
+use core::mem::{offset_of, size_of, size_of_val};
 
 use axerrno::{AxError, AxResult, LinuxError};
 use axnet::options::{Configurable, GetSocketOption, Ipv4MulticastGroup, SetSocketOption};
@@ -176,6 +176,7 @@ macro_rules! call_dispatch {
             (SOL_SOCKET, SO_SNDBUF) => SendBuffer as Int<usize>,
             (SOL_SOCKET, SO_SNDBUFFORCE) => SendBufferForce as Uint<usize>,
             (SOL_SOCKET, SO_RCVBUF) => ReceiveBuffer as Int<usize>,
+            (SOL_SOCKET, SO_RCVBUFFORCE) => ReceiveBufferForce as Uint<usize>,
             (SOL_SOCKET, SO_KEEPALIVE) => KeepAlive as IntBool,
             (SOL_SOCKET, SO_OOBINLINE) => OobInline as IntBool,
             (SOL_SOCKET, SO_RCVTIMEO) => ReceiveTimeout as Duration,
@@ -213,7 +214,8 @@ pub fn sys_getsockopt(
     optlen: UserPtr<socklen_t>,
 ) -> AxResult<isize> {
     let optlen = optlen.get_as_mut()?;
-    if *optlen > i32::MAX as socklen_t {
+    let len = *optlen;
+    if len > i32::MAX as socklen_t {
         return Err(AxError::InvalidInput);
     }
     debug!(
@@ -225,11 +227,10 @@ pub fn sys_getsockopt(
         optlen,
     );
 
-    fn get<'a, T: 'static>(val: UserPtr<u8>, len: &mut socklen_t) -> AxResult<&'a mut T> {
-        if (*len as usize) < size_of::<T>() {
+    fn get<'a, T: 'static>(val: UserPtr<u8>, len: socklen_t) -> AxResult<&'a mut T> {
+        if (len as usize) < size_of::<T>() {
             return Err(AxError::InvalidInput);
         }
-        *len = size_of::<T>() as socklen_t;
         val.cast().get_as_mut()
     }
 
@@ -239,17 +240,27 @@ pub fn sys_getsockopt(
     }
     if let (axnet::Socket::RawV6(raw), Some(option)) = (&socket.0, ipv6_recv_option(level, optname))
     {
-        *get::<i32>(optval, optlen)? = raw.recv_control(option) as i32;
+        let value = raw.recv_control(option) as i32;
+        let out = get::<i32>(optval, len)?;
+        *out = value;
+        *optlen = size_of::<i32>() as socklen_t;
         return Ok(0);
     }
     macro_rules! dispatch {
         ($which:ident) => {
-            socket.get_option(GetSocketOption::$which(get(optval, optlen)?))?;
+            let mut val = Default::default();
+            socket.get_option(GetSocketOption::$which(&mut val))?;
+            let out = get(optval, len)?;
+            *out = val;
+            *optlen = size_of_val(out) as socklen_t;
         };
         ($which:ident as $conv:ty) => {
             let mut val = Default::default();
             socket.get_option(GetSocketOption::$which(&mut val))?;
-            *get(optval, optlen)? = <$conv>::rust_to_sys(val)?;
+            let sys_val = <$conv>::rust_to_sys(val)?;
+            let out = get(optval, len)?;
+            *out = sys_val;
+            *optlen = size_of_val(out) as socklen_t;
         };
     }
     call_dispatch!(dispatch, (level, optname));
@@ -272,9 +283,12 @@ pub fn sys_setsockopt(
         optval.address(),
         optlen
     );
+    if optlen > i32::MAX as socklen_t {
+        return Err(AxError::InvalidInput);
+    }
 
     fn get<'a, T: 'static>(val: UserConstPtr<u8>, len: socklen_t) -> AxResult<&'a T> {
-        if len as usize != size_of::<T>() {
+        if (len as usize) < size_of::<T>() {
             return Err(AxError::InvalidInput);
         }
         val.cast().get_as_ref()
@@ -304,7 +318,8 @@ pub fn sys_setsockopt(
             let group = parse_multicast_group(optval, optlen)?;
             socket.set_option(SetSocketOption::LeaveMulticastGroup(&group))?;
         }
-        (SOL_SOCKET, linux_raw_sys::net::SO_SNDBUFFORCE) => {
+        (SOL_SOCKET, linux_raw_sys::net::SO_SNDBUFFORCE)
+        | (SOL_SOCKET, linux_raw_sys::net::SO_RCVBUFFORCE) => {
             let task = current();
             let proc = &task.as_thread().proc_data;
             if proc.credentials().effective_uid != 0
@@ -313,7 +328,11 @@ pub fn sys_setsockopt(
                 return Err(AxError::from(LinuxError::EPERM));
             }
             let val = conv::Uint::<usize>::sys_to_rust(*get(optval, optlen)?)?;
-            socket.set_option(SetSocketOption::SendBufferForce(&val))?;
+            if optname == linux_raw_sys::net::SO_SNDBUFFORCE {
+                socket.set_option(SetSocketOption::SendBufferForce(&val))?;
+            } else {
+                socket.set_option(SetSocketOption::ReceiveBufferForce(&val))?;
+            }
         }
         _ => call_dispatch!(dispatch, (level, optname)),
     }

@@ -17,6 +17,46 @@ use crate::{AxTaskRef, WeakAxTaskRef, current, current_run_queue, select_run_que
 mod poll;
 pub use poll::*;
 
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+
+static DEFERRED_WAKE: AtomicBool = AtomicBool::new(false);
+static DEFERRED_WAKE_HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+/// Mark that a deferred wakeup needs its owner to advance kernel I/O state.
+pub fn mark_deferred_wake() {
+    DEFERRED_WAKE.store(true, AtomicOrdering::Release);
+}
+
+/// Whether a deferred wakeup is currently pending without consuming it.
+pub fn has_deferred_wake() -> bool {
+    DEFERRED_WAKE.load(AtomicOrdering::Acquire)
+}
+
+/// Consume a pending wakeup that may require advancing kernel I/O state.
+pub fn take_deferred_wake() -> bool {
+    DEFERRED_WAKE.swap(false, AtomicOrdering::AcqRel)
+}
+
+/// Install the handler used by generic poll loops to advance deferred state.
+pub fn set_deferred_wake_handler(handler: fn()) {
+    DEFERRED_WAKE_HANDLER.store(handler as usize, AtomicOrdering::Release);
+}
+
+/// Consume a pending deferred wake and invoke the registered state-advance
+/// handler, if any. Returns whether a pending wake was consumed.
+pub fn process_deferred_wake() -> bool {
+    if !take_deferred_wake() {
+        return false;
+    }
+    let hook = DEFERRED_WAKE_HANDLER.load(AtomicOrdering::Acquire);
+    if hook != 0 {
+        // SAFETY: only `fn()` function pointers are stored in this hook.
+        let hook: fn() = unsafe { core::mem::transmute(hook) };
+        hook();
+    }
+    true
+}
+
 mod time;
 pub use time::*;
 

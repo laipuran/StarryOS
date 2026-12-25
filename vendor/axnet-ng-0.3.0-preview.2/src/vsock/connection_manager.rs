@@ -72,13 +72,24 @@ impl Connection {
 
     /// Register a waker for transmit events
     pub fn register_accept_poll(&mut self, context: &mut core::task::Context<'_>) {
-        // found listen queue
-        let manager = VSOCK_CONN_MANAGER.lock();
-        let queue = manager
+        let Some(queue) = VSOCK_CONN_MANAGER
+            .lock()
             .get_listen_queue(self.local_addr.port)
-            .expect("listen queue not found");
-        drop(manager);
+        else {
+            return;
+        };
         queue.lock().register_poll(context);
+    }
+
+    /// Remove a previously registered accept waker.
+    pub fn unregister_accept_poll(&mut self, waker: &core::task::Waker) {
+        let Some(queue) = VSOCK_CONN_MANAGER
+            .lock()
+            .get_listen_queue(self.local_addr.port)
+        else {
+            return;
+        };
+        queue.lock().unregister_poll(waker);
     }
 
     /// Register a waker for receive Events
@@ -86,9 +97,19 @@ impl Connection {
         self.rx_wakers.register(context.waker());
     }
 
+    /// Remove a previously registered receive waker.
+    pub fn unregister_rx_poll(&mut self, waker: &core::task::Waker) {
+        self.rx_wakers.unregister(waker);
+    }
+
     /// Register a waker for connect Events
-    pub fn register_connect_poll(&mut self, _context: &mut core::task::Context<'_>) {
-        self.connect_wakers.register(_context.waker());
+    pub fn register_connect_poll(&mut self, context: &mut core::task::Context<'_>) {
+        self.connect_wakers.register(context.waker());
+    }
+
+    /// Remove a previously registered connect waker.
+    pub fn unregister_connect_poll(&mut self, waker: &core::task::Waker) {
+        self.connect_wakers.unregister(waker);
     }
 
     /// Get the free space in the receive buffer
@@ -263,6 +284,10 @@ impl ListenQueue {
 
     pub fn register_poll(&mut self, context: &mut core::task::Context<'_>) {
         self.wakers.register(context.waker());
+    }
+
+    pub fn unregister_poll(&mut self, waker: &core::task::Waker) {
+        self.wakers.unregister(waker);
     }
 }
 

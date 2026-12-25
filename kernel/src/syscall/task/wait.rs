@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::{future::poll_fn, task::Poll};
 
 use axerrno::{AxError, AxResult, LinuxError};
-use axpoll::PollSet;
+use axpoll::{PollSet, PollSetGuard};
 use axtask::{
     current,
     future::{block_on, interruptible},
@@ -73,11 +73,13 @@ impl WaitPid {
 
 fn wait_for_child(event: &PollSet, check: impl Fn() -> AxResult<Option<isize>>) -> AxResult<isize> {
     loop {
+        let mut guard = PollSetGuard::new(event);
         let result = block_on(interruptible(poll_fn(|cx| {
             if let Some(result) = check().transpose() {
                 return Poll::Ready(result);
             }
             event.register(cx.waker());
+            guard.arm(cx.waker());
             // A child may change state before the waiter is registered.
             check().transpose().map_or(Poll::Pending, Poll::Ready)
         })));

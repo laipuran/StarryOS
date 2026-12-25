@@ -10,7 +10,7 @@ use core::{
 
 use axerrno::{AxError, AxResult};
 use axfs_ng_vfs::Location;
-use axpoll::PollSet;
+use axpoll::{PollSet, PollSetGuard};
 use axtask::future::{block_on, interruptible};
 use kspin::SpinNoPreempt;
 use linux_raw_sys::general::{LOCK_EX, LOCK_MAND, LOCK_NB, LOCK_SH, LOCK_UN};
@@ -127,7 +127,7 @@ impl Flock {
         };
 
         let state = FlockState::get(key);
-        let try_acquire = |waker: Option<&Waker>| {
+        let try_acquire = |waker: Option<(&Waker, &mut PollSetGuard<'_>)>| {
             let mut held = self.0.lock();
             if held.as_ref().is_some_and(|lock| lock.mode == mode) {
                 return true;
@@ -143,8 +143,9 @@ impl Flock {
                 true
             } else {
                 // Register while holding the same lock used to release a holder.
-                if let Some(waker) = waker {
+                if let Some((waker, guard)) = waker {
                     state.changed.register(waker);
+                    guard.arm(waker);
                 }
                 false
             }
@@ -156,8 +157,9 @@ impl Flock {
         if nonblocking {
             return Err(AxError::WouldBlock);
         }
+        let mut guard = PollSetGuard::new(&state.changed);
         block_on(interruptible(poll_fn(|cx| {
-            if try_acquire(Some(cx.waker())) {
+            if try_acquire(Some((cx.waker(), &mut guard))) {
                 Poll::Ready(())
             } else {
                 Poll::Pending

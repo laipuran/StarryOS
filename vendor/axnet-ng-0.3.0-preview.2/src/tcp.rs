@@ -1,11 +1,11 @@
-use alloc::vec;
+use alloc::sync::Arc;
 use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::atomic::{AtomicBool, Ordering},
-    task::Context,
+    task::{Context, Waker},
 };
 
-use axerrno::{AxError, AxResult, ax_bail, ax_err_type};
+use axerrno::{AxError, AxResult, LinuxError, ax_bail, ax_err_type};
 use axio::prelude::*;
 use axpoll::{IoEvents, PollSet, Pollable};
 use axsync::Mutex;
@@ -17,9 +17,9 @@ use smoltcp::{
 };
 
 use crate::{
-    LISTEN_TABLE, RecvFlags, RecvOptions, SOCKET_SET, SendOptions, Shutdown, Socket, SocketAddrEx,
+    LISTEN_TABLE, RecvFlags, RecvOptions, SOCKET_SET, SendFlags, SendOptions, Shutdown, Socket, SocketAddrEx,
     SocketOps, check_local_ip,
-    consts::{TCP_RX_BUF_LEN, TCP_TX_BUF_LEN},
+    consts::{MAX_SOCK_BUF, TCP_RX_BUF_LEN, TCP_TX_BUF_LEN},
     general::GeneralOptions,
     get_service,
     options::{Configurable, GetSocketOption, SetSocketOption},
@@ -30,8 +30,8 @@ use crate::{
 
 pub(crate) fn new_tcp_socket() -> smol::Socket<'static> {
     smol::Socket::new(
-        smol::SocketBuffer::new(vec![0; TCP_RX_BUF_LEN]),
-        smol::SocketBuffer::new(vec![0; TCP_TX_BUF_LEN]),
+        smol::SocketBuffer::new(crate::pool::take_rx_buffer(TCP_RX_BUF_LEN)),
+        smol::SocketBuffer::new(crate::pool::take_tx_buffer(TCP_TX_BUF_LEN)),
     )
 }
 
@@ -44,6 +44,10 @@ pub struct TcpSocket {
     multicast_all: AtomicBool,
     rx_closed: AtomicBool,
     poll_rx_closed: PollSet,
+    /// Multiple poll/select/epoll waiters for this socket. smoltcp's single
+    /// rx/tx waker registration points to this set via a fixed Waker.
+    waiters: Arc<PollSet>,
+    smol_waker: Waker,
 }
 
 unsafe impl Sync for TcpSocket {}
@@ -51,19 +55,28 @@ unsafe impl Sync for TcpSocket {}
 impl TcpSocket {
     /// Creates a new TCP socket.
     pub fn new() -> Self {
+        let waiters = Arc::new(PollSet::new());
+        let smol_waker = Waker::from(waiters.clone());
+        let mut socket = new_tcp_socket();
+        socket.register_recv_waker(&smol_waker);
+        socket.register_send_waker(&smol_waker);
         Self {
             state: StateLock::new(State::Idle),
-            handle: SOCKET_SET.add(new_tcp_socket()),
+            handle: SOCKET_SET.add(socket),
 
             general: GeneralOptions::new(),
             multicast_all: AtomicBool::new(true),
             rx_closed: AtomicBool::new(false),
             poll_rx_closed: PollSet::new(),
+            waiters,
+            smol_waker,
         }
     }
 
     /// Creates a new TCP socket that is already connected.
     fn new_connected(handle: SocketHandle) -> Self {
+        let waiters = Arc::new(PollSet::new());
+        let smol_waker = Waker::from(waiters.clone());
         let result = Self {
             state: StateLock::new(State::Connected),
             handle,
@@ -72,7 +85,13 @@ impl TcpSocket {
             rx_closed: AtomicBool::new(false),
             multicast_all: AtomicBool::new(true),
             poll_rx_closed: PollSet::new(),
+            waiters,
+            smol_waker,
         };
+        result.with_smol_socket(|socket| {
+            socket.register_recv_waker(&result.smol_waker);
+            socket.register_send_waker(&result.smol_waker);
+        });
         let endpoint = result.with_smol_socket(|socket| socket.get_bound_endpoint());
         result
             .general
@@ -183,6 +202,17 @@ impl Configurable for TcpSocket {
     fn get_option_inner(&self, option: &mut GetSocketOption) -> AxResult<bool> {
         use GetSocketOption as O;
 
+        match option {
+            O::SendBuffer(size) | O::SendBufferForce(size) => {
+                **size = self.with_smol_socket(|socket| socket.send_capacity());
+                return Ok(true);
+            }
+            O::ReceiveBuffer(size) | O::ReceiveBufferForce(size) => {
+                **size = self.with_smol_socket(|socket| socket.recv_capacity());
+                return Ok(true);
+            }
+            _ => {}
+        }
         if self.general.get_option_inner(option)? {
             return Ok(true);
         }
@@ -201,12 +231,6 @@ impl Configurable for TcpSocket {
                 // TODO(mivik): get actual MSS
                 **max_segment = 1460;
             }
-            O::SendBuffer(size) => {
-                **size = TCP_TX_BUF_LEN;
-            }
-            O::ReceiveBuffer(size) => {
-                **size = TCP_RX_BUF_LEN;
-            }
             O::TcpInfo(_) => {
                 // TODO(mivik): implement TCP_INFO
             }
@@ -218,6 +242,31 @@ impl Configurable for TcpSocket {
     fn set_option_inner(&self, option: SetSocketOption) -> AxResult<bool> {
         use SetSocketOption as O;
 
+        match option {
+            O::SendBuffer(size) | O::SendBufferForce(size) => {
+                let effective = (*size)
+                    .saturating_mul(2)
+                    .clamp(TCP_TX_BUF_LEN, MAX_SOCK_BUF);
+                self.with_smol_socket(|socket| socket.set_tx_buffer_size(effective))
+                    .map_err(|_| AxError::NoMemory)?;
+                let _ = self
+                    .general
+                    .set_option_inner(SetSocketOption::SendBufferForce(&effective));
+                return Ok(true);
+            }
+            O::ReceiveBuffer(size) | O::ReceiveBufferForce(size) => {
+                let effective = (*size)
+                    .saturating_mul(2)
+                    .clamp(TCP_RX_BUF_LEN, MAX_SOCK_BUF);
+                self.with_smol_socket(|socket| socket.set_rx_buffer_size(effective))
+                    .map_err(|_| AxError::NoMemory)?;
+                let _ = self
+                    .general
+                    .set_option_inner(SetSocketOption::ReceiveBufferForce(&effective));
+                return Ok(true);
+            }
+            _ => {}
+        }
         if self.general.set_option_inner(option)? {
             return Ok(true);
         }
@@ -317,8 +366,15 @@ impl SocketOps for TcpSocket {
                 }
                 let remote_endpoint = IpEndpoint::from(remote_addr);
                 let mut service = get_service();
-                if bound_endpoint.addr.is_none() {
-                    bound_endpoint.addr = Some(service.get_source_address(&remote_endpoint.addr));
+                let route_src = service
+                    .get_source_address(&remote_endpoint.addr)
+                    .ok_or(AxError::from(LinuxError::ENETUNREACH))?;
+                match bound_endpoint.addr {
+                    Some(bound) if bound != route_src => {
+                        return Err(AxError::from(LinuxError::ENETUNREACH));
+                    }
+                    Some(_) => {}
+                    None => bound_endpoint.addr = Some(route_src),
                 }
                 if bound_endpoint.port == 0 {
                     bound_endpoint.port = get_ephemeral_port()?;
@@ -328,6 +384,11 @@ impl SocketOps for TcpSocket {
                     bound_endpoint, remote_endpoint
                 );
 
+                if self.general.dont_route()
+                    && service.route_uses_gateway(&remote_endpoint.addr)
+                {
+                    return Err(AxError::from(LinuxError::ENETUNREACH));
+                }
                 let device_mask = service.device_mask_for(&bound_endpoint);
                 self.with_smol_socket(|socket| {
                     socket.set_bound_endpoint(bound_endpoint);
@@ -346,12 +407,8 @@ impl SocketOps for TcpSocket {
                 })
             })?;
 
-        // Hack: let the server listen
-        axtask::yield_now();
-
         // Here our state must be `CONNECTING`, and only one thread can run here.
         self.general.send_poller(self, || {
-            poll_interfaces();
             let events = self.poll_connect();
             if !events.contains(IoEvents::OUT) {
                 Err(AxError::WouldBlock)
@@ -384,7 +441,6 @@ impl SocketOps for TcpSocket {
 
         let bound_port = self.bound_endpoint()?.port;
         self.general.recv_poller(self, || {
-            poll_interfaces();
             LISTEN_TABLE.accept(bound_port).map(|handle| {
                 let socket = TcpSocket::new_connected(handle);
                 debug!(
@@ -397,10 +453,10 @@ impl SocketOps for TcpSocket {
         })
     }
 
-    fn send(&self, mut src: impl Read, _options: SendOptions) -> AxResult<usize> {
+    fn send(&self, mut src: impl Read, options: SendOptions) -> AxResult<usize> {
+        let force_nonblock = options.flags.contains(SendFlags::DONTWAIT);
         // SAFETY: `self.handle` should be initialized in a connected socket.
-        self.general.send_poller(self, || {
-            poll_interfaces();
+        self.general.send_poller_with(self, force_nonblock, || {
             self.with_smol_socket(|socket| {
                 if !socket.is_active() {
                     Err(AxError::NotConnected)
@@ -426,8 +482,8 @@ impl SocketOps for TcpSocket {
             return Err(AxError::NotConnected);
         }
         let connected = self.state() == State::Connected;
-        self.general.recv_poller(self, || {
-            poll_interfaces();
+        let force_nonblock = options.flags.contains(RecvFlags::DONTWAIT);
+        self.general.recv_poller_with(self, force_nonblock, || {
             self.with_smol_socket(|socket| {
                 let recv_queue = socket.recv_queue();
                 // A closed TCP socket can still hold unread data; drain it before
@@ -532,10 +588,41 @@ impl Pollable for TcpSocket {
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
         if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
-            self.general.register_waker(context.waker());
+            let state = self.state();
+            self.with_smol_socket(|socket| {
+                // WakerRegistration consumes its waker on wake, so re-arm the
+                // fixed socket-set waker on every poll registration.
+                if events.intersects(IoEvents::IN | IoEvents::RDHUP) {
+                    socket.register_recv_waker(&self.smol_waker);
+                }
+                if events.contains(IoEvents::OUT) {
+                    socket.register_send_waker(&self.smol_waker);
+                }
+            });
+            self.waiters.register(context.waker());
+            if state == State::Listening && events.contains(IoEvents::IN) {
+                LISTEN_TABLE.register_accept_waker(context.waker());
+            }
+            self.general.register_io_waker(context.waker());
         }
         if events.contains(IoEvents::RDHUP) {
             self.poll_rx_closed.register(context.waker());
+        }
+    }
+
+    fn unregister(&self, waker: &Waker, events: IoEvents) {
+        if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
+            self.waiters.unregister(waker);
+            if events.contains(IoEvents::IN) {
+                // State may have transitioned from Listening to Closed before
+                // cleanup; always remove from the global accept set (no-op if
+                // this wait was not an accept waiter).
+                LISTEN_TABLE.unregister_accept_waker(waker);
+            }
+            self.general.unregister_io_waker(waker);
+        }
+        if events.contains(IoEvents::RDHUP) {
+            self.poll_rx_closed.unregister(waker);
         }
     }
 }

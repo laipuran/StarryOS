@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::task::Context;
+use core::task::{Context, Waker};
 
 use axerrno::{AxError, AxResult, ax_bail, ax_err_type};
 use axio::prelude::*;
@@ -223,8 +223,9 @@ impl VsockTransportOps for VsockStreamTransport {
 
     fn recv(&self, mut dst: impl Write, options: RecvOptions) -> AxResult<usize> {
         let conn = self.get_connection()?;
+        let force_nonblock = options.flags.contains(RecvFlags::DONTWAIT);
 
-        self.general.recv_poller(self, || {
+        self.general.recv_poller_with(self, force_nonblock, || {
             let mut conn_guard = conn.lock();
 
             if conn_guard.rx_closed() && conn_guard.rx_buffer_used() == 0 {
@@ -360,6 +361,30 @@ impl Pollable for VsockStreamTransport {
                 ConnectionState::Connecting => {
                     if events.contains(IoEvents::OUT) {
                         conn.register_connect_poll(context);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn unregister(&self, waker: &Waker, events: IoEvents) {
+        if let Ok(conn) = self.get_connection() {
+            let mut conn = conn.lock();
+            match conn.state() {
+                ConnectionState::Listening => {
+                    if events.contains(IoEvents::IN) {
+                        conn.unregister_accept_poll(waker);
+                    }
+                }
+                ConnectionState::Connected => {
+                    if events.contains(IoEvents::IN) {
+                        conn.unregister_rx_poll(waker);
+                    }
+                }
+                ConnectionState::Connecting => {
+                    if events.contains(IoEvents::OUT) {
+                        conn.unregister_connect_poll(waker);
                     }
                 }
                 _ => {}
