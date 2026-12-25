@@ -1,5 +1,4 @@
 use alloc::collections::BTreeMap;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use axerrno::{AxError, AxResult};
 use axhal::{asm::user_copy, uspace::UserContext};
@@ -15,7 +14,7 @@ use super::{
     AsThread, CredentialIds, ProcessData, Thread, do_exit, get_process_data, get_process_group,
     get_task,
 };
-use crate::mm::{access_user_memory, check_access};
+use crate::mm::check_access;
 
 #[derive(Clone, Copy)]
 struct ZombieSignalInfo {
@@ -52,17 +51,8 @@ pub fn check_signals(
     }
 
     let mut write_user = |addr: usize, buf: &[u8]| -> bool {
-        if check_access(addr, buf.len()).is_err() {
-            return false;
-        }
-        let failed = unsafe { user_copy(addr as _, buf.as_ptr() as *const _, buf.len()) };
-        if failed == 0 {
-            return true;
-        }
-        let failed = access_user_memory(|| unsafe {
-            user_copy(addr as _, buf.as_ptr() as *const _, buf.len())
-        });
-        failed == 0
+        check_access(addr, buf.len()).is_ok()
+            && unsafe { user_copy(addr as _, buf.as_ptr() as *const _, buf.len()) == 0 }
     };
 
     let Some((signo, os_action)) = thr.signal.check_signals_signo(
@@ -139,19 +129,6 @@ pub fn has_deliverable_signal() -> bool {
 /// Returns whether the next deliverable signal requests restarting syscalls.
 pub fn should_restart_syscall() -> bool {
     pending_signal_restart() == Some(true)
-}
-
-static BLOCK_NEXT_SIGNAL_CHECK: AtomicBool = AtomicBool::new(false);
-
-pub fn block_next_signal() {
-    BLOCK_NEXT_SIGNAL_CHECK.store(true, Ordering::Relaxed);
-}
-
-pub fn unblock_next_signal() -> bool {
-    if !BLOCK_NEXT_SIGNAL_CHECK.load(Ordering::Relaxed) {
-        return false;
-    }
-    BLOCK_NEXT_SIGNAL_CHECK.swap(false, Ordering::Relaxed)
 }
 
 pub fn with_blocked_signals<R>(
