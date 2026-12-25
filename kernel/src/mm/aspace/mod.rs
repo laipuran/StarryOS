@@ -86,10 +86,19 @@ impl AddrSpace {
 
     /// Creates a new empty address space.
     pub fn new_empty(base: VirtAddr, size: usize) -> AxResult<Self> {
+        let pt = PageTable::try_new().map_err(|_| AxError::NoMemory)?;
+        #[cfg(target_arch = "loongarch64")]
+        {
+            // Without cross-CPU TLB shootdown, retaining per-ASID translations
+            // across switches is only safe on a single CPU.
+            if axhal::cpu_num() == 1 {
+                let _ = axhal::asm::register_aspace_asid(pt.root_paddr());
+            }
+        }
         Ok(Self {
             va_range: VirtAddrRange::from_start_size(base, size),
             areas: MemorySet::new(),
-            pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
+            pt,
         })
     }
 
@@ -502,5 +511,11 @@ impl fmt::Debug for AddrSpace {
 impl Drop for AddrSpace {
     fn drop(&mut self) {
         self.clear();
+        #[cfg(target_arch = "loongarch64")]
+        {
+            if axhal::cpu_num() == 1 {
+                axhal::asm::release_aspace_asid(self.pt.root_paddr());
+            }
+        }
     }
 }
