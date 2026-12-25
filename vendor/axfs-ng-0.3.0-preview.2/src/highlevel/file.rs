@@ -554,7 +554,9 @@ impl PageCacheMap {
         };
         if removed.is_some() {
             self.len -= 1;
-            let empty = self.block(block_key).is_some_and(|block| block.present == 0);
+            let empty = self
+                .block(block_key)
+                .is_some_and(|block| block.present == 0);
             if empty {
                 if block_key < SMALL_BLOCKS {
                     self.small[block_key as usize] = None;
@@ -711,7 +713,9 @@ impl PageCacheMap {
             }
         }
         if found.is_none()
-            && let Some(off) = self.block(cursor_block).and_then(|block| block.first_from(0))
+            && let Some(off) = self
+                .block(cursor_block)
+                .and_then(|block| block.first_from(0))
             && (off as usize) < cursor_off
         {
             found = Some((cursor_block, off));
@@ -960,7 +964,8 @@ fn write_into_cached_page(
 ) -> VfsResult<usize> {
     let extend = end > old_len;
     let read = match buf.read(unsafe {
-        page.data().get_unchecked_mut(page_offset..page_offset + count)
+        page.data()
+            .get_unchecked_mut(page_offset..page_offset + count)
     }) {
         Ok(read) => read,
         Err(err) => {
@@ -1029,6 +1034,18 @@ impl DiskFileData {
     }
 }
 
+/// Runs `f` with the inode's node-user-data lock held while preemption is
+/// disabled. `NodeUserData` is a plain `spin::Mutex`, so a task preempted
+/// inside this critical section would leave later lockers spinning forever on
+/// a uniprocessor.
+#[inline]
+fn with_user_data<R>(location: &Location, f: impl FnOnce(&mut axfs_ng_vfs::TypeMap) -> R) -> R {
+    let preempt_lock = kspin::SpinNoPreempt::new(());
+    let _preempt_guard = preempt_lock.lock();
+    let mut guard = location.user_data();
+    f(&mut guard)
+}
+
 impl CachedFile {
     /// Returns an existing cached file for `location`, or creates a new one.
     pub fn get_or_create(location: Location) -> Self {
@@ -1040,19 +1057,17 @@ impl CachedFile {
             .and_then(|file| file.length_cache());
 
         let shared = if in_memory {
-            let mut guard = location.user_data();
-            let length_cache = length_cache.clone();
-            let data = guard.get_or_insert_with(|| {
-                InMemoryFileData(Arc::new(CachedFileShared::new(length_cache)))
-            });
-            let shared = data.0.clone();
-            drop(guard);
-            shared
+            with_user_data(&location, |guard| {
+                let length_cache = length_cache.clone();
+                let data = guard.get_or_insert_with(|| {
+                    InMemoryFileData(Arc::new(CachedFileShared::new(length_cache)))
+                });
+                data.0.clone()
+            })
         } else {
-            let data = {
-                let mut guard = location.user_data();
+            let data = with_user_data(&location, |guard| {
                 guard.get_or_insert_with(DiskFileData::new)
-            };
+            });
             let mut slot = data.0.lock();
             let existing = DiskFileData::upgrade(slot.as_ref());
             if let Some(shared) = existing {
@@ -1243,7 +1258,8 @@ impl CachedFile {
         };
         if !self.in_memory {
             let page_start = pn as u64 * PAGE_SIZE as u64;
-            let valid = (self.file_len(file)?.saturating_sub(page_start)).min(PAGE_SIZE as u64) as usize;
+            let valid =
+                (self.file_len(file)?.saturating_sub(page_start)).min(PAGE_SIZE as u64) as usize;
             if valid < PAGE_SIZE {
                 // Do not expose unwritten/uninitialized tail through mmap.
                 page.data()[valid..].fill(0);
@@ -1305,13 +1321,15 @@ impl CachedFile {
         let mut page_offset = (range.start % PAGE_SIZE as u64) as usize;
         for pn in start_page..end_page {
             let page_start = pn as u64 * PAGE_SIZE as u64;
-            let skip_read =
-                old_len_for_missing.is_some_and(|old_len| page_start >= old_len);
+            let skip_read = old_len_for_missing.is_some_and(|old_len| page_start >= old_len);
 
             let mut guard = self.shared.page_cache.lock();
             let page = match guard.get_mut(pn) {
                 Some(page) => page,
-                None => self.page_or_insert(file, &mut guard, pn, skip_read, true, true)?.0,
+                None => {
+                    self.page_or_insert(file, &mut guard, pn, skip_read, true, true)?
+                        .0
+                }
             };
 
             initial = page_each(
@@ -1351,9 +1369,7 @@ impl CachedFile {
             let mut guard = self.shared.page_cache.lock();
             if let Some(page) = guard.get_mut(page_key) {
                 // Single-page branch guarantees the range stays in this page.
-                let slice = unsafe {
-                    page.data().get_unchecked(page_offset..page_offset + count)
-                };
+                let slice = unsafe { page.data().get_unchecked(page_offset..page_offset + count) };
                 let read = dst.write(slice)?;
                 return Ok(read);
             }
@@ -1408,7 +1424,10 @@ impl CachedFile {
             let mut guard = self.shared.page_cache.lock();
             let page = match guard.get_mut(pn) {
                 Some(page) => page,
-                None => self.page_or_insert(file, &mut guard, pn, false, true, true)?.0,
+                None => {
+                    self.page_or_insert(file, &mut guard, pn, false, true, true)?
+                        .0
+                }
             };
             let written = dst.write(&page.data()[page_offset..page_end])?;
             total += written;
@@ -1422,12 +1441,7 @@ impl CachedFile {
 
     /// Fast single-page read from a cached disk file.
     #[inline(always)]
-    fn read_fast<F>(
-        &self,
-        offset: u64,
-        requested: usize,
-        copy: &mut F,
-    ) -> VfsResult<Option<usize>>
+    fn read_fast<F>(&self, offset: u64, requested: usize, copy: &mut F) -> VfsResult<Option<usize>>
     where
         F: FnMut(&[u8]) -> VfsResult<usize>,
     {
@@ -1465,12 +1479,7 @@ impl CachedFile {
 
     /// Fast single-page write into a cached disk file (including EOF extension).
     #[inline(always)]
-    fn write_fast<F>(
-        &self,
-        offset: u64,
-        requested: usize,
-        copy: &mut F,
-    ) -> VfsResult<Option<usize>>
+    fn write_fast<F>(&self, offset: u64, requested: usize, copy: &mut F) -> VfsResult<Option<usize>>
     where
         F: FnMut(&mut [u8]) -> VfsResult<usize>,
     {
@@ -1581,7 +1590,8 @@ impl CachedFile {
                     && let Some(page) = guard.get_mut(page_key)
                 {
                     let slice = unsafe {
-                        page.data().get_unchecked_mut(page_offset..page_offset + count)
+                        page.data()
+                            .get_unchecked_mut(page_offset..page_offset + count)
                     };
                     let read = buf.read(slice)?;
                     if read > 0 {
@@ -1610,7 +1620,8 @@ impl CachedFile {
                 && let Some(page) = guard.get_mut(page_key)
             {
                 let slice = unsafe {
-                    page.data().get_unchecked_mut(page_offset..page_offset + count)
+                    page.data()
+                        .get_unchecked_mut(page_offset..page_offset + count)
                 };
                 let read = buf.read(slice)?;
                 if read > 0 {
@@ -1660,7 +1671,8 @@ impl CachedFile {
             Some(page) => page,
             None => {
                 let skip_read = page_start >= len;
-                self.page_or_insert(file, &mut guard, page_key, skip_read, true, false)?.0
+                self.page_or_insert(file, &mut guard, page_key, skip_read, true, false)?
+                    .0
             }
         };
         write_into_cached_page(
@@ -1801,7 +1813,8 @@ impl CachedFile {
                     Some(page) => page,
                     None => {
                         let skip_read = page_start >= old_len;
-                        self.page_or_insert(file, &mut cache, page_number, skip_read, true, false)?.0
+                        self.page_or_insert(file, &mut cache, page_number, skip_read, true, false)?
+                            .0
                     }
                 };
                 unsafe {
@@ -2048,10 +2061,7 @@ impl Drop for CachedFile {
         if self.in_memory {
             return;
         }
-        let data = {
-            let guard = self.inner.user_data();
-            guard.get::<DiskFileData>()
-        };
+        let data = with_user_data(&self.inner, |guard| guard.get::<DiskFileData>());
         let Some(data) = data else {
             let last = self.shared.handles.fetch_sub(1, Ordering::AcqRel) == 1;
             if last && let Err(err) = self.sync(false) {
@@ -2137,10 +2147,9 @@ fn with_direct_coherence<T>(
     // Serialize with cached open/close and invalidate both active and parked
     // pages around direct I/O. Cached operations on already-open handles are
     // cleared before and after the direct operation.
-    let data = {
-        let mut guard = location.user_data();
+    let data = with_user_data(location, |guard| {
         guard.get_or_insert_with(DiskFileData::new)
-    };
+    });
     let mut slot = data.0.lock();
     let flush_active = |slot: &mut Option<DiskCacheState>| -> VfsResult<()> {
         if let Some(shared) = DiskFileData::upgrade(slot.as_ref()) {
@@ -2200,12 +2209,7 @@ impl FileBackend {
     }
 
     #[inline(always)]
-    fn read_fast<F>(
-        &self,
-        offset: u64,
-        requested: usize,
-        copy: &mut F,
-    ) -> VfsResult<Option<usize>>
+    fn read_fast<F>(&self, offset: u64, requested: usize, copy: &mut F) -> VfsResult<Option<usize>>
     where
         F: FnMut(&[u8]) -> VfsResult<usize>,
     {
@@ -2503,11 +2507,7 @@ impl File {
 
     /// Fast cursor read for a cached disk file; returns `None` to fall back.
     #[inline(always)]
-    pub fn read_cursor_fast<F>(
-        &self,
-        requested: usize,
-        copy: &mut F,
-    ) -> axio::Result<Option<usize>>
+    pub fn read_cursor_fast<F>(&self, requested: usize, copy: &mut F) -> axio::Result<Option<usize>>
     where
         F: FnMut(&[u8]) -> VfsResult<usize>,
     {
@@ -2600,7 +2600,9 @@ impl File {
     #[inline(always)]
     pub fn read(&self, dst: impl Write + IoBufMut) -> axio::Result<usize> {
         let flags = self.mark_flags(Self::TIME_READ);
-        if flags.bits() & (FileFlags::READ.bits() | FileFlags::PATH.bits()) != FileFlags::READ.bits() {
+        if flags.bits() & (FileFlags::READ.bits() | FileFlags::PATH.bits())
+            != FileFlags::READ.bits()
+        {
             return Err(VfsError::BadFileDescriptor.into());
         }
         if let Some(pos) = self.position.as_ref() {
@@ -2617,7 +2619,9 @@ impl File {
     #[inline(always)]
     pub fn write(&self, src: impl Read + IoBuf) -> axio::Result<usize> {
         let flags = self.mark_flags(Self::TIME_READ | Self::TIME_WRITE);
-        if flags.bits() & (FileFlags::WRITE.bits() | FileFlags::PATH.bits()) != FileFlags::WRITE.bits() {
+        if flags.bits() & (FileFlags::WRITE.bits() | FileFlags::PATH.bits())
+            != FileFlags::WRITE.bits()
+        {
             return Err(VfsError::BadFileDescriptor.into());
         }
         if let Some(pos) = self.position.as_ref() {
@@ -2723,9 +2727,10 @@ pub(crate) fn invalidate_reopen_cache_key(key: crate::fs::ext4::InodeCacheKey) {
 
 #[cfg(feature = "ext4")]
 mod reopen_cache {
+    use core::{num::NonZeroUsize, time::Duration};
+
     use super::*;
     use crate::fs::ext4::{InodeCacheKey, InodeCacheState};
-    use core::{num::NonZeroUsize, time::Duration};
 
     /// Explicit global upper bound for clean pages kept across the last close.
     const MAX_REOPEN_CACHE_PAGES: usize = 16 * 1024 * 1024 / PAGE_SIZE;
@@ -2754,10 +2759,7 @@ mod reopen_cache {
         if location.node_type() != NodeType::RegularFile {
             return None;
         }
-        let inode = location
-            .entry()
-            .downcast::<crate::fs::ext4::Inode>()
-            .ok()?;
+        let inode = location.entry().downcast::<crate::fs::ext4::Inode>().ok()?;
         Some(inode.cache_state().clone())
     }
 
@@ -2843,11 +2845,7 @@ mod reopen_cache {
         Some(parked.shared)
     }
 
-    pub(super) fn park(
-        location: &Location,
-        shared: &Arc<CachedFileShared>,
-        page_count: usize,
-    ) {
+    pub(super) fn park(location: &Location, shared: &Arc<CachedFileShared>, page_count: usize) {
         if page_count == 0 {
             return;
         }
