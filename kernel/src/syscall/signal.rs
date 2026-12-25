@@ -17,18 +17,22 @@ use linux_raw_sys::general::{
     timespec,
 };
 use starry_process::Pid;
-use starry_signal::{SignalAction, SignalActionFlags, SignalInfo, SignalSet, SignalStack, Signo};
+use starry_signal::{
+    SignalAction, SignalActionFlags, SignalInfo, SignalSet, SignalStack, Signo,
+    api::ProcessSignalManager,
+};
 use starry_vm::{VmMutPtr, VmPtr};
 
 use crate::{
-    mm::{access_user_memory, check_access},
+    mm::check_access,
     task::{
-        AsThread, block_next_signal, check_signals, processes, send_user_signal_to_process,
+        AsThread, check_signals, processes, send_user_signal_to_process,
         send_user_signal_to_process_group, send_user_signal_to_thread,
     },
     time::TimeValueLike,
 };
 
+#[inline(always)]
 pub(crate) fn check_sigset_size(size: usize) -> AxResult<()> {
     if size != size_of::<SignalSet>() && size != 0 {
         return Err(AxError::InvalidInput);
@@ -36,6 +40,7 @@ pub(crate) fn check_sigset_size(size: usize) -> AxResult<()> {
     Ok(())
 }
 
+#[inline(always)]
 fn parse_signo(signo: u32) -> AxResult<Signo> {
     let signo = u8::try_from(signo).map_err(|_| AxError::InvalidInput)?;
     Signo::from_repr(signo).ok_or(AxError::InvalidInput)
@@ -155,11 +160,7 @@ fn try_copy_user_sigaction(dst: *mut u8, src: *const u8, len: usize) -> usize {
 
 #[inline(always)]
 fn copy_user_sigaction_bytes(dst: *mut u8, src: *const u8, len: usize) -> bool {
-    if try_copy_user_sigaction(dst, src, len) == 0 {
-        return true;
-    }
-    let failed = access_user_memory(|| try_copy_user_sigaction(dst, src, len));
-    failed == 0
+    try_copy_user_sigaction(dst, src, len) == 0
 }
 
 fn read_user_sigaction(ptr: *const kernel_sigaction) -> AxResult<kernel_sigaction> {
@@ -202,21 +203,35 @@ fn kernel_sigaction_same(a: &kernel_sigaction, b: &kernel_sigaction) -> bool {
     }
 }
 
-fn write_user_sigaction(ptr: *mut kernel_sigaction, value: &kernel_sigaction) -> AxResult<()> {
+fn write_user_sigaction(
+    ptr: *mut kernel_sigaction,
+    value: *const kernel_sigaction,
+) -> AxResult<()> {
     let start = ptr as usize;
     if start & (align_of::<kernel_sigaction>() - 1) != 0 {
         return Err(AxError::BadAddress);
     }
     check_access(start, size_of::<kernel_sigaction>())?;
     // SAFETY: the region was checked above and the source is valid for its size.
-    if !copy_user_sigaction_bytes(
-        start as _,
-        (value as *const kernel_sigaction).cast(),
-        size_of::<kernel_sigaction>(),
-    ) {
+    if !copy_user_sigaction_bytes(start as _, value.cast(), size_of::<kernel_sigaction>()) {
         return Err(AxError::BadAddress);
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn replace_sigaction(
+    signal: &ProcessSignalManager,
+    signo: Signo,
+    action: SignalAction,
+) -> kernel_sigaction {
+    let mut actions = signal.actions.lock();
+    let old = actions[signo];
+    if !old.same(&action) {
+        actions.set_action(signo, action);
+    }
+    (&old).into()
 }
 
 pub fn sys_rt_sigaction(
@@ -234,29 +249,32 @@ pub fn sys_rt_sigaction(
 
     let curr = current();
     let signal = &curr.as_thread().proc_data.signal;
-    let old_kaction = signal.fast_kernel_action(signo);
+    let old_fallback;
+    let old_ptr = match signal.fast_kernel_action_ptr(signo) {
+        Some(ptr) => ptr,
+        None => {
+            old_fallback = signal.fast_kernel_action(signo);
+            &old_fallback as *const kernel_sigaction
+        }
+    };
+    // Preserve the historical same-buffer behavior: the old action is written
+    // before the new one is read from the act pointer.
     if let Some(oldact) = oldact.nullable() {
-        write_user_sigaction(oldact, &old_kaction)?;
+        write_user_sigaction(oldact, old_ptr)?;
     }
     let Some(act) = act.nullable() else {
         return Ok(0);
     };
     let new_kaction = read_user_sigaction(act)?;
-    if kernel_sigaction_same(&new_kaction, &old_kaction) {
+    if unsafe { kernel_sigaction_same(&new_kaction, &*old_ptr) } {
         return Ok(0);
     }
 
-    let action = SignalAction::from(new_kaction);
-    let mut actions = signal.actions.lock();
-    let current_old = actions[signo].clone();
-    if let Some(oldact) = oldact.nullable() {
-        let current_kaction: kernel_sigaction = (&current_old).into();
-        if !kernel_sigaction_same(&current_kaction, &old_kaction) {
-            write_user_sigaction(oldact, &current_kaction)?;
-        }
-    }
-    if !current_old.same(&action) {
-        actions.set_action(signo, action);
+    let current_old = replace_sigaction(signal, signo, SignalAction::from(new_kaction));
+    if let Some(oldact) = oldact.nullable()
+        && unsafe { !kernel_sigaction_same(&current_old, &*old_ptr) }
+    {
+        write_user_sigaction(oldact, &current_old as *const kernel_sigaction)?;
     }
     Ok(0)
 }
@@ -302,15 +320,13 @@ pub fn sys_kill(pid: i32, signo: u32) -> AxResult<isize> {
                 return Ok(0);
             }
         }
-        let sig = Some(SignalInfo::new_user(
-            parsed,
-            SI_USER as _,
-            proc_data.proc.pid(),
-        ));
-        send_user_signal_to_process(pid as _, sig)?;
-        return Ok(0);
     }
+    kill_generic(pid, signo)
+}
 
+#[cold]
+#[inline(never)]
+fn kill_generic(pid: i32, signo: u32) -> AxResult<isize> {
     let sig = make_siginfo(signo, SI_USER as _)?;
 
     match pid {
@@ -413,8 +429,10 @@ pub fn sys_rt_tgsigqueueinfo(
 }
 
 pub fn sys_rt_sigreturn(uctx: &mut UserContext) -> AxResult<isize> {
-    block_next_signal();
-    current().as_thread().signal.restore(uctx);
+    let curr = current();
+    let signal = &curr.as_thread().signal;
+    signal.block_next_signal();
+    signal.restore(uctx);
     Ok(uctx.retval() as isize)
 }
 
