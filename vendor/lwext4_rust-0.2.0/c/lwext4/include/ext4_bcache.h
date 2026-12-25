@@ -45,7 +45,6 @@ extern "C" {
 
 #include <stdint.h>
 #include <stdbool.h>
-#include <stddef.h>
 #include <misc/tree.h>
 #include <misc/queue.h>
 
@@ -92,22 +91,14 @@ struct ext4_buf {
 	/**@brief   Whether or not buffer is on dirty list.*/
 	bool on_dirty_list;
 
-	/**@brief   Whether or not buffer is on the LRU list.*/
-	bool on_lru;
-
 	/**@brief   LBA tree node*/
 	RB_ENTRY(ext4_buf) lba_node;
 
-	/**@brief   LBA hash chain link.*/
-	struct ext4_buf *hash_next;
+	/**@brief   LRU tree node*/
+	RB_ENTRY(ext4_buf) lru_node;
 
-	/**@brief   LRU list links (unreferenced buffers only).*/
-	struct ext4_buf *lru_prev;
-	struct ext4_buf *lru_next;
-
-	/**@brief   Dirty list links.*/
-	struct ext4_buf *dirty_prev;
-	struct ext4_buf *dirty_next;
+	/**@brief   Dirty list node*/
+	SLIST_ENTRY(ext4_buf) dirty_node;
 
 	/**@brief   Bitmask of inode slots whose checksum was verified. */
 	uint32_t inode_csum_valid;
@@ -172,16 +163,11 @@ struct ext4_bcache {
 	/**@brief   A tree holding all bufs*/
 	RB_HEAD(ext4_buf_lba, ext4_buf) lba_root;
 
-	/**@brief   Doubly-linked list of unreferenced bufs, oldest first.*/
-	struct ext4_buf *lru_head;
-	struct ext4_buf *lru_tail;
+	/**@brief   A tree holding unreferenced bufs*/
+	RB_HEAD(ext4_buf_lru, ext4_buf) lru_root;
 
-	/**@brief   Doubly-linked list of dirty buffers.*/
-	struct ext4_buf *dirty_head;
-	struct ext4_buf *dirty_tail;
-
-	/**@brief   Chained LBA lookup hash table.*/
-	struct ext4_buf *lba_hash[512];
+	/**@brief   A singly-linked list holding dirty buffers*/
+	SLIST_HEAD(ext4_buf_dirty, ext4_buf) dirty_list;
 };
 
 /**@brief buffer state bits
@@ -235,13 +221,7 @@ static inline void ext4_bcache_clear_dirty(struct ext4_buf *buf) {
 static inline void
 ext4_bcache_insert_dirty_node(struct ext4_bcache *bc, struct ext4_buf *buf) {
 	if (!buf->on_dirty_list) {
-		buf->dirty_prev = NULL;
-		buf->dirty_next = bc->dirty_head;
-		if (bc->dirty_head)
-			bc->dirty_head->dirty_prev = buf;
-		else
-			bc->dirty_tail = buf;
-		bc->dirty_head = buf;
+		SLIST_INSERT_HEAD(&bc->dirty_list, buf, dirty_node);
 		buf->on_dirty_list = true;
 	}
 }
@@ -252,16 +232,7 @@ ext4_bcache_insert_dirty_node(struct ext4_bcache *bc, struct ext4_buf *buf) {
 static inline void
 ext4_bcache_remove_dirty_node(struct ext4_bcache *bc, struct ext4_buf *buf) {
 	if (buf->on_dirty_list) {
-		if (buf->dirty_prev)
-			buf->dirty_prev->dirty_next = buf->dirty_next;
-		else
-			bc->dirty_head = buf->dirty_next;
-		if (buf->dirty_next)
-			buf->dirty_next->dirty_prev = buf->dirty_prev;
-		else
-			bc->dirty_tail = buf->dirty_prev;
-		buf->dirty_prev = NULL;
-		buf->dirty_next = NULL;
+		SLIST_REMOVE(&bc->dirty_list, buf, ext4_buf, dirty_node);
 		buf->on_dirty_list = false;
 	}
 }

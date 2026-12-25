@@ -100,7 +100,6 @@ pub trait BackendOps {
         old_pt: &mut PageTableCursor,
         new_pt: &mut PageTableCursor,
         new_aspace: &Arc<Mutex<AddrSpace>>,
-        copy_budget: &mut usize,
     ) -> AxResult<Backend>;
 }
 

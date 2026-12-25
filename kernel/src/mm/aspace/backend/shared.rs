@@ -106,7 +106,6 @@ impl BackendOps for SharedBackend {
         _old_pt: &mut PageTableCursor,
         _new_pt: &mut PageTableCursor,
         _new_aspace: &Arc<Mutex<AddrSpace>>,
-        _copy_budget: &mut usize,
     ) -> AxResult<Backend> {
         Ok(Backend::Shared(self.clone()))
     }

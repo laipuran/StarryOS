@@ -135,24 +135,11 @@ struct InodeCacheTable {
     entries: BTreeMap<u32, InodeCacheSlot>,
 }
 
-const NEGATIVE_NAME_MAX: usize = 64;
-
-#[derive(Clone, Copy)]
-struct NegativeLookup {
-    len: u8,
-    bytes: [u8; NEGATIVE_NAME_MAX],
-}
-
-struct NegativeLookupCache {
-    entries: BTreeMap<u32, NegativeLookup>,
-}
-
 pub struct Ext4Filesystem {
     id: u64,
     inner: Mutex<LwExt4Filesystem>,
     root_dir: OnceCell<DirEntry>,
     inode_cache: Mutex<InodeCacheTable>,
-    dir_negative: Mutex<NegativeLookupCache>,
 }
 
 impl Ext4Filesystem {
@@ -168,9 +155,6 @@ impl Ext4Filesystem {
                 next_generation: 1,
                 entries: BTreeMap::new(),
             }),
-            dir_negative: Mutex::new(NegativeLookupCache {
-                entries: BTreeMap::new(),
-            }),
         });
         let _ = fs.root_dir.set(DirEntry::new_dir(
             |this| DirNode::new(Inode::new(fs.clone(), EXT4_ROOT_INO, Some(this), false)),
@@ -181,36 +165,6 @@ impl Ext4Filesystem {
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, LwExt4Filesystem> {
         self.inner.lock()
-    }
-
-    pub(crate) fn has_negative_lookup(&self, parent: u32, name: &str) -> bool {
-        if name.len() > NEGATIVE_NAME_MAX {
-            return false;
-        }
-        let cache = self.dir_negative.lock();
-        cache.entries.get(&parent).is_some_and(|entry| {
-            entry.len as usize == name.len()
-                && &entry.bytes[..name.len()] == name.as_bytes()
-        })
-    }
-
-    pub(crate) fn remember_negative_lookup(&self, parent: u32, name: &str) {
-        if name.len() > NEGATIVE_NAME_MAX {
-            return;
-        }
-        let mut bytes = [0u8; NEGATIVE_NAME_MAX];
-        bytes[..name.len()].copy_from_slice(name.as_bytes());
-        self.dir_negative.lock().entries.insert(
-            parent,
-            NegativeLookup {
-                len: name.len() as u8,
-                bytes,
-            },
-        );
-    }
-
-    pub(crate) fn invalidate_negative_lookup(&self, parent: u32) {
-        self.dir_negative.lock().entries.remove(&parent);
     }
 
     pub(crate) fn inode_cache_state(&self, ino: u32) -> Arc<InodeCacheState> {
@@ -298,7 +252,6 @@ impl Ext4Filesystem {
 
     /// Retires an inode identity before the ext4 inode number can be reused.
     pub(crate) fn reset_inode_cache(&self, ino: u32) {
-        self.dir_negative.lock().entries.remove(&ino);
         let key = {
             let mut table = self.inode_cache.lock();
             table.entries.remove(&ino).map(|slot| {

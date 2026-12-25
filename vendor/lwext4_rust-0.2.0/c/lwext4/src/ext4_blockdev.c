@@ -369,7 +369,7 @@ int ext4_block_cache_shake(struct ext4_blockdev *bdev)
 
 	bdev->bc->dont_shake = true;
 
-	while (bdev->bc->lru_head &&
+	while (!RB_EMPTY(&bdev->bc->lru_root) &&
 		ext4_bcache_is_full(bdev->bc)) {
 
 		buf = ext4_buf_lowest_lru(bdev->bc);
@@ -620,9 +620,9 @@ int ext4_block_readbytes(struct ext4_blockdev *bdev, uint64_t off, void *buf,
 
 int ext4_block_cache_flush(struct ext4_blockdev *bdev)
 {
-	while (bdev->bc->dirty_head) {
+	while (!SLIST_EMPTY(&bdev->bc->dirty_list)) {
 		int r;
-		struct ext4_buf *buf = bdev->bc->dirty_head;
+		struct ext4_buf *buf = SLIST_FIRST(&bdev->bc->dirty_list);
 		ext4_assert(buf);
 		r = ext4_block_flush_buf(bdev, buf);
 		if (r != EOK)

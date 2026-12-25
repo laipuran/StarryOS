@@ -97,9 +97,6 @@ pub struct ThreadSignalManager {
 
     /// Encoded signal queued for immediate self delivery. Zero when unused.
     direct: AtomicU64,
-    /// Set by `rt_sigreturn` so the following user return skips checking for
-    /// another pending signal.
-    suppress_signal_check: AtomicBool,
 }
 
 impl ThreadSignalManager {
@@ -112,7 +109,6 @@ impl ThreadSignalManager {
             stack: SpinNoIrq::new(SignalStack::default()),
             possibly_has_signal: AtomicBool::new(false),
             direct: AtomicU64::new(0),
-            suppress_signal_check: AtomicBool::new(false),
         });
         proc.children.lock().push((tid, Arc::downgrade(&this)));
         proc.thread_count.fetch_add(1, Ordering::AcqRel);
@@ -156,33 +152,11 @@ impl ThreadSignalManager {
         let Some(encoded) = encode_direct(signo, code, pid) else {
             return false;
         };
-        // Only the owning thread stores here, before returning to user mode.
-        if self.direct.load(Ordering::Relaxed) != 0 {
-            return false;
-        }
-        self.direct.store(encoded, Ordering::Relaxed);
-        true
+        self.direct
+            .compare_exchange(0, encoded, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 
-    /// Marks the next user return as coming from `rt_sigreturn`, which must
-    /// skip pending-signal delivery.
-    #[inline]
-    pub fn block_next_signal(&self) {
-        self.suppress_signal_check.store(true, Ordering::Relaxed);
-    }
-
-    /// Returns and clears the `rt_sigreturn` return marker.
-    #[inline]
-    pub fn unblock_next_signal(&self) -> bool {
-        if !self.suppress_signal_check.load(Ordering::Relaxed) {
-            return false;
-        }
-        self.suppress_signal_check.store(false, Ordering::Relaxed);
-        true
-    }
-
-    #[cold]
-    #[inline(never)]
     fn stash_direct(&self, encoded: u64) {
         let sig = decode_direct(encoded);
         if !self.possibly_has_signal.load(Ordering::Relaxed)
@@ -203,36 +177,31 @@ impl ThreadSignalManager {
         mask: &SignalSet,
         delivered: &mut impl FnMut(&mut SignalInfo) -> bool,
     ) -> Option<Delivery> {
-        let encoded = self.direct.load(Ordering::Relaxed);
-        if encoded != 0 {
-            let signo = decode_direct_signo(encoded);
-            if mask.has(signo)
-                && !self.possibly_has_signal.load(Ordering::Relaxed)
-                && !self.proc.possibly_has_signal.load(Ordering::Relaxed)
-            {
-                self.direct.store(0, Ordering::Relaxed);
-                if !self.possibly_has_signal.load(Ordering::Relaxed)
+        loop {
+            let encoded = self.direct.load(Ordering::Relaxed);
+            if encoded != 0 {
+                let signo = decode_direct_signo(encoded);
+                if mask.has(signo)
+                    && !self.possibly_has_signal.load(Ordering::Relaxed)
                     && !self.proc.possibly_has_signal.load(Ordering::Relaxed)
                 {
-                    return Some(Delivery::Direct(encoded));
+                    let taken = self.direct.swap(0, Ordering::Relaxed);
+                    if taken != 0 {
+                        if !self.possibly_has_signal.load(Ordering::Relaxed)
+                            && !self.proc.possibly_has_signal.load(Ordering::Relaxed)
+                        {
+                            return Some(Delivery::Direct(taken));
+                        }
+                        self.stash_direct(taken);
+                    }
+                } else {
+                    let taken = self.direct.swap(0, Ordering::Relaxed);
+                    if taken != 0 {
+                        self.stash_direct(taken);
+                    }
                 }
-                self.stash_direct(encoded);
-            } else {
-                self.direct.store(0, Ordering::Relaxed);
-                self.stash_direct(encoded);
             }
-        }
-        self.next_delivery_queued(mask, delivered)
-    }
 
-    #[cold]
-    #[inline(never)]
-    fn next_delivery_queued(
-        &self,
-        mask: &SignalSet,
-        delivered: &mut impl FnMut(&mut SignalInfo) -> bool,
-    ) -> Option<Delivery> {
-        loop {
             let sig = if self.possibly_has_signal.load(Ordering::Relaxed) {
                 let mut pending = self.pending.lock();
                 let sig = pending.dequeue_signal(mask);
@@ -326,81 +295,9 @@ impl ThreadSignalManager {
                         .lock()
                         .set_action(signo, SignalAction::default());
                 }
-                let blocked = self.blocked.load(Ordering::Relaxed);
-                self.blocked
-                    .store(blocked | add_blocked.bits(), Ordering::Relaxed);
+                self.blocked.fetch_or(add_blocked.bits(), Ordering::Relaxed);
                 Some(SignalOSAction::Handler)
             }
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn onstack_sp(&self, uctx: &UserContext) -> usize {
-        let stack = self.stack.lock();
-        if stack.disabled() {
-            uctx.sp()
-        } else {
-            stack.sp + stack.size
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn reset_handler_on_entry(&self, signo: Signo) {
-        self.proc
-            .actions
-            .lock()
-            .set_action(signo, SignalAction::default());
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn write_siginfo_frame(
-        &self,
-        uctx: &mut UserContext,
-        restore_blocked: SignalSet,
-        delivery: &Delivery,
-        sp: usize,
-        write_user: &mut impl FnMut(usize, &[u8]) -> bool,
-    ) -> Option<usize> {
-        let layout = Layout::new::<SignalFrame>();
-        let aligned_sp = (sp - layout.size()) & !(layout.align() - 1);
-        let frame = SignalFrame {
-            ucontext: UContext::new(uctx, restore_blocked),
-            siginfo: match delivery {
-                Delivery::Full(sig) => sig.clone(),
-                Delivery::Direct(encoded) => decode_direct(*encoded),
-            },
-            saved: SavedContext::capture(uctx),
-        };
-        let bytes = unsafe {
-            slice::from_raw_parts(
-                &frame as *const SignalFrame as *const u8,
-                core::mem::size_of::<SignalFrame>(),
-            )
-        };
-        if !write_user(aligned_sp, bytes) {
-            return None;
-        }
-        uctx.set_arg1(aligned_sp + offset_of!(SignalFrame, siginfo));
-        uctx.set_arg2(aligned_sp + offset_of!(SignalFrame, ucontext));
-        Some(aligned_sp)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn handle_non_handler(&self, signo: Signo, action: &SignalAction) -> Option<SignalOSAction> {
-        match action.disposition {
-            SignalDisposition::Default => match signo.default_action() {
-                DefaultSignalAction::Terminate => Some(SignalOSAction::Terminate),
-                DefaultSignalAction::CoreDump => Some(SignalOSAction::CoreDump),
-                DefaultSignalAction::Stop => Some(SignalOSAction::Stop),
-                DefaultSignalAction::Ignore => None,
-                DefaultSignalAction::Continue => Some(SignalOSAction::Continue),
-            },
-            SignalDisposition::Ignore => None,
-            SignalDisposition::Handler(_) => None,
         }
     }
 
@@ -413,95 +310,112 @@ impl ThreadSignalManager {
         action: &SignalAction,
         write_user: &mut impl FnMut(usize, &[u8]) -> bool,
     ) -> Option<SignalOSAction> {
-        let SignalDisposition::Handler(handler) = action.disposition else {
-            return self.handle_non_handler(signo, action);
-        };
-        let flags = action.flags;
-        let sp = if flags.contains(SignalActionFlags::ONSTACK) {
-            self.onstack_sp(uctx)
-        } else {
-            uctx.sp()
-        };
-
-        let aligned_sp = if flags.contains(SignalActionFlags::SIGINFO) {
-            match self.write_siginfo_frame(uctx, restore_blocked, delivery, sp, &mut *write_user) {
-                Some(sp) => sp,
-                None => return Some(SignalOSAction::CoreDump),
-            }
-        } else {
-            let layout = Layout::new::<CompactSignalFrame>();
-            let aligned_sp = (sp - layout.size()) & !(layout.align() - 1);
-            #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-            {
-                if !crate::arch::write_compact_frame(
-                    aligned_sp,
-                    uctx,
-                    COMPACT_SIGNAL_FRAME_MAGIC,
-                    restore_blocked,
-                    &mut *write_user,
-                ) {
-                    return Some(SignalOSAction::CoreDump);
-                }
-            }
-            #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-            {
-                let frame = CompactSignalFrame {
-                    magic: COMPACT_SIGNAL_FRAME_MAGIC,
-                    saved: SavedContext::capture(uctx),
-                    sigmask: restore_blocked,
-                    mcontext: CompactMContext::new(uctx),
+        match action.disposition {
+            SignalDisposition::Default => match signo.default_action() {
+                DefaultSignalAction::Terminate => Some(SignalOSAction::Terminate),
+                DefaultSignalAction::CoreDump => Some(SignalOSAction::CoreDump),
+                DefaultSignalAction::Stop => Some(SignalOSAction::Stop),
+                DefaultSignalAction::Ignore => None,
+                DefaultSignalAction::Continue => Some(SignalOSAction::Continue),
+            },
+            SignalDisposition::Ignore => None,
+            SignalDisposition::Handler(handler) => {
+                let sp = if action.flags.contains(SignalActionFlags::ONSTACK) {
+                    let stack = self.stack.lock();
+                    if stack.disabled() {
+                        uctx.sp()
+                    } else {
+                        stack.sp + stack.size
+                    }
+                } else {
+                    uctx.sp()
                 };
-                let bytes = unsafe {
-                    slice::from_raw_parts(
-                        &frame as *const CompactSignalFrame as *const u8,
-                        core::mem::size_of::<CompactSignalFrame>(),
-                    )
+
+                let aligned_sp = if action.flags.contains(SignalActionFlags::SIGINFO) {
+                    let layout = Layout::new::<SignalFrame>();
+                    let aligned_sp = (sp - layout.size()) & !(layout.align() - 1);
+                    let frame = SignalFrame {
+                        ucontext: UContext::new(uctx, restore_blocked),
+                        siginfo: match delivery {
+                            Delivery::Full(sig) => sig.clone(),
+                            Delivery::Direct(encoded) => decode_direct(*encoded),
+                        },
+                        saved: SavedContext::capture(uctx),
+                    };
+                    let bytes = unsafe {
+                        slice::from_raw_parts(
+                            &frame as *const SignalFrame as *const u8,
+                            core::mem::size_of::<SignalFrame>(),
+                        )
+                    };
+                    if !write_user(aligned_sp, bytes) {
+                        return Some(SignalOSAction::CoreDump);
+                    }
+                    uctx.set_arg1(aligned_sp + offset_of!(SignalFrame, siginfo));
+                    uctx.set_arg2(aligned_sp + offset_of!(SignalFrame, ucontext));
+                    aligned_sp
+                } else {
+                    let layout = Layout::new::<CompactSignalFrame>();
+                    let aligned_sp = (sp - layout.size()) & !(layout.align() - 1);
+                    let frame = CompactSignalFrame {
+                        magic: COMPACT_SIGNAL_FRAME_MAGIC,
+                        saved: SavedContext::capture(uctx),
+                        sigmask: restore_blocked,
+                        mcontext: CompactMContext::new(uctx),
+                    };
+                    let bytes = unsafe {
+                        slice::from_raw_parts(
+                            &frame as *const CompactSignalFrame as *const u8,
+                            core::mem::size_of::<CompactSignalFrame>(),
+                        )
+                    };
+                    if !write_user(aligned_sp, bytes) {
+                        return Some(SignalOSAction::CoreDump);
+                    }
+                    uctx.set_arg1(0);
+                    uctx.set_arg2(0);
+                    aligned_sp
                 };
-                if !write_user(aligned_sp, bytes) {
-                    return Some(SignalOSAction::CoreDump);
+
+                uctx.set_ip(handler as usize);
+                uctx.set_sp(aligned_sp);
+                uctx.set_arg0(signo as _);
+
+                let restorer = action
+                    .restorer
+                    .map_or(self.proc.default_restorer, |f| f as _);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let new_sp = uctx.sp() - 8;
+                    let bytes = unsafe {
+                        slice::from_raw_parts(
+                            &restorer as *const usize as *const u8,
+                            core::mem::size_of::<usize>(),
+                        )
+                    };
+                    if !write_user(new_sp, bytes) {
+                        return Some(SignalOSAction::CoreDump);
+                    }
+                    uctx.set_sp(new_sp);
                 }
+                #[cfg(not(target_arch = "x86_64"))]
+                uctx.set_ra(restorer);
+
+                let mut add_blocked = action.mask;
+                if !action.flags.contains(SignalActionFlags::NODEFER) {
+                    add_blocked.add(signo);
+                }
+
+                if action.flags.contains(SignalActionFlags::RESETHAND) {
+                    self.proc
+                        .actions
+                        .lock()
+                        .set_action(signo, SignalAction::default());
+                }
+                self.blocked.fetch_or(add_blocked.bits(), Ordering::Relaxed);
+                Some(SignalOSAction::Handler)
             }
-            uctx.set_arg1(0);
-            uctx.set_arg2(0);
-            aligned_sp
-        };
-
-        uctx.set_ip(handler as usize);
-        uctx.set_sp(aligned_sp);
-        uctx.set_arg0(signo as _);
-
-        let restorer = action
-            .restorer
-            .map_or(self.proc.default_restorer, |f| f as _);
-        #[cfg(target_arch = "x86_64")]
-        {
-            let new_sp = uctx.sp() - 8;
-            let bytes = unsafe {
-                slice::from_raw_parts(
-                    &restorer as *const usize as *const u8,
-                    core::mem::size_of::<usize>(),
-                )
-            };
-            if !write_user(new_sp, bytes) {
-                return Some(SignalOSAction::CoreDump);
-            }
-            uctx.set_sp(new_sp);
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        uctx.set_ra(restorer);
-
-        let mut add_blocked = action.mask;
-        if !flags.contains(SignalActionFlags::NODEFER) {
-            add_blocked.add(signo);
-        }
-
-        if flags.contains(SignalActionFlags::RESETHAND) {
-            self.reset_handler_on_entry(signo);
-        }
-        let blocked = self.blocked.load(Ordering::Relaxed);
-        self.blocked
-            .store(blocked | add_blocked.bits(), Ordering::Relaxed);
-        Some(SignalOSAction::Handler)
     }
 
     #[cold]
@@ -600,7 +514,8 @@ impl ThreadSignalManager {
             frame.saved.restore(uctx);
             frame.mcontext.restore(uctx);
 
-            self.blocked.store(frame.sigmask.bits(), Ordering::Relaxed);
+            self.blocked
+                .store(frame.sigmask.bits(), Ordering::Relaxed);
             return;
         }
 

@@ -1060,9 +1060,6 @@ int ext4_fs_alloc_inode(struct ext4_fs *fs, struct ext4_inode_ref *inode_ref,
 int ext4_fs_free_inode(struct ext4_inode_ref *inode_ref)
 {
 	struct ext4_fs *fs = inode_ref->fs;
-	if (ext4_inode_is_type(&fs->sb, inode_ref->inode,
-			       EXT4_INODE_MODE_DIRECTORY))
-		ext4_dir_cache_clear(fs);
 	uint32_t offset;
 	uint32_t suboff;
 	int rc;
@@ -1320,11 +1317,6 @@ int ext4_fs_truncate_inode(struct ext4_inode_ref *inode_ref, uint64_t new_size)
 	uint64_t old_size = ext4_inode_get_size(sb, inode_ref->inode);
 	if (old_size == new_size)
 		return EOK;
-
-	if (ext4_inode_is_type(sb, inode_ref->inode, EXT4_INODE_MODE_DIRECTORY)) {
-		ext4_fs_invalidate_dir_hint(inode_ref->fs);
-		ext4_dir_cache_clear(inode_ref->fs);
-	}
 
 	/* It's not supported to make the larger file by truncate operation */
 	if (old_size < new_size)
