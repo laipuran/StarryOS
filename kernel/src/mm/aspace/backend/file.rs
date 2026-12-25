@@ -290,6 +290,7 @@ impl BackendOps for FileBackend {
         _old_pt: &mut PageTableCursor,
         _new_pt: &mut PageTableCursor,
         new_aspace: &Arc<Mutex<AddrSpace>>,
+        _copy_budget: &mut usize,
     ) -> AxResult<Backend> {
         let inner = Arc::new(FileBackendInner {
             start: self.0.start,

@@ -15,6 +15,10 @@ use memory_set::{MemoryArea, MemorySet};
 
 mod backend;
 
+/// Upper bound of writable private memory copied eagerly on fork instead of
+/// leaving it copy-on-write, avoiding later fault and TLB-flush costs.
+const CLONE_EAGER_COPY_BYTES: usize = 64 * 1024;
+
 pub use self::backend::*;
 
 /// The virtual memory address space.
@@ -399,6 +403,7 @@ impl AddrSpace {
         let mut guard = new_aspace.lock();
 
         let mut self_modify = self.pt.cursor();
+        let mut copy_budget = CLONE_EAGER_COPY_BYTES;
         for area in self.areas.iter() {
             let new_backend = {
                 let mut new_pt = guard.pt.cursor();
@@ -408,6 +413,7 @@ impl AddrSpace {
                     &mut self_modify,
                     &mut new_pt,
                     &new_aspace_clone,
+                    &mut copy_budget,
                 )?;
                 // The new address space has never been active, so no CPU can
                 // have cached a translation for it. Skip the cursor's TLB flush.
