@@ -8,7 +8,7 @@ use core::{
 
 use axerrno::{AxError, AxResult};
 use axfs::{FS_CONTEXT, FsContext};
-use axfs_ng_vfs::{Location, Metadata, NodeFlags};
+use axfs_ng_vfs::{Location, Metadata, NodeFlags, NodeType};
 use axio::{IoBuf, IoBufMut, Read, Seek, SeekFrom, Write};
 use axpoll::{IoEvents, Pollable};
 use axsync::Mutex;
@@ -365,7 +365,13 @@ impl FileLike for File {
 }
 impl Pollable for File {
     fn poll(&self) -> IoEvents {
-        self.inner().location().poll()
+        // Regular files are always ready for reads and writes; skip the VFS
+        // backend dispatch on this common select/poll path.
+        if self.inner().location().node_type() == NodeType::RegularFile {
+            IoEvents::IN | IoEvents::OUT
+        } else {
+            self.inner().location().poll()
+        }
     }
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {

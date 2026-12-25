@@ -457,12 +457,160 @@ static int ext4_dir_scan_block(struct ext4_sblock *sb,
 	return EOK;
 }
 
+static uint32_t ext4_dir_name_hash(const char *name, uint32_t len)
+{
+	uint32_t h = 2166136261u;
+	uint32_t i;
+	for (i = 0; i < len; ++i) {
+		h ^= (uint8_t)name[i];
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static uint32_t ext4_dir_cache_index(uint32_t parent, uint32_t hash)
+{
+	return (hash ^ (parent * 2654435761u)) &
+	       (EXT4_DIR_ENTRY_CACHE_SIZE - 1u);
+}
+
+void ext4_dir_cache_clear(struct ext4_fs *fs)
+{
+	memset(fs->dir_entry_cache, 0, sizeof(fs->dir_entry_cache));
+}
+
+void ext4_dir_cache_put(struct ext4_fs *fs, uint32_t parent, const char *name,
+			uint32_t name_len, uint64_t fblock, uint32_t offset,
+			uint32_t ino)
+{
+	if (name_len > 255 || !fblock)
+		return;
+	uint32_t h = ext4_dir_name_hash(name, name_len);
+	struct ext4_dir_entry_cache_slot *s =
+	    &fs->dir_entry_cache[ext4_dir_cache_index(parent, h)];
+	s->parent = parent;
+	s->hash = h;
+	s->fblock = fblock;
+	s->offset = offset;
+	s->ino = ino;
+	s->name_len = (uint16_t)name_len;
+}
+
+static inline bool ext4_dir_name_eq(const char *a, const char *b, uint32_t len)
+{
+	if (len == 1)
+		return a[0] == b[0];
+	if (len == 2)
+		return a[0] == b[0] && a[1] == b[1];
+	if (len <= 8) {
+		uint32_t i;
+		for (i = 0; i < len; ++i)
+			if (a[i] != b[i])
+				return false;
+		return true;
+	}
+	return memcmp(a, b, len) == 0;
+}
+
+struct ext4_dir_scan_hint {
+	uint32_t offset;
+	uint32_t cap;
+	uint8_t kind;
+};
+
+static int ext4_dir_scan_block_find(struct ext4_sblock *sb,
+				    struct ext4_block *block,
+				    size_t name_len, const char *name,
+				    struct ext4_dir_en **res_entry,
+				    struct ext4_dir_en **prev_entry,
+				    struct ext4_dir_scan_hint *hint)
+{
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	struct ext4_dir_en *de = (struct ext4_dir_en *)block->data;
+	uint8_t *limit = (uint8_t *)block->data + block_size;
+	struct ext4_dir_en *prev = NULL;
+
+	*res_entry = NULL;
+	if (prev_entry)
+		*prev_entry = NULL;
+
+	while ((uint8_t *)de < limit) {
+		if ((uint8_t *)de + sizeof(struct ext4_fake_dir_entry) > limit)
+			break;
+		uint16_t de_len = ext4_dir_en_get_entry_len(de);
+		if (de_len < sizeof(struct ext4_fake_dir_entry) ||
+		    (uint8_t *)de + de_len > limit)
+			return EINVAL;
+
+		uint32_t inode = ext4_dir_en_get_inode(de);
+		if (inode != 0) {
+			uint16_t el = ext4_dir_en_get_name_len(sb, de);
+			if (el == name_len &&
+			    (uint32_t)el <= (uint32_t)de_len -
+				(uint32_t)sizeof(struct ext4_fake_dir_entry) &&
+			    ext4_dir_name_eq(name, (const char *)de->name,
+					     (uint32_t)name_len)) {
+				*res_entry = de;
+				if (prev_entry)
+					*prev_entry = prev;
+				return EOK;
+			}
+		}
+		prev = de;
+		de = (struct ext4_dir_en *)((uint8_t *)de + de_len);
+	}
+
+	if (hint && prev) {
+		uint16_t rec_len = ext4_dir_en_get_entry_len(prev);
+		uint32_t inode = ext4_dir_en_get_inode(prev);
+		uint32_t off = (uint32_t)((uint8_t *)prev - block->data);
+		if (inode == 0) {
+			uint8_t itype = ext4_dir_en_get_inode_type(sb, prev);
+			if (itype != EXT4_DIRENTRY_DIR_CSUM) {
+				hint->cap = rec_len;
+				hint->offset = off;
+				hint->kind = 2;
+			}
+		} else {
+			uint16_t el = ext4_dir_en_get_name_len(sb, prev);
+			uint32_t sz = sizeof(struct ext4_fake_dir_entry) + el;
+			if (sz & 3u)
+				sz += 4u - (sz & 3u);
+			if ((uint32_t)rec_len > sz) {
+				hint->cap = (uint32_t)rec_len - sz;
+				hint->offset = off;
+				hint->kind = 3;
+			}
+		}
+	}
+
+	return ENOENT;
+}
+
 int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 		       uint32_t name_len, struct ext4_inode_ref *child)
 {
 	int r;
 	struct ext4_fs *fs = parent->fs;
 	struct ext4_sblock *sb = &parent->fs->sb;
+	bool hint_ok = false;
+	uint64_t hint_fblock = 0;
+	uint32_t hint_offset = 0;
+	uint32_t hint_cap = 0;
+	uint32_t hint_new_off = 0;
+	uint8_t hint_kind = 0;
+
+	if (fs->dir_hint_state && fs->dir_hint_parent == parent->index &&
+	    fs->dir_hint_name_len == name_len &&
+	    name_len <= sizeof(fs->dir_hint_name) &&
+	    memcmp(fs->dir_hint_name, name, name_len) == 0) {
+		hint_ok = true;
+		hint_fblock = fs->dir_hint_fblock;
+		hint_offset = fs->dir_hint_offset;
+		hint_cap = fs->dir_hint_cap;
+		hint_kind = fs->dir_hint_state;
+	}
+	ext4_fs_invalidate_dir_hint(fs);
 
 #if CONFIG_DIR_INDEX_ENABLE
 	/* Index adding (if allowed) */
@@ -507,6 +655,106 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 	uint32_t block_size = ext4_sb_get_block_size(sb);
 	uint64_t inode_size = ext4_inode_get_size(sb, parent->inode);
 	uint32_t total_blocks = (uint32_t)(inode_size / block_size);
+
+	if (hint_ok && (hint_kind == 2 || hint_kind == 3)) {
+		uint16_t required_len =
+		    sizeof(struct ext4_fake_dir_entry) + name_len;
+		if ((required_len % 4) != 0)
+			required_len += 4 - (required_len % 4);
+
+		if (required_len <= hint_cap &&
+		    hint_offset + sizeof(struct ext4_fake_dir_entry) <=
+			block_size) {
+			struct ext4_block hb;
+			int hr = ext4_trans_block_get(fs->bdev, &hb,
+						      hint_fblock);
+			if (hr == EOK) {
+				bool done = false;
+				struct ext4_dir_en *e =
+				    (void *)(hb.data + hint_offset);
+
+				if (hint_kind == 2) {
+					uint32_t inode =
+					    ext4_dir_en_get_inode(e);
+					uint16_t rec_len =
+					    ext4_dir_en_get_entry_len(e);
+					uint8_t itype =
+					    ext4_dir_en_get_inode_type(sb, e);
+					if (inode == 0 &&
+					    itype != EXT4_DIRENTRY_DIR_CSUM &&
+					    rec_len >= required_len &&
+					    hint_offset + rec_len <= block_size) {
+						ext4_dir_write_entry(sb, e,
+								     rec_len,
+								     child,
+								     name,
+								     name_len);
+						ext4_dir_set_csum_lazy(parent,
+								       &hb);
+						hint_new_off = hint_offset;
+						done = true;
+					}
+				} else {
+					uint32_t inode =
+					    ext4_dir_en_get_inode(e);
+					if (inode != 0) {
+						uint16_t used_len =
+						    ext4_dir_en_get_name_len(
+							sb, e);
+						uint16_t rec_len =
+						    ext4_dir_en_get_entry_len(e);
+						if (rec_len >=
+						    sizeof(struct
+							   ext4_fake_dir_entry)) {
+							uint32_t sz =
+							    sizeof(struct
+								   ext4_fake_dir_entry) +
+							    used_len;
+							if (sz & 3u)
+								sz += 4u -
+								      (sz & 3u);
+							if (used_len <=
+								rec_len -
+								    sizeof(struct ext4_fake_dir_entry) &&
+							    hint_offset + rec_len <=
+								block_size &&
+							    rec_len >= sz &&
+							    (uint32_t)rec_len - sz >=
+								required_len) {
+								struct ext4_dir_en *ne =
+								    (void *)((uint8_t *)e + sz);
+								ext4_dir_en_set_entry_len(
+								    e, (uint16_t)sz);
+								ext4_dir_write_entry(
+								    sb, ne,
+								    (uint16_t)(rec_len - sz),
+								    child, name,
+								    name_len);
+								ext4_dir_set_csum_lazy(
+								    parent, &hb);
+								hint_new_off =
+								    hint_offset +
+								    sz;
+								done = true;
+							}
+						}
+					}
+				}
+
+				int hsr = ext4_block_set(fs->bdev, &hb);
+				if (done) {
+					if (hsr == EOK)
+						ext4_dir_cache_put(
+						    fs, parent->index, name,
+						    name_len, hint_fblock,
+						    hint_new_off, child->index);
+					return hsr;
+				}
+				if (hsr != EOK)
+					return hsr;
+			}
+		}
+	}
 
 	bool has_space = false;
 	ext4_fsblk_t space_fblock = 0;
@@ -663,10 +911,19 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 {
 	int r;
 	struct ext4_sblock *sb = &parent->fs->sb;
+	struct ext4_fs *fs = parent->fs;
 
 	/* Entry clear */
 	result->block.lb_id = 0;
 	result->dentry = NULL;
+	result->prev = NULL;
+
+	if (fs->dir_hint_state &&
+	    fs->dir_hint_parent == parent->index &&
+	    fs->dir_hint_name_len == name_len &&
+	    name_len <= sizeof(fs->dir_hint_name) &&
+	    memcmp(fs->dir_hint_name, name, name_len) == 0)
+		return ENOENT;
 
 #if CONFIG_DIR_INDEX_ENABLE
 	/* Index search */
@@ -695,6 +952,58 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 	uint64_t inode_size = ext4_inode_get_size(sb, parent->inode);
 	uint32_t total_blocks = (uint32_t)(inode_size / block_size);
 
+	if (name_len <= 255) {
+		uint32_t h = ext4_dir_name_hash(name, name_len);
+		struct ext4_dir_entry_cache_slot *cs =
+		    &fs->dir_entry_cache[ext4_dir_cache_index(parent->index, h)];
+		if (cs->parent == parent->index && cs->hash == h &&
+		    cs->fblock && cs->name_len == name_len) {
+			struct ext4_block cb;
+			int cr = ext4_trans_block_get(parent->fs->bdev, &cb,
+						      cs->fblock);
+			if (cr == EOK) {
+				bool hit = false;
+				if (cs->offset +
+					sizeof(struct ext4_fake_dir_entry) <=
+				    block_size) {
+					struct ext4_dir_en *e =
+					    (void *)(cb.data + cs->offset);
+					uint32_t ino =
+					    ext4_dir_en_get_inode(e);
+					uint16_t rec_len =
+					    ext4_dir_en_get_entry_len(e);
+					if (ino != 0 && ino == cs->ino &&
+					    rec_len >=
+						sizeof(struct
+						       ext4_fake_dir_entry)) {
+						uint16_t el =
+						    ext4_dir_en_get_name_len(
+							sb, e);
+						if (el == name_len &&
+						    el <= rec_len -
+							sizeof(struct ext4_fake_dir_entry) &&
+						    ext4_dir_name_eq(
+							name,
+							(const char *)e->name,
+							name_len)) {
+							result->block = cb;
+							result->dentry = e;
+							hit = true;
+						}
+					}
+				}
+				if (hit)
+					return EOK;
+				cr = ext4_block_set(parent->fs->bdev, &cb);
+				if (cr != EOK)
+					return cr;
+			}
+		}
+	}
+
+	struct ext4_dir_scan_hint hint = {0, 0, 0};
+	ext4_fsblk_t best_fblock = 0;
+
 	/* Walk through all data blocks */
 	for (iblock = 0; iblock < total_blocks; ++iblock) {
 		/* Load block address */
@@ -718,12 +1027,22 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 		}
 
 		/* Try to find entry in block */
-		struct ext4_dir_en *res_entry;
-		r = ext4_dir_find_in_block(&b, sb, name_len, name, &res_entry);
+		struct ext4_dir_en *res_entry = NULL;
+		struct ext4_dir_en *prev_entry = NULL;
+		struct ext4_dir_scan_hint block_hint = {0, 0, 0};
+		r = ext4_dir_scan_block_find(sb, &b, name_len, name,
+					     &res_entry, &prev_entry,
+					     &block_hint);
 		if (r == EOK) {
 			result->block = b;
 			result->dentry = res_entry;
+			result->prev = prev_entry;
 			return EOK;
+		}
+
+		if (block_hint.kind != 0 && block_hint.cap > hint.cap) {
+			hint = block_hint;
+			best_fblock = fblock;
 		}
 
 		/* Entry not found - put block and continue to the next block */
@@ -731,6 +1050,16 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 		r = ext4_block_set(parent->fs->bdev, &b);
 		if (r != EOK)
 			return r;
+	}
+
+	if (name_len <= sizeof(fs->dir_hint_name)) {
+		memcpy(fs->dir_hint_name, name, name_len);
+		fs->dir_hint_name_len = name_len;
+		fs->dir_hint_parent = parent->index;
+		fs->dir_hint_fblock = best_fblock;
+		fs->dir_hint_offset = hint.offset;
+		fs->dir_hint_cap = hint.cap;
+		fs->dir_hint_state = hint.kind ? hint.kind : 1;
 	}
 
 	return ENOENT;
@@ -746,6 +1075,8 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 	if (!result->dentry || !result->block.lb_id)
 		return ENOENT;
 
+	ext4_fs_invalidate_dir_hint(parent->fs);
+
 	/* Invalidate entry */
 	ext4_dir_en_set_inode(result->dentry, 0);
 
@@ -758,7 +1089,26 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 	 */
 	if (pos != 0) {
 		uint32_t offset = 0;
+		bool merged = false;
 
+		if (result->prev &&
+		    (uint8_t *)result->prev >= result->block.data &&
+		    (uint8_t *)result->prev <
+			result->block.data + ext4_sb_get_block_size(sb)) {
+			offset = (uint32_t)((uint8_t *)result->prev -
+					    result->block.data);
+			uint16_t prev_len =
+			    ext4_dir_en_get_entry_len(result->prev);
+			if (offset + prev_len == pos) {
+				uint16_t del_len;
+				del_len = ext4_dir_en_get_entry_len(result->dentry);
+				ext4_dir_en_set_entry_len(result->prev,
+							  prev_len + del_len);
+				merged = true;
+			}
+		}
+
+		if (!merged) {
 		/* Start from the first entry in block */
 		struct ext4_dir_en *tmp_de = (void *)result->block.data;
 		uint16_t de_len = ext4_dir_en_get_entry_len(tmp_de);
@@ -776,6 +1126,7 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 		uint16_t del_len;
 		del_len = ext4_dir_en_get_entry_len(result->dentry);
 		ext4_dir_en_set_entry_len(tmp_de, de_len + del_len);
+		}
 	}
 
 	ext4_dir_set_csum_lazy(parent, &result->block);

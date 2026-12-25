@@ -49,6 +49,7 @@ impl BackendOps for LinearBackend {
         _old_pt: &mut PageTableCursor,
         _new_pt: &mut PageTableCursor,
         _new_aspace: &Arc<Mutex<AddrSpace>>,
+        _copy_budget: &mut usize,
     ) -> AxResult<Backend> {
         Ok(Backend::Linear(self.clone()))
     }

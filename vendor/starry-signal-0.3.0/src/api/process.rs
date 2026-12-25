@@ -36,6 +36,18 @@ impl FastSnapshot {
     }
 }
 
+const INVALID_ACTION_PTR: usize = usize::MAX;
+
+#[inline(always)]
+fn invalid_action_ptr() -> *mut FastSnapshot {
+    core::ptr::without_provenance_mut(INVALID_ACTION_PTR)
+}
+
+#[inline(always)]
+fn action_ptr_invalid(ptr: *mut FastSnapshot) -> bool {
+    ptr as usize == INVALID_ACTION_PTR
+}
+
 struct FastAction {
     current: AtomicPtr<FastSnapshot>,
 }
@@ -64,44 +76,61 @@ impl FastAction {
         self.current.store(ptr, Ordering::Release);
     }
 
-    fn action(&self, default: &FastSnapshot) -> SignalAction {
+    fn action(&self, default: &FastSnapshot) -> Option<SignalAction> {
         let ptr = self.current.load(Ordering::Acquire);
-        if ptr.is_null() {
-            default.action.clone()
+        if action_ptr_invalid(ptr) {
+            None
+        } else if ptr.is_null() {
+            Some(default.action)
         } else {
             // SAFETY: `keepers` retains every published snapshot until drop.
-            unsafe { (&*ptr).action.clone() }
+            Some(unsafe { (*ptr).action })
         }
     }
 
-    fn kaction(&self, default: &FastSnapshot) -> kernel_sigaction {
+    fn kaction(&self, default: &FastSnapshot) -> Option<kernel_sigaction> {
         let ptr = self.current.load(Ordering::Acquire);
-        if ptr.is_null() {
-            default.kaction
+        if action_ptr_invalid(ptr) {
+            None
+        } else if ptr.is_null() {
+            Some(default.kaction)
         } else {
             // SAFETY: `keepers` retains every published snapshot until drop.
-            unsafe { (&*ptr).kaction }
+            Some(unsafe { (*ptr).kaction })
         }
     }
 
-    fn kind(&self) -> usize {
+    fn kaction_ptr(&self, default: &FastSnapshot) -> Option<*const kernel_sigaction> {
         let ptr = self.current.load(Ordering::Acquire);
-        if ptr.is_null() {
-            0
+        if action_ptr_invalid(ptr) {
+            None
+        } else if ptr.is_null() {
+            Some(core::ptr::addr_of!(default.kaction))
+        } else {
+            // SAFETY: `keepers` retains every published snapshot until drop.
+            Some(unsafe { core::ptr::addr_of!((*ptr).kaction) })
+        }
+    }
+
+    fn kind(&self) -> Option<usize> {
+        let ptr = self.current.load(Ordering::Acquire);
+        if action_ptr_invalid(ptr) {
+            None
+        } else if ptr.is_null() {
+            Some(0)
         } else {
             // SAFETY: `keepers` retains every published snapshot until drop.
             let action = unsafe { &(*ptr).action };
-            match &action.disposition {
+            Some(match &action.disposition {
                 SignalDisposition::Default => 0,
                 SignalDisposition::Ignore => 1,
                 SignalDisposition::Handler(handler) => *handler as usize,
-            }
+            })
         }
     }
 }
 
 pub(crate) struct FastActions {
-    valid: AtomicBool,
     entries: [FastAction; 64],
     default: FastSnapshot,
     keepers: SpinNoIrq<Vec<Box<FastSnapshot>>>,
@@ -110,7 +139,6 @@ pub(crate) struct FastActions {
 impl FastActions {
     fn from_actions(actions: &[SignalAction; 64]) -> Self {
         let this = Self {
-            valid: AtomicBool::new(true),
             entries: array::from_fn(|_| FastAction::default_entry()),
             default: FastSnapshot::default_snapshot(),
             keepers: SpinNoIrq::new(Vec::new()),
@@ -123,7 +151,6 @@ impl FastActions {
 
     fn all_default() -> Self {
         Self {
-            valid: AtomicBool::new(true),
             entries: array::from_fn(|_| FastAction::default_entry()),
             default: FastSnapshot::default_snapshot(),
             keepers: SpinNoIrq::new(Vec::new()),
@@ -135,28 +162,25 @@ impl FastActions {
     }
 
     fn load(&self, signo: Signo) -> Option<SignalAction> {
-        if !self.valid.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(self.entries[signo as usize - 1].action(&self.default))
+        self.entries[signo as usize - 1].action(&self.default)
     }
 
     fn kaction(&self, signo: Signo) -> Option<kernel_sigaction> {
-        if !self.valid.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(self.entries[signo as usize - 1].kaction(&self.default))
+        self.entries[signo as usize - 1].kaction(&self.default)
+    }
+
+    fn kaction_ptr(&self, signo: Signo) -> Option<*const kernel_sigaction> {
+        self.entries[signo as usize - 1].kaction_ptr(&self.default)
     }
 
     fn kind(&self, signo: Signo) -> Option<usize> {
-        if !self.valid.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(self.entries[signo as usize - 1].kind())
+        self.entries[signo as usize - 1].kind()
     }
 
     fn invalidate(&self) {
-        self.valid.store(false, Ordering::Release);
+        for entry in &self.entries {
+            entry.current.store(invalid_action_ptr(), Ordering::Release);
+        }
     }
 }
 
@@ -239,6 +263,15 @@ pub struct ProcessSignalManager {
     pub(crate) possibly_has_signal: AtomicBool,
 }
 
+#[inline(always)]
+fn is_ignored_kind(signo: Signo, kind: usize) -> bool {
+    match kind {
+        1 => true,
+        0 => matches!(signo.default_action(), DefaultSignalAction::Ignore),
+        _ => false,
+    }
+}
+
 impl ProcessSignalManager {
     /// Creates a new process signal manager.
     pub fn new(actions: Arc<SpinNoIrq<SignalActions>>, default_restorer: usize) -> Self {
@@ -275,20 +308,28 @@ impl ProcessSignalManager {
 
     /// Returns whether the signal is effectively ignored, using the lock-free
     /// action snapshot when possible.
+    #[inline]
     pub fn fast_ignored(&self, signo: Signo) -> bool {
-        let is_ignored = |kind: usize| match kind {
-            1 => true,
-            0 => matches!(signo.default_action(), DefaultSignalAction::Ignore),
-            _ => false,
-        };
+        let ptr = self.fast.load(Ordering::Acquire);
+        // SAFETY: keepers owns every published FastActions until self drops.
+        let fast = unsafe { &*ptr };
+        if let Some(kind) = fast.kind(signo) {
+            return is_ignored_kind(signo, kind);
+        }
+        self.fast_ignored_slow(signo)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fast_ignored_slow(&self, signo: Signo) -> bool {
         for _ in 0..2 {
+            self.refresh_fast();
             let ptr = self.fast.load(Ordering::Acquire);
             // SAFETY: keepers owns every published FastActions until self drops.
             let fast = unsafe { &*ptr };
             if let Some(kind) = fast.kind(signo) {
-                return is_ignored(kind);
+                return is_ignored_kind(signo, kind);
             }
-            self.refresh_fast();
         }
         match &self.actions.lock()[signo].disposition {
             SignalDisposition::Ignore => true,
@@ -300,32 +341,86 @@ impl ProcessSignalManager {
     }
 
     /// Returns the current action without taking the action-table lock.
+    #[inline]
     pub fn fast_action(&self, signo: Signo) -> SignalAction {
+        let ptr = self.fast.load(Ordering::Acquire);
+        // SAFETY: keepers owns every published FastActions until self drops.
+        let fast = unsafe { &*ptr };
+        if let Some(action) = fast.load(signo) {
+            return action;
+        }
+        self.fast_action_slow(signo)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fast_action_slow(&self, signo: Signo) -> SignalAction {
         for _ in 0..2 {
+            self.refresh_fast();
             let ptr = self.fast.load(Ordering::Acquire);
             // SAFETY: keepers owns every published FastActions until self drops.
             let fast = unsafe { &*ptr };
             if let Some(action) = fast.load(signo) {
                 return action;
             }
-            self.refresh_fast();
         }
         self.actions.lock()[signo].clone()
     }
 
     /// Returns the current action in kernel ABI form without taking the
     /// action-table lock.
+    #[inline]
     pub fn fast_kernel_action(&self, signo: Signo) -> kernel_sigaction {
+        let ptr = self.fast.load(Ordering::Acquire);
+        // SAFETY: keepers owns every published FastActions until self drops.
+        let fast = unsafe { &*ptr };
+        if let Some(action) = fast.kaction(signo) {
+            return action;
+        }
+        self.fast_kernel_action_slow(signo)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fast_kernel_action_slow(&self, signo: Signo) -> kernel_sigaction {
         for _ in 0..2 {
+            self.refresh_fast();
             let ptr = self.fast.load(Ordering::Acquire);
             // SAFETY: keepers owns every published FastActions until self drops.
             let fast = unsafe { &*ptr };
             if let Some(action) = fast.kaction(signo) {
                 return action;
             }
-            self.refresh_fast();
         }
         (&self.actions.lock()[signo]).into()
+    }
+
+    /// Returns a pointer to the current kernel-ABI action snapshot. The
+    /// returned storage stays valid while this manager is alive.
+    #[inline]
+    pub fn fast_kernel_action_ptr(&self, signo: Signo) -> Option<*const kernel_sigaction> {
+        let ptr = self.fast.load(Ordering::Acquire);
+        // SAFETY: keepers owns every published FastActions until self drops.
+        let fast = unsafe { &*ptr };
+        if let Some(action) = fast.kaction_ptr(signo) {
+            return Some(action);
+        }
+        self.fast_kernel_action_ptr_slow(signo)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fast_kernel_action_ptr_slow(&self, signo: Signo) -> Option<*const kernel_sigaction> {
+        for _ in 0..2 {
+            self.refresh_fast();
+            let ptr = self.fast.load(Ordering::Acquire);
+            // SAFETY: keepers owns every published FastActions until self drops.
+            let fast = unsafe { &*ptr };
+            if let Some(action) = fast.kaction_ptr(signo) {
+                return Some(action);
+            }
+        }
+        None
     }
 
     pub(crate) fn dequeue_signal(&self, mask: &SignalSet) -> Option<SignalInfo> {

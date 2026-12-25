@@ -64,12 +64,45 @@ macro_rules! gpr_copy_asm {
 }
 
 core::arch::global_asm!(gpr_copy_asm!(
-    0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160,
-    168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168,
+    176, 184, 192, 200, 208, 216, 224, 232, 240, 248
 ));
 
 unsafe extern "C" {
     fn __signal_copy_gprs(dst: *mut GeneralRegisters, src: *const GeneralRegisters);
+}
+
+core::arch::global_asm!(
+    ".section .text",
+    ".balign 4",
+    ".global __signal_store_compact_header",
+    "__signal_store_compact_header:",
+    ".Lsignal_header_magic: sd a1, 0(a0)",
+    ".Lsignal_header_saved: sd a2, 8(a0)",
+    ".Lsignal_header_mask: sd a3, 16(a0)",
+    ".Lsignal_header_pc: sd a4, 24(a0)",
+    "li a0, 0",
+    "ret",
+    ".Lsignal_header_fault:",
+    "li a0, 1",
+    "ret",
+    ".pushsection __ex_table, \"a\"",
+    ".balign 8",
+    ".quad .Lsignal_header_magic, .Lsignal_header_fault",
+    ".quad .Lsignal_header_saved, .Lsignal_header_fault",
+    ".quad .Lsignal_header_mask, .Lsignal_header_fault",
+    ".quad .Lsignal_header_pc, .Lsignal_header_fault",
+    ".popsection",
+);
+
+unsafe extern "C" {
+    fn __signal_store_compact_header(
+        dst: *mut u8,
+        magic: usize,
+        saved: usize,
+        sigmask: usize,
+        pc: usize,
+    ) -> usize;
 }
 
 #[inline(always)]
@@ -105,6 +138,39 @@ impl MContext {
         // SAFETY: both register blocks are valid for 32 words.
         unsafe { copy_general_registers(&mut uctx.regs, &self.regs) };
     }
+}
+
+/// Writes the compact handler frame directly from the live trap context.
+///
+/// The header and register block match `CompactSignalFrame` byte-for-byte.
+pub fn write_compact_frame(
+    dst: usize,
+    uctx: &UserContext,
+    magic: usize,
+    sigmask: SignalSet,
+    write_user: &mut impl FnMut(usize, &[u8]) -> bool,
+) -> bool {
+    // SAFETY: the live register block is initialized and bounded by its size.
+    let regs = unsafe {
+        core::slice::from_raw_parts(
+            (&uctx.regs as *const GeneralRegisters).cast::<u8>(),
+            core::mem::size_of::<GeneralRegisters>(),
+        )
+    };
+    if !write_user(dst + 32, regs) {
+        return false;
+    }
+    let saved = SavedContext::capture(uctx).0;
+    let stored = unsafe {
+        __signal_store_compact_header(
+            dst as *mut u8,
+            magic,
+            saved,
+            sigmask.bits() as usize,
+            uctx.sepc,
+        )
+    };
+    stored == 0
 }
 
 /// Register state stored in the compact handler frame used when the handler
