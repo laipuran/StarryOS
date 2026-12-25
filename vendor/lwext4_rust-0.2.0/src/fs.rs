@@ -156,18 +156,24 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
         let mut parent_ref = self.inode_ref(parent)?;
         if let Err(err) = parent_ref.add_entry(name, &mut child) {
+            unsafe { ext4_inode_set_del_time(child.inner.inode, u32::MAX); }
+            child.mark_dirty();
             let _ = child.free_inode();
             return Err(err);
         }
         if ty == InodeType::Directory {
             if let Err(err) = child.add_entry(".", &mut self.clone_ref(&child)) {
                 let _ = parent_ref.remove_entry(name, &mut child);
+                unsafe { ext4_inode_set_del_time(child.inner.inode, u32::MAX); }
+                child.mark_dirty();
                 let _ = child.free_inode();
                 return Err(err);
             }
             if let Err(err) = child.add_entry("..", &mut parent_ref) {
                 let _ = child.remove_entry(".", &mut self.clone_ref(&child));
                 let _ = parent_ref.remove_entry(name, &mut child);
+                unsafe { ext4_inode_set_del_time(child.inner.inode, u32::MAX); }
+                child.mark_dirty();
                 let _ = child.free_inode();
                 return Err(err);
             }
@@ -222,7 +228,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
     pub fn unlink(&mut self, dir: u32, name: &str) -> Ext4Result<(u32, u16, bool)> {
         let mut dir_ref = self.inode_ref(dir)?;
-        let mut lookup = self.clone_ref(&dir_ref).lookup(name)?;
+        let mut lookup = dir_ref.find_entry_borrowed(name)?;
         let child = lookup.entry().ino();
         let mut child_ref = self.inode_ref(child)?;
         let is_dir = child_ref.is_dir();
@@ -237,7 +243,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             child_ref.truncate(bs as _)?;
         }
 
-        lookup.remove_entry_found(&mut child_ref)?;
+        lookup.remove_entry_found(&mut dir_ref, &mut child_ref)?;
         drop(lookup);
 
         if is_dir {
@@ -271,6 +277,11 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     pub fn flush(&mut self) -> Ext4Result<()> {
         unsafe {
             ext4_block_cache_flush(self.bdev.inner.as_mut()).context("ext4_cache_flush")?;
+            let fs = self.inner.as_mut();
+            let r = ext4_sb_write(fs.bdev, &mut fs.sb);
+            if r != 0 {
+                return Err(Ext4Error::new(r, None));
+            }
         }
         Ok(())
     }

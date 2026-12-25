@@ -6,7 +6,7 @@ use alloc::{
 };
 use core::{
     ops::{Bound, Range},
-    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     task::Context,
 };
 
@@ -751,6 +751,8 @@ struct CachedFileShared {
     handles: AtomicUsize,
     /// Shared filesystem length hint, when the backend provides one.
     length_cache: Option<Arc<FileLengthCache>>,
+    /// A deferred logical length extension has not been materialized yet.
+    len_dirty: AtomicBool,
 }
 
 impl CachedFileShared {
@@ -760,7 +762,28 @@ impl CachedFileShared {
             evict_listeners: Mutex::new(LinkedList::default()),
             handles: AtomicUsize::new(1),
             length_cache,
+            len_dirty: AtomicBool::new(false),
         }
+    }
+
+    #[inline(always)]
+    fn mark_len_deferred(&self) {
+        self.len_dirty.store(true, Ordering::Release);
+    }
+
+    /// Materializes a deferred logical length extension once per extension.
+    fn materialize_len(&self, file: &FileNode) -> VfsResult<()> {
+        if !self.len_dirty.swap(false, Ordering::AcqRel) || !file.supports_deferred_len() {
+            return Ok(());
+        }
+        let result = (|| {
+            let len = file.len()?;
+            file.set_len(len)
+        })();
+        if result.is_err() {
+            self.len_dirty.store(true, Ordering::Release);
+        }
+        result
     }
 
     fn evict_page(&self, file: &FileNode, pn: u32, page: &mut PageCache) -> VfsResult<()> {
@@ -777,14 +800,6 @@ impl CachedFileShared {
         }
         Ok(())
     }
-}
-
-fn materialize_len(file: &FileNode) -> VfsResult<()> {
-    if !file.supports_deferred_len() {
-        return Ok(());
-    }
-    let len = file.len()?;
-    file.set_len(len)
 }
 
 fn write_page_fully(file: &FileNode, data: &[u8], offset: u64) -> VfsResult<()> {
@@ -963,9 +978,13 @@ impl CachedFile {
                 *slot = Some(DiskCacheState::Active(Arc::downgrade(&shared)));
                 drop(slot);
                 shared
+            } else if let Some(shared) = reopen_cache::take(&location) {
+                shared.handles.fetch_add(1, Ordering::Relaxed);
+                *slot = Some(DiskCacheState::Active(Arc::downgrade(&shared)));
+                drop(slot);
+                shared
             } else {
                 let shared = Arc::new(CachedFileShared::new(length_cache));
-                reopen_cache::restore(&location, &shared);
                 *slot = Some(DiskCacheState::Active(Arc::downgrade(&shared)));
                 drop(slot);
                 shared
@@ -1060,7 +1079,7 @@ impl CachedFile {
                     self.shared.evict_page(file, pn, page)?;
                 }
                 if !cache.any_dirty() {
-                    materialize_len(file)?;
+                    self.shared.materialize_len(file)?;
                 }
                 evicted = cache.pop(pn).map(|page| (pn, page));
             }
@@ -1108,9 +1127,16 @@ impl CachedFile {
             if cache.has_retired() {
                 file.notify_retired_len_update();
             }
+            if file.supports_deferred_len() {
+                self.shared.mark_len_deferred();
+            }
             return Ok(());
         }
-        file.set_len_deferred(new_len)
+        let result = file.set_len_deferred(new_len);
+        if result.is_ok() && file.supports_deferred_len() {
+            self.shared.mark_len_deferred();
+        }
+        result
     }
 
     /// Invokes `f` with the cached page at `pn`, or `None` if it is not cached.
@@ -1129,8 +1155,10 @@ impl CachedFile {
     ) -> VfsResult<R> {
         let mut guard = self.shared.page_cache.lock();
         let file = self.inner.entry().as_file()?;
-        let (page, evicted) =
-            self.page_or_insert(file, &mut guard, pn, false, false, true)?;
+        let (page, evicted) = match guard.get_mut(pn) {
+            Some(page) => (page, None),
+            None => self.page_or_insert(file, &mut guard, pn, false, true, true)?,
+        };
         if !self.in_memory {
             let page_start = pn as u64 * PAGE_SIZE as u64;
             let valid = (self.file_len(file)?.saturating_sub(page_start)).min(PAGE_SIZE as u64) as usize;
@@ -1140,6 +1168,45 @@ impl CachedFile {
             }
         }
         f(page, evicted)
+    }
+
+    /// Invokes `f` for cached pages in `start_page..end_page`, skipping absent
+    /// pages without reading them from disk. Returns the number of pages for
+    /// which `f` returned `Ok(true)`.
+    ///
+    /// Bytes beyond the logical end of a disk-backed file are cleared before
+    /// the callback runs, matching [`Self::with_page_or_insert`].
+    pub fn with_present_pages(
+        &self,
+        start_page: u32,
+        end_page: u32,
+        mut f: impl FnMut(u32, &mut PageCache) -> VfsResult<bool>,
+    ) -> VfsResult<usize> {
+        let mut guard = self.shared.page_cache.lock();
+        let file_len = if self.in_memory {
+            0
+        } else {
+            let file = self.inner.entry().as_file()?;
+            self.file_len(file)?
+        };
+        let mut count = 0usize;
+        for pn in start_page..end_page {
+            let Some(page) = guard.get_mut(pn) else {
+                continue;
+            };
+            if !self.in_memory {
+                let page_start = pn as u64 * PAGE_SIZE as u64;
+                let valid = (file_len.saturating_sub(page_start)).min(PAGE_SIZE as u64) as usize;
+                if valid < PAGE_SIZE {
+                    // Do not expose unwritten/uninitialized tail through mmap.
+                    page.data()[valid..].fill(0);
+                }
+            }
+            if f(pn, page)? {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     #[inline(never)]
@@ -1160,7 +1227,10 @@ impl CachedFile {
                 old_len_for_missing.is_some_and(|old_len| page_start >= old_len);
 
             let mut guard = self.shared.page_cache.lock();
-            let page = self.page_or_insert(file, &mut guard, pn, skip_read, false, true)?.0;
+            let page = match guard.get_mut(pn) {
+                Some(page) => page,
+                None => self.page_or_insert(file, &mut guard, pn, skip_read, true, true)?.0,
+            };
 
             initial = page_each(
                 initial,
@@ -1206,7 +1276,7 @@ impl CachedFile {
                 return Ok(read);
             }
         }
-        self.read_at_pages(dst, offset, end)
+        self.read_at_pages(self.inner.entry().as_file()?, dst, offset, end)
     }
 
     #[inline(never)]
@@ -1241,19 +1311,31 @@ impl CachedFile {
     #[inline(never)]
     fn read_at_pages(
         &self,
+        file: &FileNode,
         mut dst: impl Write + IoBufMut,
         offset: u64,
         end: u64,
     ) -> VfsResult<usize> {
-        self.with_pages(
-            offset..end,
-            |_| Ok((0, None)),
-            |read, page, range| {
-                let len = range.end - range.start;
-                dst.write(unsafe { page.data().get_unchecked(range.start..range.end) })?;
-                Ok(read + len)
-            },
-        )
+        let start_page = (offset / PAGE_SIZE as u64) as u32;
+        let end_page = end.div_ceil(PAGE_SIZE as u64) as u32;
+        let mut page_offset = (offset % PAGE_SIZE as u64) as usize;
+        let mut total = 0usize;
+        for pn in start_page..end_page {
+            let page_start = pn as u64 * PAGE_SIZE as u64;
+            let page_end = (end - page_start).min(PAGE_SIZE as u64) as usize;
+            let mut guard = self.shared.page_cache.lock();
+            let page = match guard.get_mut(pn) {
+                Some(page) => page,
+                None => self.page_or_insert(file, &mut guard, pn, false, true, true)?.0,
+            };
+            let written = dst.write(&page.data()[page_offset..page_end])?;
+            total += written;
+            if written < page_end - page_offset {
+                break;
+            }
+            page_offset = 0;
+        }
+        Ok(total)
     }
 
     /// Fast single-page read from a cached disk file.
@@ -1815,10 +1897,37 @@ impl CachedFile {
                     pages.push((pn, page));
                 }
             }
-            materialize_len(file)?;
+            self.shared.materialize_len(file)?;
             file.sync(false)?;
         }
         Ok(pages)
+    }
+
+    /// Flushes dirty pages in place for an ext4 file whose clean pages can be
+    /// parked as-is in the bounded reopen cache. Returns the cached page count.
+    fn flush_pages_in_place(&self) -> VfsResult<usize> {
+        let file = self.inner.entry().as_file()?;
+        let mut guard = self.shared.page_cache.lock();
+        if guard.any_dirty() {
+            guard.try_for_each_mut(|pn, page| {
+                if !page.dirty {
+                    return Ok(());
+                }
+                let page_start = pn as u64 * PAGE_SIZE as u64;
+                let len = (file.len()?.saturating_sub(page_start))
+                    .min(PAGE_SIZE as u64) as usize;
+                if len > 0 {
+                    write_page_fully(file, &page.data()[..len], page_start)?;
+                }
+                page.dirty = false;
+                Ok(())
+            })?;
+        }
+        let page_count = guard.len();
+        drop(guard);
+        self.shared.materialize_len(file)?;
+        file.sync(false)?;
+        Ok(page_count)
     }
 
     fn discard_pages(&self) {
@@ -1849,7 +1958,7 @@ impl CachedFile {
                 page.dirty = false;
                 Ok(())
             })?;
-            materialize_len(file)?;
+            self.shared.materialize_len(file)?;
             file.sync(data_only)?;
             return Ok(());
         }
@@ -1866,7 +1975,7 @@ impl CachedFile {
             }
             guard.pop(pn);
         }
-        materialize_len(file)?;
+        self.shared.materialize_len(file)?;
         file.sync(data_only)?;
         Ok(())
     }
@@ -1915,10 +2024,24 @@ impl Drop for CachedFile {
             self.discard_pages();
             return;
         }
+        if reopen_cache::is_ext4_regular(&self.inner)
+            && self.shared.evict_listeners.lock().is_empty()
+        {
+            match self.flush_pages_in_place() {
+                Ok(page_count) => {
+                    *slot = None;
+                    reopen_cache::park(&self.inner, &self.shared, page_count);
+                }
+                Err(err) => {
+                    warn!("Failed to sync file on drop: {err:?}");
+                    *slot = Some(DiskCacheState::Retained(self.shared.clone()));
+                }
+            }
+            return;
+        }
         match self.flush_pages_for_close() {
-            Ok(pages) => {
+            Ok(_pages) => {
                 *slot = None;
-                reopen_cache::park(&self.inner, pages);
             }
             Err(err) => {
                 warn!("Failed to sync file on drop: {err:?}");
@@ -1941,7 +2064,7 @@ fn flush_and_clear_shared(location: &Location, shared: &Arc<CachedFileShared>) -
         }
         guard.pop(pn);
     }
-    materialize_len(file)?;
+    shared.materialize_len(file)?;
     file.sync(false)?;
     Ok(())
 }
@@ -2582,8 +2705,9 @@ mod reopen_cache {
     }
 
     struct ParkedFile {
-        pages: Vec<(u32, PageCache)>,
+        shared: Arc<CachedFileShared>,
         fingerprint: FileFingerprint,
+        page_count: usize,
     }
 
     struct ReopenCache {
@@ -2616,7 +2740,7 @@ mod reopen_cache {
 
     fn remove_key(cache: &mut ReopenCache, key: &InodeCacheKey) -> Option<ParkedFile> {
         let parked = cache.files.pop(key)?;
-        cache.total_pages = cache.total_pages.saturating_sub(parked.pages.len());
+        cache.total_pages = cache.total_pages.saturating_sub(parked.page_count);
         Some(parked)
     }
 
@@ -2634,18 +2758,18 @@ mod reopen_cache {
         invalidate_key(state.key());
     }
 
-    pub(super) fn restore(location: &Location, shared: &Arc<CachedFileShared>) {
+    pub(super) fn take(location: &Location) -> Option<Arc<CachedFileShared>> {
         let Some(state) = state_for(location) else {
-            return;
+            return None;
         };
         let version = state.version();
         if !state.is_valid() {
             invalidate_key(state.key());
-            return;
+            return None;
         }
         let Some(fingerprint) = FileFingerprint::from_location(location) else {
             invalidate_key(state.key());
-            return;
+            return None;
         };
         let key = state.key();
         let parked = with_cache(|cache| {
@@ -2655,19 +2779,19 @@ mod reopen_cache {
             }
             (parked.fingerprint == fingerprint).then_some(parked)
         });
-        if let Some(parked) = parked
-            && state.is_valid()
-            && state.version() == version
-        {
-            let mut cache = shared.page_cache.lock();
-            for (pn, page) in parked.pages {
-                cache.put(pn, page);
-            }
+        let parked = parked?;
+        if !state.is_valid() || state.version() != version {
+            return None;
         }
+        Some(parked.shared)
     }
 
-    pub(super) fn park(location: &Location, pages: Vec<(u32, PageCache)>) {
-        if pages.is_empty() {
+    pub(super) fn park(
+        location: &Location,
+        shared: &Arc<CachedFileShared>,
+        page_count: usize,
+    ) {
+        if page_count == 0 {
             return;
         }
         let Some(state) = state_for(location) else {
@@ -2680,8 +2804,7 @@ mod reopen_cache {
         let Some(fingerprint) = FileFingerprint::from_location(location) else {
             return;
         };
-        let page_count = pages.len();
-        if page_count > MAX_REOPEN_CACHE_PAGES || pages.iter().any(|(_, page)| page.dirty) {
+        if page_count > MAX_REOPEN_CACHE_PAGES {
             return;
         }
         let key = state.key();
@@ -2694,15 +2817,16 @@ mod reopen_cache {
                 let Some((_, old)) = cache.files.pop_lru() else {
                     break;
                 };
-                cache.total_pages = cache.total_pages.saturating_sub(old.pages.len());
+                cache.total_pages = cache.total_pages.saturating_sub(old.page_count);
                 drop(old);
             }
             if cache.total_pages.saturating_add(page_count) <= MAX_REOPEN_CACHE_PAGES {
                 cache.files.put(
                     key,
                     ParkedFile {
-                        pages,
+                        shared: shared.clone(),
                         fingerprint,
+                        page_count,
                     },
                 );
                 cache.total_pages += page_count;
@@ -2725,7 +2849,7 @@ mod reopen_cache {
                 let Some((_, old)) = cache.files.pop_lru() else {
                     break;
                 };
-                cache.total_pages = cache.total_pages.saturating_sub(old.pages.len());
+                cache.total_pages = cache.total_pages.saturating_sub(old.page_count);
                 drop(old);
             }
         });
@@ -2746,9 +2870,11 @@ mod reopen_cache {
 
     pub(super) fn note_change(_location: &Location) {}
 
-    pub(super) fn restore(_location: &Location, _shared: &Arc<CachedFileShared>) {}
+    pub(super) fn take(_location: &Location) -> Option<Arc<CachedFileShared>> {
+        None
+    }
 
-    pub(super) fn park(_location: &Location, _pages: Vec<(u32, PageCache)>) {}
+    pub(super) fn park(_location: &Location, _shared: &Arc<CachedFileShared>, _page_count: usize) {}
 
     pub(super) fn reclaim_pressure() {}
 }

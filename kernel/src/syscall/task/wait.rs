@@ -171,7 +171,9 @@ pub fn sys_waitpid(pid: i32, exit_code: *mut i32, options: u32) -> AxResult<isiz
         }
     };
 
-    wait_for_child(&proc_data.child_exit_event, check_children)
+    let result = wait_for_child(&proc_data.child_exit_event, check_children);
+    axtask::reap_exited_tasks();
+    result
 }
 
 pub fn sys_waitid(
@@ -279,5 +281,7 @@ pub fn sys_waitid(
         }
     };
 
-    wait_for_child(&proc_data.child_exit_event, check_children)
+    let result = wait_for_child(&proc_data.child_exit_event, check_children);
+    axtask::reap_exited_tasks();
+    result
 }

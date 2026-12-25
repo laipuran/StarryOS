@@ -108,6 +108,20 @@ struct ext4_buf {
 	uint32_t dir_csum_gen;
 	uint8_t dir_csum_pending;
 
+	/**@brief   Deferred bitmap checksum kind (0 none, 1 inode, 2 block). */
+	uint8_t bmap_csum_kind;
+	uint32_t bmap_csum_bg;
+
+	/**@brief   Deferred block group descriptor checksum state. */
+	uint8_t bg_csum_pending;
+	uint64_t bg_csum_mask;
+	uint32_t bg_csum_base;
+
+	/**@brief   Deferred inode table checksum state. */
+	uint8_t inode_csum_pending;
+	uint32_t inode_csum_mask;
+	uint32_t inode_csum_base;
+
 	/**@brief   Callback routine after a disk-write operation.
 	 * @param   bc block cache descriptor
 	 * @param   buf buffer descriptor
@@ -275,6 +289,11 @@ void ext4_bcache_invalidate_lba(struct ext4_bcache *bc,
 struct ext4_buf *
 ext4_bcache_find_get(struct ext4_bcache *bc, struct ext4_block *b,
 		     uint64_t lba);
+/**@brief Find cached buffer for a block address without touching refcounts or LRU.
+ * @param bc block cache descriptor
+ * @param lba buffer block address
+ * @return buffer descriptor or NULL if not cached */
+struct ext4_buf *ext4_bcache_peek(struct ext4_bcache *bc, uint64_t lba);
 
 /**@brief   Allocate block from block cache memory.
  *          Unreferenced block allocation is based on LRU

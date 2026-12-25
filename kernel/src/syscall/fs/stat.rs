@@ -1,8 +1,8 @@
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 use core::{
     ffi::{c_char, c_int},
     mem::MaybeUninit,
-    slice,
+    ptr, slice, str,
 };
 
 use axerrno::{AxError, AxResult};
@@ -18,54 +18,130 @@ use memory_addr::PAGE_SIZE_4K;
 use starry_vm::{VmMutPtr, VmPtr, vm_read_slice};
 
 use crate::{
-    file::{Directory, File, Pipe, get_file_like, resolve_at, resolve_at_with_check},
+    file::{
+        Directory, FdObjectRef, File, FileLike, Kstat, Pipe, get_file_like, resolve_at,
+        resolve_at_with_check, with_fd_object,
+    },
     mm::vm_load_string,
-    task::AsThread,
+    task::{AsThread, Thread},
 };
 
 const STAT_FLAGS: u32 = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE;
 
-/// Loads a NUL-terminated path argument without allocating for an empty path.
-///
-/// Reads are bounded to the next 32-byte boundary so a short string near the
-/// end of a page does not touch the following page.
-fn load_user_path(path: *const c_char) -> AxResult<Option<String>> {
-    let Some(path) = path.nullable() else {
-        return Ok(None);
-    };
-    const CHUNK_ALIGN: usize = 32;
-    const MAX_BYTES: usize = 131072;
+const INLINE_PATH_CAP: usize = 128;
 
-    let start = path as usize;
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut offset = 0usize;
-    loop {
-        let cur = start.wrapping_add(offset);
-        let end = cur.wrapping_add(1).next_multiple_of(CHUNK_ALIGN);
-        let len = end.wrapping_sub(cur);
-        let mut buf = [MaybeUninit::<u8>::uninit(); CHUNK_ALIGN];
-        vm_read_slice(cur as *const u8, &mut buf[..len])?;
-        // SAFETY: `vm_read_slice` initialized the first `len` bytes.
-        let chunk = unsafe { slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
-        if let Some(pos) = chunk.iter().position(|&b| b == 0) {
-            if offset == 0 && pos == 0 {
-                return Ok(Some(String::new()));
+/// Stack storage for a loaded path argument, avoiding heap allocation for
+/// common short paths.
+pub(super) struct UserPathBuf {
+    inline: [MaybeUninit<u8>; INLINE_PATH_CAP],
+    inline_len: usize,
+    heap: Option<Vec<u8>>,
+}
+
+impl UserPathBuf {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self {
+            inline: [MaybeUninit::uninit(); INLINE_PATH_CAP],
+            inline_len: 0,
+            heap: None,
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        if let Some(buf) = &mut self.heap {
+            buf.extend_from_slice(bytes);
+            return;
+        }
+        let len = self.inline_len;
+        if len + bytes.len() <= INLINE_PATH_CAP {
+            // SAFETY: destination has capacity for `bytes` and source is valid.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.inline.as_mut_ptr().cast::<u8>().add(len),
+                    bytes.len(),
+                );
             }
-            if offset + pos >= MAX_BYTES {
+            self.inline_len = len + bytes.len();
+        } else {
+            let mut buf = Vec::with_capacity((len + bytes.len()).max(256));
+            // SAFETY: the first `len` bytes were initialized previously.
+            unsafe {
+                buf.extend_from_slice(slice::from_raw_parts(
+                    self.inline.as_ptr().cast::<u8>(),
+                    len,
+                ));
+            }
+            buf.extend_from_slice(bytes);
+            self.heap = Some(buf);
+        }
+    }
+
+    /// Loads a NUL-terminated path argument without allocating for short paths.
+    ///
+    /// Reads are bounded to the next 32-byte boundary so a short string near the
+    /// end of a page does not touch the following page.
+    pub(super) fn load(&mut self, path: *const c_char) -> AxResult<Option<&str>> {
+        let Some(path) = path.nullable() else {
+            return Ok(None);
+        };
+        const CHUNK_ALIGN: usize = 32;
+        const MAX_BYTES: usize = 131072;
+
+        let start = path as usize;
+        let mut offset = 0usize;
+        loop {
+            let cur = start.wrapping_add(offset);
+            let end = cur.wrapping_add(1).next_multiple_of(CHUNK_ALIGN);
+            let len = end.wrapping_sub(cur);
+            let mut buf = [MaybeUninit::<u8>::uninit(); CHUNK_ALIGN];
+            vm_read_slice(cur as *const u8, &mut buf[..len])?;
+            // SAFETY: `vm_read_slice` initialized the first `len` bytes.
+            let chunk = unsafe { slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+            if let Some(pos) = chunk.iter().position(|&b| b == 0) {
+                if offset == 0 && pos == 0 {
+                    return Ok(Some(""));
+                }
+                if offset + pos >= MAX_BYTES {
+                    return Err(AxError::NameTooLong);
+                }
+                self.append(&chunk[..pos]);
+                break;
+            }
+            if offset + len >= MAX_BYTES {
                 return Err(AxError::NameTooLong);
             }
-            bytes.extend_from_slice(&chunk[..pos]);
-            break;
+            self.append(chunk);
+            offset += len;
         }
-        if offset + len >= MAX_BYTES {
-            return Err(AxError::NameTooLong);
+        if let Some(buf) = &self.heap {
+            let text = str::from_utf8(buf).map_err(|_| AxError::IllegalBytes)?;
+            Ok(Some(text))
+        } else {
+            // SAFETY: the first `inline_len` bytes were initialized above.
+            let bytes = unsafe {
+                slice::from_raw_parts(self.inline.as_ptr().cast::<u8>(), self.inline_len)
+            };
+            let text = str::from_utf8(bytes).map_err(|_| AxError::IllegalBytes)?;
+            Ok(Some(text))
         }
-        bytes.extend_from_slice(chunk);
-        offset += len;
     }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| AxError::IllegalBytes)
+}
+
+fn stat_with_path(thr: &Thread, dirfd: c_int, path: Option<&str>, flags: u32) -> AxResult<Kstat> {
+    match path {
+        None | Some("") => {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(AxError::NotFound);
+            }
+            with_fd_object(thr, dirfd, |obj| match obj {
+                FdObjectRef::File(file) => file.stat(),
+                FdObjectRef::Other(file) => file.stat(),
+            })
+        }
+        Some(path) => resolve_at(dirfd, Some(path), flags)?.stat(),
+    }
 }
 
 /// Get the file metadata by `path` and write into `statbuf`.
@@ -75,15 +151,18 @@ fn load_user_path(path: *const c_char) -> AxResult<Option<String>> {
 pub fn sys_stat(path: *const c_char, statbuf: *mut stat) -> AxResult<isize> {
     use linux_raw_sys::general::AT_FDCWD;
 
-    sys_fstatat(AT_FDCWD, path, statbuf, 0)
+    sys_fstatat(current().as_thread(), AT_FDCWD, path, statbuf, 0)
 }
 
 /// Get file metadata by `fd` and write into `statbuf`.
 ///
 /// Return 0 if success.
-pub fn sys_fstat(fd: i32, statbuf: *mut stat) -> AxResult<isize> {
-    let file = get_file_like(fd)?;
-    statbuf.vm_write(file.stat()?.into())?;
+pub fn sys_fstat(thr: &Thread, fd: i32, statbuf: *mut stat) -> AxResult<isize> {
+    let kstat = with_fd_object(thr, fd, |obj| match obj {
+        FdObjectRef::File(file) => file.stat(),
+        FdObjectRef::Other(file) => file.stat(),
+    })?;
+    statbuf.vm_write(kstat.into())?;
     Ok(0)
 }
 
@@ -94,10 +173,17 @@ pub fn sys_fstat(fd: i32, statbuf: *mut stat) -> AxResult<isize> {
 pub fn sys_lstat(path: *const c_char, statbuf: *mut stat) -> AxResult<isize> {
     use linux_raw_sys::general::{AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 
-    sys_fstatat(AT_FDCWD, path, statbuf, AT_SYMLINK_NOFOLLOW)
+    sys_fstatat(
+        current().as_thread(),
+        AT_FDCWD,
+        path,
+        statbuf,
+        AT_SYMLINK_NOFOLLOW,
+    )
 }
 
 pub fn sys_fstatat(
+    thr: &Thread,
     dirfd: i32,
     path: *const c_char,
     statbuf: *mut stat,
@@ -106,25 +192,20 @@ pub fn sys_fstatat(
     if flags & !STAT_FLAGS != 0 {
         return Err(AxError::InvalidInput);
     }
-    let path = load_user_path(path)?;
+    let mut path_buf = UserPathBuf::new();
+    let path = path_buf.load(path)?;
 
+    #[cfg(debug_assertions)]
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let kstat = match path.as_deref() {
-        None | Some("") => {
-            if flags & AT_EMPTY_PATH == 0 {
-                return Err(AxError::NotFound);
-            }
-            get_file_like(dirfd)?.stat()?
-        }
-        Some(path) => resolve_at(dirfd, Some(path), flags)?.stat()?,
-    };
+    let kstat = stat_with_path(thr, dirfd, path, flags)?;
     statbuf.vm_write(kstat.into())?;
 
     Ok(0)
 }
 
 pub fn sys_statx(
+    thr: &Thread,
     dirfd: c_int,
     path: *const c_char,
     flags: u32,
@@ -164,18 +245,12 @@ pub fn sys_statx(
     //        below), then the target file is the one referred to by the
     //        file descriptor dirfd.
 
-    let path = load_user_path(path)?;
+    let mut path_buf = UserPathBuf::new();
+    let path = path_buf.load(path)?;
+    #[cfg(debug_assertions)]
     debug!("sys_statx <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let kstat = match path.as_deref() {
-        None | Some("") => {
-            if flags & AT_EMPTY_PATH == 0 {
-                return Err(AxError::NotFound);
-            }
-            get_file_like(dirfd)?.stat()?
-        }
-        Some(path) => resolve_at(dirfd, Some(path), flags)?.stat()?,
-    };
+    let kstat = stat_with_path(thr, dirfd, path, flags)?;
     statxbuf.vm_write(kstat.into())?;
 
     Ok(0)
@@ -193,7 +268,9 @@ pub fn sys_faccessat2(dirfd: c_int, path: *const c_char, mode: u32, flags: u32) 
         return Err(AxError::InvalidInput);
     }
 
-    let path = load_user_path(path)?;
+    let mut path_buf = UserPathBuf::new();
+    let path = path_buf.load(path)?;
+    #[cfg(debug_assertions)]
     debug!("sys_faccessat2 <= dirfd: {dirfd}, path: {path:?}, mode: {mode}, flags: {flags}");
 
     if mode & !(R_OK | W_OK | X_OK) != 0 {
@@ -210,7 +287,7 @@ pub fn sys_faccessat2(dirfd: c_int, path: *const c_char, mode: u32, flags: u32) 
     let groups = proc_data.supplementary_groups();
     let mut check_search =
         |directory: &Location| check_directory_search(directory, uid, gid, &groups);
-    let file = resolve_at_with_check(dirfd, path.as_deref(), flags, &mut check_search)?;
+    let file = resolve_at_with_check(dirfd, path, flags, &mut check_search)?;
     if mode & W_OK != 0
         && let Some(loc) = file.location()
         && loc.is_read_only()

@@ -13,6 +13,9 @@ mod time;
 
 use axerrno::{AxError, LinuxError};
 use axhal::uspace::UserContext;
+#[cfg(target_arch = "x86_64")]
+use linux_raw_sys::general::timeval;
+use linux_raw_sys::general::{__kernel_fd_set, timespec};
 use syscalls::Sysno;
 
 pub use self::{
@@ -144,7 +147,7 @@ pub fn handle_syscall(uctx: &mut UserContext, thr: &Thread) {
                 uctx.arg3().into(),
                 uctx.arg4() as _,
             ),
-            _ => return handle_other_syscall(uctx, thr),
+            _ => return handle_ext_syscall(uctx, thr),
         };
         #[cfg(debug_assertions)]
         debug!("Syscall {sysno} return {result:?}");
@@ -411,19 +414,21 @@ fn handle_other_syscall(uctx: &mut UserContext, thr: &Thread) {
         ),
         #[cfg(target_arch = "x86_64")]
         Sysno::select => sys_select(
+            thr,
             uctx.arg0() as _,
-            uctx.arg1().into(),
-            uctx.arg2().into(),
-            uctx.arg3().into(),
-            uctx.arg4().into(),
+            uctx.arg1() as *mut __kernel_fd_set,
+            uctx.arg2() as *mut __kernel_fd_set,
+            uctx.arg3() as *mut __kernel_fd_set,
+            uctx.arg4() as *const timeval,
         ),
         Sysno::pselect6 => sys_pselect6(
+            thr,
             uctx.arg0() as _,
-            uctx.arg1().into(),
-            uctx.arg2().into(),
-            uctx.arg3().into(),
-            uctx.arg4().into(),
-            uctx.arg5().into(),
+            uctx.arg1() as *mut __kernel_fd_set,
+            uctx.arg2() as *mut __kernel_fd_set,
+            uctx.arg3() as *mut __kernel_fd_set,
+            uctx.arg4() as *const timespec,
+            uctx.arg5() as *const SignalSetWithSize,
         ),
         Sysno::epoll_create1 => sys_epoll_create1(uctx.arg0() as _),
         Sysno::epoll_ctl => sys_epoll_ctl(
@@ -494,11 +499,12 @@ fn handle_other_syscall(uctx: &mut UserContext, thr: &Thread) {
         // fs stat
         #[cfg(target_arch = "x86_64")]
         Sysno::stat => sys_stat(uctx.arg0() as _, uctx.arg1() as _),
-        Sysno::fstat => sys_fstat(uctx.arg0() as _, uctx.arg1() as _),
+        Sysno::fstat => sys_fstat(thr, uctx.arg0() as _, uctx.arg1() as _),
         #[cfg(target_arch = "x86_64")]
         Sysno::lstat => sys_lstat(uctx.arg0() as _, uctx.arg1() as _),
         #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
         Sysno::newfstatat => sys_fstatat(
+            thr,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
@@ -506,12 +512,14 @@ fn handle_other_syscall(uctx: &mut UserContext, thr: &Thread) {
         ),
         #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
         Sysno::fstatat => sys_fstatat(
+            thr,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
         Sysno::statx => sys_statx(
+            thr,
             uctx.arg0() as _,
             uctx.arg1() as _,
             uctx.arg2() as _,
@@ -940,4 +948,67 @@ fn handle_other_syscall(uctx: &mut UserContext, thr: &Thread) {
         let restart_ip = uctx.ip() - syscall_instruction_len;
         uctx.set_ip(restart_ip);
     }
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[inline(never)]
+fn handle_ext_syscall(uctx: &mut UserContext, thr: &Thread) {
+    const SYS_GETPID: usize = Sysno::getpid as usize;
+    const SYS_GETPPID: usize = Sysno::getppid as usize;
+    const SYS_GETTID: usize = Sysno::gettid as usize;
+    const SYS_FSTAT: usize = Sysno::fstat as usize;
+    const SYS_STATX: usize = Sysno::statx as usize;
+    const SYS_OPENAT: usize = Sysno::openat as usize;
+    const SYS_CLOSE: usize = Sysno::close as usize;
+    const SYS_PSELECT6: usize = Sysno::pselect6 as usize;
+    #[cfg(target_arch = "riscv64")]
+    const SYS_STATAT: usize = Sysno::newfstatat as usize;
+    #[cfg(target_arch = "loongarch64")]
+    const SYS_STATAT: usize = Sysno::fstatat as usize;
+
+    let nr = uctx.sysno();
+    let result = match nr {
+        SYS_GETPID => Ok(thr.proc_data.proc.pid() as isize),
+        SYS_GETPPID => thr
+            .proc_data
+            .proc
+            .parent_pid()
+            .ok_or(AxError::NoSuchProcess)
+            .map(|pid| pid as isize),
+        SYS_GETTID => Ok(thr.tid() as isize),
+        SYS_FSTAT => sys_fstat(thr, uctx.arg0() as _, uctx.arg1() as _),
+        SYS_STATAT => sys_fstatat(
+            thr,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        SYS_STATX => sys_statx(
+            thr,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+        ),
+        SYS_OPENAT => sys_openat(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        SYS_CLOSE => sys_close(uctx.arg0() as _),
+        SYS_PSELECT6 => sys_pselect6(
+            thr,
+            uctx.arg0() as _,
+            uctx.arg1() as *mut __kernel_fd_set,
+            uctx.arg2() as *mut __kernel_fd_set,
+            uctx.arg3() as *mut __kernel_fd_set,
+            uctx.arg4() as *const timespec,
+            uctx.arg5() as *const SignalSetWithSize,
+        ),
+        _ => return handle_other_syscall(uctx, thr),
+    };
+    uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);
 }

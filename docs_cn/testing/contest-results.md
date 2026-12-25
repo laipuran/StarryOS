@@ -9,9 +9,9 @@
 | 评测状态 | Accpted / 评测完成 |
 | 评测开始 | 2026-12-24 14:58:50.733514+08:00 |
 | 评测结束 | 2026-12-24 16:14:17.610368+08:00 |
-| 源码版本 | 平台未显示提交哈希；当前最新主线为 `627edcccfabde9d81852949e3201145f5291d511`。 |
+| 源码版本 | 本次提测基线为 `627edcccfabde9d81852949e3201145f5291d511`，平台未显示提交哈希。 |
 | 内核版本 | 实际加载的 ELF 哈希未核实 |
-| LTP 覆盖 | 平台结果页四组合各列出 788 项评分；串口覆盖未在平台结果中展开。 |
+| LTP 覆盖 | RV、LA 串口均显示竞赛清单请求 792 项。两份日志均在 `ltp-musl` 达到 1 MB 上限被截断，RV 截至第 527 项 `poll02`，LA 截至第 540 项 `proc01`。后续结果以平台评分为准。 |
 | LTP 明细 | 两架构的 musl、glibc 各有 788 项评分。平台均未列出清单中的 `data_space`、`ftest02`、`set_robust_list01` 和 `stack_space`。`-` 表示平台未列出该项结果，不计作零分。 |
 | 总分口径 | 总分按平台公布值记录，与分项之和不同。 |
 | 来源 | [希冀平台评测页](https://course.educg.net//pages/contest/contest_submit.jsp?contestID=z0ZUSt-KKQQ&my=false&contestCID=0#contestSubAn) |

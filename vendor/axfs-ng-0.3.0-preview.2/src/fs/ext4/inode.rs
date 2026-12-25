@@ -22,6 +22,25 @@ pub struct Inode {
     cache_length: bool,
 }
 
+fn metadata_from_attr(ino: u32, attr: &FileAttr, size: u64) -> Metadata {
+    Metadata {
+        inode: ino as _,
+        device: attr.device,
+        nlink: attr.nlink,
+        mode: NodePermission::from_bits_truncate(attr.mode as u16),
+        node_type: into_vfs_type(attr.node_type),
+        uid: attr.uid,
+        gid: attr.gid,
+        size,
+        block_size: attr.block_size,
+        blocks: attr.blocks,
+        rdev: DeviceId::default(),
+        atime: attr.atime,
+        mtime: attr.mtime,
+        ctime: attr.ctime,
+    }
+}
+
 impl Inode {
     pub(crate) fn new(
         fs: Arc<Ext4Filesystem>,
@@ -30,6 +49,16 @@ impl Inode {
         cache_length: bool,
     ) -> Arc<Self> {
         let cache = fs.inode_cache_state(ino);
+        Self::new_with_cache(fs, ino, this, cache_length, cache)
+    }
+
+    pub(crate) fn new_with_cache(
+        fs: Arc<Ext4Filesystem>,
+        ino: u32,
+        this: Option<WeakDirEntry>,
+        cache_length: bool,
+        cache: Arc<InodeCacheState>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             fs,
             ino,
@@ -162,22 +191,7 @@ impl NodeOps for Inode {
         } else {
             attr.size
         };
-        let metadata = Metadata {
-            inode: self.ino as _,
-            device: attr.device,
-            nlink: attr.nlink,
-            mode: NodePermission::from_bits_truncate(attr.mode as u16),
-            node_type: into_vfs_type(attr.node_type),
-            uid: attr.uid,
-            gid: attr.gid,
-            size,
-            block_size: attr.block_size,
-            blocks: attr.blocks,
-            rdev: DeviceId::default(),
-            atime: attr.atime,
-            mtime: attr.mtime,
-            ctime: attr.ctime,
-        };
+        let metadata = metadata_from_attr(self.ino, &attr, size);
         self.cache.set_cached_metadata(metadata.clone());
         Ok(metadata)
     }
@@ -382,11 +396,19 @@ impl DirNodeOps for Inode {
             }
         };
         let mut fs = self.fs.lock();
-        let (ino, _) = fs
+        let (ino, attr) = fs
             .create(self.ino, name, inode_type, permission.bits() as _)
             .map_err(into_vfs_err)?;
         self.fs.reset_inode_cache(ino);
         self.cache.invalidate_metadata();
+
+        let inode_cache = self.fs.inode_cache_state(ino);
+        let is_file = node_type == NodeType::RegularFile;
+        let size = if is_file { 0 } else { attr.size };
+        inode_cache.set_cached_metadata(metadata_from_attr(ino, &attr, size));
+        if is_file {
+            inode_cache.set_cached_len(0);
+        }
 
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
@@ -395,17 +417,24 @@ impl DirNodeOps for Inode {
         Ok(if node_type == NodeType::Directory {
             DirEntry::new_dir(
                 |this| {
-                    DirNode::new(Inode::new(self.fs.clone(), ino, Some(this), false))
+                    DirNode::new(Inode::new_with_cache(
+                        self.fs.clone(),
+                        ino,
+                        Some(this),
+                        false,
+                        inode_cache,
+                    ))
                 },
                 reference,
             )
         } else {
             DirEntry::new_file(
-                FileNode::new(Inode::new(
+                FileNode::new(Inode::new_with_cache(
                     self.fs.clone(),
                     ino,
                     None,
-                    node_type == NodeType::RegularFile,
+                    is_file,
+                    inode_cache,
                 )),
                 node_type,
                 reference,

@@ -9,7 +9,7 @@ use axhal::{
 };
 use axsync::Mutex;
 use enum_dispatch::enum_dispatch;
-use memory_addr::{DynPageIter, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
+use memory_addr::{DynPageIter, MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
 use memory_set::MappingBackend;
 
 mod cow;
@@ -47,37 +47,6 @@ fn dealloc_frame(frame: PhysAddr, align: PageSize) {
 
 fn pages_in(range: VirtAddrRange, align: PageSize) -> AxResult<DynPageIter<VirtAddr>> {
     DynPageIter::new(range.start, range.end, align as usize).ok_or(AxError::InvalidInput)
-}
-
-/// Calls `f` for each mapped leaf address in `range`, one `align` step at a
-/// time. Unmapped subtrees are skipped without allocating.
-pub(super) fn for_each_mapped<F>(
-    pt: &mut PageTableCursor,
-    range: VirtAddrRange,
-    align: PageSize,
-    mut f: F,
-) -> AxResult<()>
-where
-    F: FnMut(&mut PageTableCursor, VirtAddr) -> AxResult<()>,
-{
-    let _ = pages_in(range, align)?;
-    let step = align as usize;
-    let mut next = range.start;
-    while next < range.end {
-        // Dense areas hit the direct query path. Only sparse holes pay for a
-        // tree search to skip unmapped subtrees.
-        if pt.query(next).is_ok() {
-            f(pt, next)?;
-            next += step;
-            continue;
-        }
-        let Some(addr) = pt.next_leaf(next, range.end) else {
-            break;
-        };
-        f(pt, addr)?;
-        next = addr + step;
-    }
-    Ok(())
 }
 
 type PopulateCallback = Box<dyn FnOnce(&mut AddrSpace)>;
@@ -151,6 +120,31 @@ impl Backend {
             Self::File(file) => file.check_flags(flags),
             Self::Shared(shared) => shared.check_protect(flags),
             _ => Ok(()),
+        }
+    }
+
+    /// Populates the page faulting at `vaddr`, optionally mapping a window of
+    /// already-cached neighbouring pages for file-backed mappings.
+    pub(crate) fn populate_fault(
+        &self,
+        vaddr: VirtAddr,
+        flags: MappingFlags,
+        access_flags: MappingFlags,
+        area_range: VirtAddrRange,
+        pt: &mut PageTableCursor,
+    ) -> AxResult<(usize, Option<PopulateCallback>)> {
+        match self {
+            Self::File(file) => file.populate_fault(vaddr, flags, access_flags, area_range, pt),
+            _ => {
+                let page_size = BackendOps::page_size(self);
+                BackendOps::populate(
+                    self,
+                    VirtAddrRange::from_start_size(vaddr.align_down(page_size), page_size as _),
+                    flags,
+                    access_flags,
+                    pt,
+                )
+            }
         }
     }
 }

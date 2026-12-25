@@ -1723,6 +1723,25 @@ int ext4_extent_remove_space(struct ext4_inode_ref *inode_ref, ext4_lblk_t from,
 	int32_t depth = ext_depth(inode_ref->inode);
 	int32_t i;
 
+	/* Whole-file truncation of inline extents avoids path allocation. */
+	if (depth == 0 && from == 0 && to == EXT_MAX_BLOCKS) {
+		struct ext4_extent_header *eh0 = ext_inode_hdr(inode_ref->inode);
+		uint16_t cnt = to_le16(eh0->entries_count);
+		struct ext4_extent *ex = EXT_FIRST_EXTENT(eh0);
+		for (uint16_t j = 0; j < cnt; ++j, ++ex) {
+			uint16_t len = ext4_ext_get_actual_len(ex);
+			if (!len)
+				continue;
+			ret = ext4_balloc_free_blocks(inode_ref,
+					ext4_ext_pblock(ex), len);
+			if (ret != EOK)
+				return ret;
+		}
+		eh0->entries_count = to_le16(0);
+		inode_ref->dirty = true;
+		return EOK;
+	}
+
 	ret = ext4_find_extent(inode_ref, from, &path, 0);
 	if (ret != EOK)
 		goto out;
@@ -2042,6 +2061,104 @@ int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
 
 	if (blocks_count)
 		*blocks_count = 0;
+
+	/* Fast path for inline (depth zero) extents. */
+	if (ext_depth(inode_ref->inode) == 0) {
+		struct ext4_extent_header *eh0 = ext_inode_hdr(inode_ref->inode);
+		uint16_t cnt = to_le16(eh0->entries_count);
+		struct ext4_extent *first = EXT_FIRST_EXTENT(eh0);
+		struct ext4_extent *lo = first, *hi = first + cnt;
+		while (lo < hi) {
+			struct ext4_extent *mid = lo + ((hi - lo) >> 1);
+			if (to_le32(mid->first_block) <= iblock)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		if (lo > first) {
+			struct ext4_extent *ex0 = lo - 1;
+			ext4_lblk_t ee_block = to_le32(ex0->first_block);
+			uint16_t ee_len = ext4_ext_get_actual_len(ex0);
+			if (iblock >= ee_block &&
+			    iblock - ee_block < ee_len) {
+				uint32_t allocated0 =
+				    ee_len - (iblock - ee_block);
+				if (!ext4_ext_is_unwritten(ex0)) {
+					if (allocated0 > max_blocks)
+						allocated0 = max_blocks;
+					if (result)
+						*result =
+						    iblock - ee_block +
+						    ext4_ext_pblock(ex0);
+					if (blocks_count)
+						*blocks_count = allocated0;
+					return EOK;
+				}
+				if (!create) {
+					if (allocated0 > max_blocks)
+						allocated0 = max_blocks;
+					if (result)
+						*result = 0;
+					if (blocks_count)
+						*blocks_count = allocated0;
+					return EOK;
+				}
+			}
+		}
+		if (create) {
+			struct ext4_extent *last =
+			    cnt ? first + cnt - 1 : NULL;
+			ext4_lblk_t expected = 0;
+			uint16_t last_len = 0;
+			bool can_append = false;
+			if (!last) {
+				can_append = iblock == 0;
+			} else if (!ext4_ext_is_unwritten(last)) {
+				last_len = ext4_ext_get_actual_len(last);
+				expected = to_le32(last->first_block) + last_len;
+				can_append = iblock == expected;
+			}
+			if (can_append) {
+				ext4_fsblk_t goal = last ?
+				    ext4_ext_pblock(last) + last_len :
+				    ext4_fs_inode_to_goal_block(inode_ref);
+				ext4_fsblk_t newb = 0;
+				int e = ext4_balloc_alloc_block(inode_ref,
+								goal, &newb);
+				if (e != EOK)
+					return e;
+				bool merged = false;
+				if (last &&
+				    last_len < EXT4_EXT_MAX_LEN_WRITTEN &&
+				    newb == ext4_ext_pblock(last) + last_len) {
+					last->block_count =
+					    to_le16(last_len + 1);
+					merged = true;
+				} else if (cnt <
+					   to_le16(eh0->max_entries_count)) {
+					struct ext4_extent *nex = first + cnt;
+					nex->first_block = to_le32(iblock);
+					nex->block_count = to_le16(1);
+					nex->start_hi = 0;
+					ext4_ext_store_pblock(nex, newb);
+					eh0->entries_count =
+					    to_le16(cnt + 1);
+					merged = true;
+				}
+				if (!merged) {
+					ext4_balloc_free_blocks(inode_ref,
+								newb, 1);
+				} else {
+					inode_ref->dirty = true;
+					if (result)
+						*result = newb;
+					if (blocks_count)
+						*blocks_count = 1;
+					return EOK;
+				}
+			}
+		}
+	}
 
 	/* find extent for this block */
 	err = ext4_find_extent(inode_ref, iblock, &path, 0);

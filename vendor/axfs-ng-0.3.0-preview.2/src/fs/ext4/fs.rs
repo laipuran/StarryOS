@@ -20,7 +20,7 @@ use super::{
     util::{LwExt4Filesystem, into_vfs_err},
 };
 
-const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 256 };
+const EXT4_CONFIG: FsConfig = FsConfig { bcache_size: 4096 };
 
 static NEXT_FS_ID: AtomicU64 = AtomicU64::new(1);
 

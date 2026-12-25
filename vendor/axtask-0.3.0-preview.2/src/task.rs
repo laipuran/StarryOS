@@ -463,9 +463,23 @@ struct TaskStack {
     layout: Layout,
 }
 
+const STACK_POOL_MAX: usize = 4;
+static STACK_POOL: SpinNoIrq<alloc::vec::Vec<(usize, Layout)>> =
+    SpinNoIrq::new(alloc::vec::Vec::new());
+
 impl TaskStack {
     pub fn alloc(size: usize) -> Self {
         let layout = Layout::from_size_align(size, 16).unwrap();
+        let mut pool = STACK_POOL.lock();
+        if let Some(index) = pool.iter().position(|(_, pooled)| *pooled == layout) {
+            let (ptr, layout) = pool.swap_remove(index);
+            drop(pool);
+            return Self {
+                ptr: NonNull::new(ptr as *mut u8).unwrap(),
+                layout,
+            };
+        }
+        drop(pool);
         Self {
             ptr: NonNull::new(unsafe { alloc::alloc::alloc(layout) }).unwrap(),
             layout,
@@ -479,6 +493,12 @@ impl TaskStack {
 
 impl Drop for TaskStack {
     fn drop(&mut self) {
+        let mut pool = STACK_POOL.lock();
+        if pool.len() < STACK_POOL_MAX {
+            pool.push((self.ptr.as_ptr() as usize, self.layout));
+            return;
+        }
+        drop(pool);
         unsafe { alloc::alloc::dealloc(self.ptr.as_ptr(), self.layout) }
     }
 }

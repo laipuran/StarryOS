@@ -111,21 +111,32 @@ static uint32_t ext4_ialloc_bitmap_csum(struct ext4_sblock *sb,	void *bitmap)
 #endif
 
 void ext4_ialloc_set_bitmap_csum(struct ext4_sblock *sb, struct ext4_bgroup *bg,
-				 void *bitmap __unused)
+				 void *bitmap, struct ext4_buf *buf,
+				 uint32_t bgid)
 {
-	int desc_size = ext4_sb_get_desc_size(sb);
-	uint32_t csum = ext4_ialloc_bitmap_csum(sb, bitmap);
-	uint16_t lo_csum = to_le16(csum & 0xFFFF),
-		 hi_csum = to_le16(csum >> 16);
-
 	if (!ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
 		return;
 
-	/* See if we need to assign a 32bit checksum */
-	bg->inode_bitmap_csum_lo = lo_csum;
-	if (desc_size == EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE)
-		bg->inode_bitmap_csum_hi = hi_csum;
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	uint32_t desc_size = ext4_sb_get_desc_size(sb);
+	uint32_t dsc_per_block = desc_size ? block_size / desc_size : 0;
 
+	if (!buf || dsc_per_block > 64) {
+		if (buf)
+			buf->bmap_csum_kind = 0;
+		uint32_t csum = ext4_ialloc_bitmap_csum(sb, bitmap);
+		uint16_t lo_csum = to_le16(csum & 0xFFFF);
+		uint16_t hi_csum = to_le16(csum >> 16);
+		bg->inode_bitmap_csum_lo = lo_csum;
+		if (desc_size == EXT4_MAX_BLOCK_GROUP_DESCRIPTOR_SIZE)
+			bg->inode_bitmap_csum_hi = hi_csum;
+		return;
+	}
+
+	/* The checksum is computed when the dirty bitmap is flushed. */
+	buf->bmap_csum_kind = 1;
+	buf->bmap_csum_bg = bgid;
+	ext4_bcache_set_flag(buf, BC_CSUM_VALID);
 }
 
 static inline void
@@ -149,7 +160,8 @@ ext4_ialloc_verify_bitmap_csum(struct ext4_sblock *sb, struct ext4_bgroup *bg,
 	if (!ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM))
 		return true;
 
-	if (buf && ext4_bcache_test_flag(buf, BC_CSUM_VALID))
+	if (buf && (ext4_bcache_test_flag(buf, BC_CSUM_VALID) ||
+		    ext4_bcache_test_flag(buf, BC_DIRTY)))
 		return true;
 
 	desc_size = ext4_sb_get_desc_size(sb);
@@ -205,7 +217,7 @@ int ext4_ialloc_free_inode(struct ext4_fs *fs, uint32_t index, bool is_dir)
 	/* Free i-node in the bitmap */
 	uint32_t index_in_group = ext4_ialloc_inode_to_bgidx(sb, index);
 	ext4_bmap_bit_clr(b.data, index_in_group);
-	ext4_ialloc_set_bitmap_csum(sb, bg, b.data);
+	ext4_ialloc_set_bitmap_csum(sb, bg, b.data, b.buf, bg_ref.index);
 	ext4_trans_set_block_dirty(b.buf);
 	ext4_ialloc_mark_bitmap_csum_valid(sb, b.buf);
 
@@ -272,6 +284,8 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 			return rc;
 
 		struct ext4_bgroup *bg = bg_ref.block_group;
+		fs->cached_bg_id = bgid;
+		fs->cached_bg_itab = ext4_bg_get_inode_table_first_block(bg, sb);
 
 		/* Read necessary values for algorithm */
 		uint32_t free_inodes = ext4_bg_get_free_inodes_count(bg, sb);
@@ -302,8 +316,15 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 			uint32_t idx_in_bg;
 
 			inodes_in_bg = ext4_inodes_in_group_cnt(sb, bgid);
-			rc = ext4_bmap_bit_find_clr(b.data, 0, inodes_in_bg,
+			uint32_t hint = fs->inode_alloc_hint_bg == bgid ?
+					fs->inode_alloc_hint : 0;
+			if (hint >= inodes_in_bg)
+				hint = 0;
+			rc = ext4_bmap_bit_find_clr(b.data, hint, inodes_in_bg,
 						    &idx_in_bg);
+			if (rc == ENOSPC && hint != 0)
+				rc = ext4_bmap_bit_find_clr(b.data, 0, hint,
+							    &idx_in_bg);
 			/* Block group has not any free i-node */
 			if (rc == ENOSPC) {
 				rc = ext4_block_set(fs->bdev, &b);
@@ -320,10 +341,14 @@ int ext4_ialloc_alloc_inode(struct ext4_fs *fs, uint32_t *idx, bool is_dir)
 			}
 
 			ext4_bmap_bit_set(b.data, idx_in_bg);
+			fs->inode_alloc_hint_bg = bgid;
+			fs->inode_alloc_hint = idx_in_bg + 1;
+			if (fs->inode_alloc_hint >= inodes_in_bg)
+				fs->inode_alloc_hint = 0;
 
 			/* Free i-node found, save the bitmap */
-			ext4_ialloc_set_bitmap_csum(sb,bg,
-						    b.data);
+			ext4_ialloc_set_bitmap_csum(sb, bg, b.data, b.buf,
+						    bgid);
 			ext4_trans_set_block_dirty(b.buf);
 			ext4_ialloc_mark_bitmap_csum_valid(sb, b.buf);
 

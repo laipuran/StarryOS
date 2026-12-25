@@ -64,6 +64,16 @@ struct ext4_fs {
 
 	uint32_t last_inode_bg_id;
 
+	/* Cached inode table start of the most recently used block group. */
+	uint32_t cached_bg_id;
+	ext4_fsblk_t cached_bg_itab;
+
+	/* Allocation cursor hints (bit offsets within their block group). */
+	uint32_t inode_alloc_hint_bg;
+	uint32_t inode_alloc_hint;
+	uint32_t block_alloc_hint_bg;
+	uint32_t block_alloc_hint;
+
 	struct jbd_fs *jbd_fs;
 	struct jbd_journal *jbd_journal;
 	struct jbd_trans *curr_trans;
@@ -163,6 +173,29 @@ int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
  * @return Error code
  */
 int ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref);
+
+/**@brief Store the checksum of a block group descriptor.
+ * @param sb   Superblock
+ * @param bgid Block group index
+ * @param bg   Block group descriptor */
+void ext4_fs_set_bg_checksum(struct ext4_sblock *sb, uint32_t bgid,
+			     struct ext4_bgroup *bg);
+
+/**@brief Locate the cached descriptor block and byte offset for a block group.
+ * @param sb     Superblock
+ * @param bgid   Block group index
+ * @param lba    Output descriptor block address
+ * @param offset Output byte offset inside the descriptor block */
+void ext4_fs_get_bg_desc_addr(struct ext4_sblock *sb, uint32_t bgid,
+			      uint64_t *lba, uint32_t *offset);
+
+/**@brief Store the checksum of an inode in the inode table.
+ * @param sb     Superblock
+ * @param inode  Inode pointer inside a cached inode table block
+ * @param index  One-based inode number */
+void ext4_fs_set_inode_checksum_raw(struct ext4_sblock *sb,
+				    struct ext4_inode *inode,
+				    uint32_t index);
 
 /**@brief Get reference to i-node specified by index.
  * @param fs    Filesystem to find i-node on

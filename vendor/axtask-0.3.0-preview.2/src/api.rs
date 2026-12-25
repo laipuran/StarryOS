@@ -86,6 +86,14 @@ pub fn current() -> CurrentTask {
     CurrentTask::get()
 }
 
+/// Drops tasks that exited on the current CPU and are no longer referenced.
+///
+/// Called by wait paths so the reaping work stays on the waiter instead of
+/// requiring an extra scheduling round trip through the GC task.
+pub fn reap_exited_tasks() {
+    crate::run_queue::reap_exited_tasks_on_current_cpu();
+}
+
 /// Initializes the task scheduler (for the primary CPU).
 pub fn init_scheduler() {
     info!("Initialize scheduling...");
@@ -290,6 +298,7 @@ pub fn exit(exit_code: i32) -> ! {
 /// It runs an infinite loop that keeps calling [`yield_now()`].
 pub fn run_idle() -> ! {
     loop {
+        crate::run_queue::reap_exited_tasks_on_current_cpu();
         yield_now();
         #[cfg(all(
             feature = "irq",

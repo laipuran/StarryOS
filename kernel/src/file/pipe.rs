@@ -1,6 +1,6 @@
-use alloc::{borrow::Cow, collections::VecDeque, format, sync::Arc};
+use alloc::{borrow::Cow, collections::VecDeque, format, sync::Arc, vec, vec::Vec};
 use core::{
-    mem::{self, MaybeUninit},
+    mem::MaybeUninit,
     sync::atomic::{AtomicBool, Ordering},
     task::{Context, Waker},
 };
@@ -18,10 +18,6 @@ use linux_raw_sys::{
     ioctl::FIONREAD,
 };
 use memory_addr::PAGE_SIZE_4K;
-use ringbuf::{
-    HeapRb,
-    traits::{Consumer, Observer, Producer},
-};
 use starry_signal::{SignalInfo, Signo};
 use starry_vm::VmMutPtr;
 
@@ -99,8 +95,107 @@ impl Drop for WaitSet {
     }
 }
 
+struct PipeBuffer {
+    data: Vec<u8>,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl PipeBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            data: vec![0; capacity],
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.data.len()
+    }
+
+    fn occupied_len(&self) -> usize {
+        self.len
+    }
+
+    fn vacant_len(&self) -> usize {
+        self.data.len() - self.len
+    }
+
+    /// Returns the occupied bytes, contiguous first then wrapped.
+    fn as_slices(&self) -> (&[u8], &[u8]) {
+        if self.len == 0 {
+            return (&[], &[]);
+        }
+        if self.head < self.tail {
+            (&self.data[self.head..self.tail], &[])
+        } else {
+            (&self.data[self.head..], &self.data[..self.tail])
+        }
+    }
+
+    /// Returns the vacant region, contiguous first then wrapped.
+    fn vacant_slices_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+        let cap = self.data.len();
+        let vacant = cap - self.len;
+        if vacant == 0 {
+            return (&mut [], &mut []);
+        }
+        let tail = self.tail;
+        let first = (cap - tail).min(vacant);
+        if first == vacant {
+            (&mut self.data[tail..tail + first], &mut [])
+        } else {
+            let (low, high) = self.data.split_at_mut(tail);
+            (high, &mut low[..vacant - first])
+        }
+    }
+
+    fn advance_read_index(&mut self, count: usize) {
+        debug_assert!(count <= self.len);
+        let cap = self.data.len();
+        self.head += count;
+        if self.head >= cap {
+            self.head -= cap;
+        }
+        self.len -= count;
+        if self.len == 0 {
+            self.head = 0;
+            self.tail = 0;
+        }
+    }
+
+    fn advance_write_index(&mut self, count: usize) {
+        debug_assert!(self.len + count <= self.data.len());
+        let cap = self.data.len();
+        self.tail += count;
+        if self.tail >= cap {
+            self.tail -= cap;
+        }
+        self.len += count;
+    }
+
+    fn replace(&mut self, new_size: usize) {
+        let len = self.len;
+        let mut data = vec![0; new_size];
+        let (left, right) = self.as_slices();
+        if !left.is_empty() {
+            data[..left.len()].copy_from_slice(left);
+        }
+        if !right.is_empty() {
+            data[left.len()..len].copy_from_slice(right);
+        }
+        self.data = data;
+        self.head = 0;
+        self.tail = if len == new_size { 0 } else { len };
+        self.len = len;
+    }
+}
+
 struct Shared {
-    buffer: Mutex<HeapRb<u8>>,
+    buffer: Mutex<PipeBuffer>,
     closed: AtomicBool,
     poll_rx: WaitSet,
     poll_tx: WaitSet,
@@ -133,7 +228,7 @@ impl Drop for Pipe {
 impl Pipe {
     pub fn new() -> (Pipe, Pipe) {
         let shared = Arc::new(Shared {
-            buffer: Mutex::new(HeapRb::new(RING_BUFFER_INIT_SIZE)),
+            buffer: Mutex::new(PipeBuffer::new(RING_BUFFER_INIT_SIZE)),
             closed: AtomicBool::new(false),
             poll_rx: WaitSet::new(),
             poll_tx: WaitSet::new(),
@@ -183,23 +278,20 @@ impl Pipe {
     }
 
     pub fn capacity(&self) -> usize {
-        self.shared.buffer.lock().capacity().get()
+        self.shared.buffer.lock().capacity()
     }
 
     pub fn resize(&self, new_size: usize) -> AxResult<()> {
         let new_size = new_size.div_ceil(PAGE_SIZE_4K).max(1) * PAGE_SIZE_4K;
 
         let mut buffer = self.shared.buffer.lock();
-        if new_size == buffer.capacity().get() {
+        if new_size == buffer.capacity() {
             return Ok(());
         }
         if new_size < buffer.occupied_len() {
             return Err(AxError::ResourceBusy);
         }
-        let old_buffer = mem::replace(&mut *buffer, HeapRb::new(new_size));
-        let (left, right) = old_buffer.as_slices();
-        buffer.push_slice(left);
-        buffer.push_slice(right);
+        buffer.replace(new_size);
         drop(buffer);
         self.shared.poll_tx.wake();
         Ok(())
@@ -217,23 +309,38 @@ fn raise_pipe() {
 
 impl Pipe {
     fn try_read(&self, dst: &mut IoDst) -> AxResult<usize> {
-        let cons = self.shared.buffer.lock();
-        let (left, right) = cons.as_slices();
-        let mut count = dst.write(left)?;
-        if count >= left.len() {
-            count += dst.write(right)?;
-        }
+        let mut buf = self.shared.buffer.lock();
         // Check closure under the buffer lock so a writer cannot enqueue
         // its last bytes and close between the empty read and the EOF check.
-        if count == 0 {
-            return if self.closed() {
+        if buf.occupied_len() == 0 {
+            let closed = self.closed();
+            drop(buf);
+            return if closed {
                 Ok(0)
             } else {
                 Err(AxError::WouldBlock)
             };
         }
-        unsafe { cons.advance_read_index(count) };
-        drop(cons);
+        let (left, right) = buf.as_slices();
+        let left_len = left.len();
+        let mut count = 0;
+        if left_len != 0 && dst.remaining_mut() != 0 {
+            count = dst.write(left)?;
+        }
+        if count == left_len && !right.is_empty() && dst.remaining_mut() != 0 {
+            count += dst.write(right)?;
+        }
+        if count == 0 {
+            let closed = self.closed();
+            drop(buf);
+            return if closed {
+                Ok(0)
+            } else {
+                Err(AxError::WouldBlock)
+            };
+        }
+        buf.advance_read_index(count);
+        drop(buf);
         self.shared.poll_tx.wake();
         self.shared.writer.notify(POLL_OUT, None);
         Ok(count)
@@ -245,17 +352,23 @@ impl Pipe {
             return Err(AxError::BrokenPipe);
         }
         let written = {
-            let mut prod = self.shared.buffer.lock();
-            let available = prod.vacant_len();
+            let mut buf = self.shared.buffer.lock();
+            let available = buf.vacant_len();
             if available == 0 || (atomic && available < size) {
                 0
             } else {
-                let (left, right) = prod.vacant_slices_mut();
-                let mut count = src.read(unsafe { left.assume_init_mut() })?;
-                if count >= left.len() {
-                    count += src.read(unsafe { right.assume_init_mut() })?;
+                let (left, right) = buf.vacant_slices_mut();
+                let left_len = left.len();
+                let mut count = 0;
+                if left_len != 0 && src.remaining() != 0 {
+                    count = src.read(left)?;
                 }
-                unsafe { prod.advance_write_index(count) };
+                if count == left_len && !right.is_empty() && src.remaining() != 0 {
+                    count += src.read(right)?;
+                }
+                if count != 0 {
+                    buf.advance_write_index(count);
+                }
                 count
             }
         };

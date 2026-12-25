@@ -260,6 +260,8 @@ impl ProcessSignalManager {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn refresh_fast(&self) {
         let (ptr, fast) = {
             let guard = self.actions.lock();
