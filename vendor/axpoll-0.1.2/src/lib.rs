@@ -86,18 +86,18 @@ impl Inner {
         self.cursor == 0
     }
 
-    fn register(&mut self, waker: &Waker) {
+    fn register(&mut self, waker: &Waker) -> Option<Waker> {
         let slot = self.cursor % POLL_SET_CAPACITY;
-        if self.cursor >= POLL_SET_CAPACITY {
+        let old = if self.cursor >= POLL_SET_CAPACITY {
             let old = unsafe { self.entries[slot].assume_init_read() };
-            if !old.will_wake(waker) {
-                old.wake();
-            }
             self.cursor = ((slot + 1) % POLL_SET_CAPACITY) + POLL_SET_CAPACITY;
+            Some(old)
         } else {
             self.cursor += 1;
-        }
+            None
+        };
         self.entries[slot].write(waker.clone());
+        old
     }
 }
 
@@ -126,7 +126,15 @@ impl PollSet {
 
     /// Registers a waker.
     pub fn register(&self, waker: &Waker) {
-        self.0.lock().register(waker);
+        // Wake a displaced waker only after releasing the internal spin lock:
+        // immediate preemption may run the woken task before this function
+        // returns, and it must not observe the PollSet still locked.
+        let old = self.0.lock().register(waker);
+        if let Some(old) = old
+            && !old.will_wake(waker)
+        {
+            old.wake();
+        }
     }
 
     /// Wakes up all registered wakers.

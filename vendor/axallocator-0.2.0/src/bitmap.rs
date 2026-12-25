@@ -97,6 +97,7 @@ impl<const PAGE_SIZE: usize> BaseAllocator for BitmapPageAllocator<PAGE_SIZE> {
 impl<const PAGE_SIZE: usize> PageAllocator for BitmapPageAllocator<PAGE_SIZE> {
     const PAGE_SIZE: usize = PAGE_SIZE;
 
+    #[inline(always)]
     fn alloc_pages(&mut self, num_pages: usize, align_pow2: usize) -> AllocResult<usize> {
         // Check if the alignment is valid.
         if align_pow2 > MAX_ALIGN_1GB || !crate::is_aligned(align_pow2, PAGE_SIZE) {
@@ -153,6 +154,7 @@ impl<const PAGE_SIZE: usize> PageAllocator for BitmapPageAllocator<PAGE_SIZE> {
             .inspect(|_| self.used_pages += num_pages)
     }
 
+    #[inline(always)]
     fn dealloc_pages(&mut self, pos: usize, num_pages: usize) {
         assert!(
             crate::is_aligned(pos, Self::PAGE_SIZE),
@@ -177,6 +179,7 @@ impl<const PAGE_SIZE: usize> PageAllocator for BitmapPageAllocator<PAGE_SIZE> {
         self.used_pages
     }
 
+    #[inline(always)]
     fn available_pages(&self) -> usize {
         self.total_pages - self.used_pages
     }

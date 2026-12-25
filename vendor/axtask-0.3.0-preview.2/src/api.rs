@@ -31,8 +31,15 @@ pub type AxCpuMask = cpumask::CpuMask<{ axconfig::plat::MAX_CPU_NUM }>;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "sched-rr")] {
-        // Keep the round-robin quantum at 1 ms across platform tick rates.
-        const MAX_TIME_SLICE: usize = (axconfig::TICKS_PER_SEC as usize).div_ceil(1000);
+        // Round-robin quantum in milliseconds, converted to timer ticks.
+        const TIME_SLICE_MS: usize = 100;
+        const TIME_SLICE_TICKS: usize =
+            (axconfig::TICKS_PER_SEC as usize * TIME_SLICE_MS).div_ceil(1000);
+        const MAX_TIME_SLICE: usize = if TIME_SLICE_TICKS == 0 {
+            1
+        } else {
+            TIME_SLICE_TICKS
+        };
         pub(crate) type AxTask = axsched::RRTask<TaskInner, MAX_TIME_SLICE>;
         pub(crate) type Scheduler = axsched::RRScheduler<TaskInner, MAX_TIME_SLICE>;
     } else if #[cfg(feature = "sched-cfs")] {

@@ -215,6 +215,7 @@ impl GlobalAllocator {
     ///
     /// `align_pow2` must be a power of 2, and the returned region bound will be
     /// aligned to it.
+    #[inline(always)]
     pub fn alloc_pages(
         &self,
         num_pages: usize,
@@ -225,6 +226,7 @@ impl GlobalAllocator {
     }
 
     /// Allocate pages only if at least `reserve` free pages remain under the allocator lock.
+    #[inline(always)]
     pub fn alloc_pages_with_reserve(
         &self,
         num_pages: usize,
@@ -304,6 +306,7 @@ impl GlobalAllocator {
     /// The pages should be allocated by [`alloc_pages`], and `align_pow2`
     /// should be the same as the one used in [`alloc_pages`]. Otherwise, the
     /// behavior is undefined.
+    #[inline(always)]
     pub fn dealloc_pages(&self, pos: usize, num_pages: usize, kind: UsageKind) {
         self.usages[kind as usize].fetch_sub(num_pages * PAGE_SIZE, Ordering::Relaxed);
         #[cfg(feature = "level-1")]

@@ -288,6 +288,7 @@ pub fn vm_load_string(ptr: *const c_char) -> AxResult<String> {
 struct Vm;
 
 /// Briefly checks if the given memory region is valid user memory.
+#[inline(always)]
 pub fn check_access(start: usize, len: usize) -> VmResult {
     const USER_SPACE_END: usize = USER_SPACE_BASE + USER_SPACE_SIZE;
     let ok = (USER_SPACE_BASE..USER_SPACE_END).contains(&start) && (USER_SPACE_END - start) >= len;
@@ -342,12 +343,13 @@ pub struct VmBytes {
 
 impl VmBytes {
     /// Creates a new `VmBytes` from a raw pointer and a length.
+    #[inline(always)]
     pub fn new(ptr: *const u8, len: usize) -> Self {
         Self { ptr, len }
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn copy_from_user(ptr: *const u8, buf: &mut [MaybeUninit<u8>]) -> VmResult {
     check_access(ptr.addr(), buf.len())?;
     let failed_at =
@@ -359,7 +361,7 @@ pub(crate) fn copy_from_user(ptr: *const u8, buf: &mut [MaybeUninit<u8>]) -> VmR
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn copy_to_user(ptr: *mut u8, buf: &[u8]) -> VmResult {
     check_access(ptr.addr(), buf.len())?;
     let failed_at = access_user_memory(|| unsafe { user_copy(ptr, buf.as_ptr(), buf.len()) });
@@ -375,9 +377,10 @@ impl Read for VmBytes {
     #[inline(always)]
     fn read(&mut self, buf: &mut [u8]) -> axio::Result<usize> {
         let len = self.len.min(buf.len());
-        copy_from_user(self.ptr, unsafe {
-            transmute::<&mut [u8], &mut [MaybeUninit<u8>]>(&mut buf[..len])
-        })?;
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut MaybeUninit<u8>, len)
+        };
+        copy_from_user(self.ptr, dst)?;
         self.ptr = self.ptr.wrapping_add(len);
         self.len -= len;
         Ok(len)
@@ -385,6 +388,7 @@ impl Read for VmBytes {
 }
 
 impl IoBuf for VmBytes {
+    #[inline(always)]
     fn remaining(&self) -> usize {
         self.len
     }
@@ -403,6 +407,7 @@ pub struct VmBytesMut {
 
 impl VmBytesMut {
     /// Creates a new `VmBytesMut` from a raw pointer and a length.
+    #[inline(always)]
     pub fn new(ptr: *mut u8, len: usize) -> Self {
         Self { ptr, len }
     }
@@ -413,7 +418,8 @@ impl Write for VmBytesMut {
     #[inline(always)]
     fn write(&mut self, buf: &[u8]) -> axio::Result<usize> {
         let len = self.len.min(buf.len());
-        copy_to_user(self.ptr, &buf[..len])?;
+        let src = unsafe { core::slice::from_raw_parts(buf.as_ptr(), len) };
+        copy_to_user(self.ptr, src)?;
         self.ptr = self.ptr.wrapping_add(len);
         self.len -= len;
         Ok(len)
@@ -426,6 +432,7 @@ impl Write for VmBytesMut {
 }
 
 impl IoBufMut for VmBytesMut {
+    #[inline(always)]
     fn remaining_mut(&self) -> usize {
         self.len
     }

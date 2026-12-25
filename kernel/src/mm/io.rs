@@ -16,11 +16,33 @@ pub struct IoVec {
     pub iov_len: isize,
 }
 
-#[derive(Default)]
+const SMALL_IOV: usize = 4;
+
+#[inline(always)]
+pub(crate) fn load_iovec(iovs: *const IoVec, index: usize) -> AxResult<IoVec> {
+    let ptr = iovs.wrapping_add(index);
+    // Match `VmPtr::vm_read` alignment validation.
+    if !ptr.is_aligned() {
+        return Err(AxError::BadAddress);
+    }
+    let mut out = MaybeUninit::<IoVec>::zeroed();
+    let dst = unsafe {
+        core::slice::from_raw_parts_mut(
+            out.as_mut_ptr() as *mut MaybeUninit<u8>,
+            mem::size_of::<IoVec>(),
+        )
+    };
+    copy_from_user(ptr as *const u8, dst)?;
+    // SAFETY: `IoVec` is `AnyBitPattern` and copy_from_user initialized all bytes.
+    Ok(unsafe { out.assume_init() })
+}
+
 pub struct IoVectorBuf {
     iovs: *const IoVec,
     iovcnt: usize,
     len: usize,
+    small: [IoVec; SMALL_IOV],
+    small_n: usize,
 }
 
 impl IoVectorBuf {
@@ -28,15 +50,32 @@ impl IoVectorBuf {
         if iovcnt > 1024 {
             return Err(AxError::InvalidInput);
         }
+        let empty = IoVec {
+            iov_base: core::ptr::null_mut(),
+            iov_len: 0,
+        };
+        let mut small = [empty; SMALL_IOV];
+        let small_n = iovcnt.min(SMALL_IOV);
         let mut len = 0;
-        for i in 0..iovcnt {
-            let iov = iovs.wrapping_add(i).vm_read()?;
+        let mut i = 0;
+        while i < iovcnt {
+            let iov = load_iovec(iovs, i)?;
             if iov.iov_len < 0 {
                 return Err(AxError::InvalidInput);
             }
+            if i < SMALL_IOV {
+                small[i] = iov;
+            }
             len += iov.iov_len as usize;
+            i += 1;
         }
-        Ok(Self { iovs, iovcnt, len })
+        Ok(Self {
+            iovs,
+            iovcnt,
+            len,
+            small,
+            small_n,
+        })
     }
 
     pub fn into_io(self) -> IoVectorBufIo {
@@ -97,9 +136,19 @@ pub struct IoVectorBufIo {
 }
 
 impl IoVectorBufIo {
+    #[inline(always)]
+    fn iov_at(&self, index: usize) -> AxResult<IoVec> {
+        if index < self.inner.small_n {
+            Ok(self.inner.small[index])
+        } else {
+            load_iovec(self.inner.iovs, index)
+        }
+    }
+
+    #[inline(always)]
     fn skip_empty(&mut self) -> AxResult<()> {
         while self.start < self.inner.iovcnt {
-            let iov = self.inner.iovs.wrapping_add(self.start).vm_read()?;
+            let iov = self.iov_at(self.start)?;
             if iov.iov_len as usize > self.offset {
                 break;
             }
@@ -119,14 +168,18 @@ impl Read for IoVectorBufIo {
             if self.start >= self.inner.iovcnt {
                 break;
             }
-            let iov = self.inner.iovs.wrapping_add(self.start).vm_read()?;
+            let iov = self.iov_at(self.start)?;
             let len = (iov.iov_len as usize - self.offset).min(buf.len() - count);
             if len == 0 {
                 break;
             }
-            copy_from_user(iov.iov_base.wrapping_add(self.offset), unsafe {
-                mem::transmute::<&mut [u8], &mut [MaybeUninit<u8>]>(&mut buf[count..count + len])
-            })?;
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(
+                    buf.as_mut_ptr().add(count) as *mut MaybeUninit<u8>,
+                    len,
+                )
+            };
+            copy_from_user(iov.iov_base.wrapping_add(self.offset), dst)?;
             self.offset += len;
             self.inner.len -= len;
             count += len;
@@ -144,15 +197,13 @@ impl Write for IoVectorBufIo {
             if self.start >= self.inner.iovcnt {
                 break;
             }
-            let iov = self.inner.iovs.wrapping_add(self.start).vm_read()?;
+            let iov = self.iov_at(self.start)?;
             let len = (iov.iov_len as usize - self.offset).min(buf.len() - count);
             if len == 0 {
                 break;
             }
-            copy_to_user(
-                iov.iov_base.wrapping_add(self.offset),
-                &buf[count..count + len],
-            )?;
+            let src = unsafe { core::slice::from_raw_parts(buf.as_ptr().add(count), len) };
+            copy_to_user(iov.iov_base.wrapping_add(self.offset), src)?;
             self.offset += len;
             self.inner.len -= len;
             count += len;
@@ -166,12 +217,14 @@ impl Write for IoVectorBufIo {
 }
 
 impl IoBuf for IoVectorBufIo {
+    #[inline(always)]
     fn remaining(&self) -> usize {
         self.inner.len
     }
 }
 
 impl IoBufMut for IoVectorBufIo {
+    #[inline(always)]
     fn remaining_mut(&self) -> usize {
         self.inner.len
     }
@@ -226,9 +279,13 @@ impl Read for PwritevIoVectorBufIo {
                 break;
             }
 
-            if let Err(error) = copy_from_user(ptr, unsafe {
-                mem::transmute::<&mut [u8], &mut [MaybeUninit<u8>]>(&mut buf[count..count + len])
-            }) {
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(
+                    buf.as_mut_ptr().add(count) as *mut MaybeUninit<u8>,
+                    len,
+                )
+            };
+            if let Err(error) = copy_from_user(ptr, dst) {
                 let error = error.into();
                 return if count > 0 { Ok(count) } else { Err(error) };
             }
@@ -242,6 +299,7 @@ impl Read for PwritevIoVectorBufIo {
 }
 
 impl IoBuf for PwritevIoVectorBufIo {
+    #[inline(always)]
     fn remaining(&self) -> usize {
         self.inner.len
     }

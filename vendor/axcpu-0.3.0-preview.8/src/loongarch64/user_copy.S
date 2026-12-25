@@ -4,16 +4,168 @@
  * size_t user_copy(void *dst, const void *src, size_t size)
  *
  * $a2 always holds the number of bytes not yet successfully copied from the
- * current copy position. Wide accesses are used only when both pointers are
- * 8-byte aligned; aligned ld.d/st.d cannot cross a page boundary. The
- * 256-byte main loop unrolls four 64-byte blocks and only subtracts each
- * block size after all its stores commit. Each pair's fault fixup subtracts
- * its already-committed prefix (0..248 bytes) before returning, preserving
- * the byte path's copied prefix and remaining count.
+ * current copy position. 16-byte aligned ranges use an LSX 512-byte block
+ * loop that temporarily saves vr0-vr3 on the stack and restores them on every
+ * return path, including fault fixups. Remaining bytes use the 8-byte aligned
+ * ld.d/st.d path (or byte loop when pointers are not 8-byte aligned); aligned
+ * wide accesses cannot cross a page boundary. Each pair's fault fixup
+ * subtracts its already-committed prefix before returning, preserving the
+ * copied prefix and remaining count.
  */
 user_copy:
 	beqz	$a2, .Lreturn
 
+	or	$t8, $a0, $a1
+	andi	$t8, $t8, 15
+	bnez	$t8, .Lscalar_entry
+	li.d	$t8, 512
+	bltu	$a2, $t8, .Lscalar_entry
+	addi.d	$sp, $sp, -64
+	vst	$vr0, $sp, 0
+	vst	$vr1, $sp, 16
+	vst	$vr2, $sp, 32
+	vst	$vr3, $sp, 48
+.Lvec512:
+.Lvld_0:
+	vld	$vr0, $a1, 0
+.Lvst_0:
+	vst	$vr0, $a0, 0
+.Lvld_1:
+	vld	$vr1, $a1, 16
+.Lvst_1:
+	vst	$vr1, $a0, 16
+.Lvld_2:
+	vld	$vr2, $a1, 32
+.Lvst_2:
+	vst	$vr2, $a0, 32
+.Lvld_3:
+	vld	$vr3, $a1, 48
+.Lvst_3:
+	vst	$vr3, $a0, 48
+.Lvld_4:
+	vld	$vr0, $a1, 64
+.Lvst_4:
+	vst	$vr0, $a0, 64
+.Lvld_5:
+	vld	$vr1, $a1, 80
+.Lvst_5:
+	vst	$vr1, $a0, 80
+.Lvld_6:
+	vld	$vr2, $a1, 96
+.Lvst_6:
+	vst	$vr2, $a0, 96
+.Lvld_7:
+	vld	$vr3, $a1, 112
+.Lvst_7:
+	vst	$vr3, $a0, 112
+.Lvld_8:
+	vld	$vr0, $a1, 128
+.Lvst_8:
+	vst	$vr0, $a0, 128
+.Lvld_9:
+	vld	$vr1, $a1, 144
+.Lvst_9:
+	vst	$vr1, $a0, 144
+.Lvld_10:
+	vld	$vr2, $a1, 160
+.Lvst_10:
+	vst	$vr2, $a0, 160
+.Lvld_11:
+	vld	$vr3, $a1, 176
+.Lvst_11:
+	vst	$vr3, $a0, 176
+.Lvld_12:
+	vld	$vr0, $a1, 192
+.Lvst_12:
+	vst	$vr0, $a0, 192
+.Lvld_13:
+	vld	$vr1, $a1, 208
+.Lvst_13:
+	vst	$vr1, $a0, 208
+.Lvld_14:
+	vld	$vr2, $a1, 224
+.Lvst_14:
+	vst	$vr2, $a0, 224
+.Lvld_15:
+	vld	$vr3, $a1, 240
+.Lvst_15:
+	vst	$vr3, $a0, 240
+.Lvld_16:
+	vld	$vr0, $a1, 256
+.Lvst_16:
+	vst	$vr0, $a0, 256
+.Lvld_17:
+	vld	$vr1, $a1, 272
+.Lvst_17:
+	vst	$vr1, $a0, 272
+.Lvld_18:
+	vld	$vr2, $a1, 288
+.Lvst_18:
+	vst	$vr2, $a0, 288
+.Lvld_19:
+	vld	$vr3, $a1, 304
+.Lvst_19:
+	vst	$vr3, $a0, 304
+.Lvld_20:
+	vld	$vr0, $a1, 320
+.Lvst_20:
+	vst	$vr0, $a0, 320
+.Lvld_21:
+	vld	$vr1, $a1, 336
+.Lvst_21:
+	vst	$vr1, $a0, 336
+.Lvld_22:
+	vld	$vr2, $a1, 352
+.Lvst_22:
+	vst	$vr2, $a0, 352
+.Lvld_23:
+	vld	$vr3, $a1, 368
+.Lvst_23:
+	vst	$vr3, $a0, 368
+.Lvld_24:
+	vld	$vr0, $a1, 384
+.Lvst_24:
+	vst	$vr0, $a0, 384
+.Lvld_25:
+	vld	$vr1, $a1, 400
+.Lvst_25:
+	vst	$vr1, $a0, 400
+.Lvld_26:
+	vld	$vr2, $a1, 416
+.Lvst_26:
+	vst	$vr2, $a0, 416
+.Lvld_27:
+	vld	$vr3, $a1, 432
+.Lvst_27:
+	vst	$vr3, $a0, 432
+.Lvld_28:
+	vld	$vr0, $a1, 448
+.Lvst_28:
+	vst	$vr0, $a0, 448
+.Lvld_29:
+	vld	$vr1, $a1, 464
+.Lvst_29:
+	vst	$vr1, $a0, 464
+.Lvld_30:
+	vld	$vr2, $a1, 480
+.Lvst_30:
+	vst	$vr2, $a0, 480
+.Lvld_31:
+	vld	$vr3, $a1, 496
+.Lvst_31:
+	vst	$vr3, $a0, 496
+	addi.d	$a2, $a2, -512
+	addi.d	$a0, $a0, 512
+	addi.d	$a1, $a1, 512
+	bgeu	$a2, $t8, .Lvec512
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lword64_check
+
+.Lscalar_entry:
 	or	$t8, $a0, $a1
 	andi	$t8, $t8, 7
 	bnez	$t8, .Lbyte_copy
@@ -431,3 +583,325 @@ user_copy:
 	_asm_extable .Lst_tail, .Lreturn
 	_asm_extable .Lld_byte, .Lreturn
 	_asm_extable .Lst_byte, .Lreturn
+
+/* LSX path fixups: restore saved vr0-vr3 and return remaining count. */
+.Lvfix_0:
+	addi.d	$a2, $a2, -0
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_0, .Lvfix_0
+	_asm_extable .Lvst_0, .Lvfix_0
+.Lvfix_1:
+	addi.d	$a2, $a2, -16
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_1, .Lvfix_1
+	_asm_extable .Lvst_1, .Lvfix_1
+.Lvfix_2:
+	addi.d	$a2, $a2, -32
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_2, .Lvfix_2
+	_asm_extable .Lvst_2, .Lvfix_2
+.Lvfix_3:
+	addi.d	$a2, $a2, -48
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_3, .Lvfix_3
+	_asm_extable .Lvst_3, .Lvfix_3
+.Lvfix_4:
+	addi.d	$a2, $a2, -64
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_4, .Lvfix_4
+	_asm_extable .Lvst_4, .Lvfix_4
+.Lvfix_5:
+	addi.d	$a2, $a2, -80
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_5, .Lvfix_5
+	_asm_extable .Lvst_5, .Lvfix_5
+.Lvfix_6:
+	addi.d	$a2, $a2, -96
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_6, .Lvfix_6
+	_asm_extable .Lvst_6, .Lvfix_6
+.Lvfix_7:
+	addi.d	$a2, $a2, -112
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_7, .Lvfix_7
+	_asm_extable .Lvst_7, .Lvfix_7
+.Lvfix_8:
+	addi.d	$a2, $a2, -128
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_8, .Lvfix_8
+	_asm_extable .Lvst_8, .Lvfix_8
+.Lvfix_9:
+	addi.d	$a2, $a2, -144
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_9, .Lvfix_9
+	_asm_extable .Lvst_9, .Lvfix_9
+.Lvfix_10:
+	addi.d	$a2, $a2, -160
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_10, .Lvfix_10
+	_asm_extable .Lvst_10, .Lvfix_10
+.Lvfix_11:
+	addi.d	$a2, $a2, -176
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_11, .Lvfix_11
+	_asm_extable .Lvst_11, .Lvfix_11
+.Lvfix_12:
+	addi.d	$a2, $a2, -192
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_12, .Lvfix_12
+	_asm_extable .Lvst_12, .Lvfix_12
+.Lvfix_13:
+	addi.d	$a2, $a2, -208
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_13, .Lvfix_13
+	_asm_extable .Lvst_13, .Lvfix_13
+.Lvfix_14:
+	addi.d	$a2, $a2, -224
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_14, .Lvfix_14
+	_asm_extable .Lvst_14, .Lvfix_14
+.Lvfix_15:
+	addi.d	$a2, $a2, -240
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_15, .Lvfix_15
+	_asm_extable .Lvst_15, .Lvfix_15
+.Lvfix_16:
+	addi.d	$a2, $a2, -256
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_16, .Lvfix_16
+	_asm_extable .Lvst_16, .Lvfix_16
+.Lvfix_17:
+	addi.d	$a2, $a2, -272
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_17, .Lvfix_17
+	_asm_extable .Lvst_17, .Lvfix_17
+.Lvfix_18:
+	addi.d	$a2, $a2, -288
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_18, .Lvfix_18
+	_asm_extable .Lvst_18, .Lvfix_18
+.Lvfix_19:
+	addi.d	$a2, $a2, -304
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_19, .Lvfix_19
+	_asm_extable .Lvst_19, .Lvfix_19
+.Lvfix_20:
+	addi.d	$a2, $a2, -320
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_20, .Lvfix_20
+	_asm_extable .Lvst_20, .Lvfix_20
+.Lvfix_21:
+	addi.d	$a2, $a2, -336
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_21, .Lvfix_21
+	_asm_extable .Lvst_21, .Lvfix_21
+.Lvfix_22:
+	addi.d	$a2, $a2, -352
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_22, .Lvfix_22
+	_asm_extable .Lvst_22, .Lvfix_22
+.Lvfix_23:
+	addi.d	$a2, $a2, -368
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_23, .Lvfix_23
+	_asm_extable .Lvst_23, .Lvfix_23
+.Lvfix_24:
+	addi.d	$a2, $a2, -384
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_24, .Lvfix_24
+	_asm_extable .Lvst_24, .Lvfix_24
+.Lvfix_25:
+	addi.d	$a2, $a2, -400
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_25, .Lvfix_25
+	_asm_extable .Lvst_25, .Lvfix_25
+.Lvfix_26:
+	addi.d	$a2, $a2, -416
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_26, .Lvfix_26
+	_asm_extable .Lvst_26, .Lvfix_26
+.Lvfix_27:
+	addi.d	$a2, $a2, -432
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_27, .Lvfix_27
+	_asm_extable .Lvst_27, .Lvfix_27
+.Lvfix_28:
+	addi.d	$a2, $a2, -448
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_28, .Lvfix_28
+	_asm_extable .Lvst_28, .Lvfix_28
+.Lvfix_29:
+	addi.d	$a2, $a2, -464
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_29, .Lvfix_29
+	_asm_extable .Lvst_29, .Lvfix_29
+.Lvfix_30:
+	addi.d	$a2, $a2, -480
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_30, .Lvfix_30
+	_asm_extable .Lvst_30, .Lvfix_30
+.Lvfix_31:
+	addi.d	$a2, $a2, -496
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lreturn
+	_asm_extable .Lvld_31, .Lvfix_31
+	_asm_extable .Lvst_31, .Lvfix_31

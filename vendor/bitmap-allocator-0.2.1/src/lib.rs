@@ -105,6 +105,7 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
         sub: [T::DEFAULT; 16],
     };
 
+    #[inline(always)]
     fn alloc(&mut self) -> Option<usize> {
         if !self.is_empty() {
             let i = self.bitset.trailing_zeros() as usize;
@@ -133,12 +134,14 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
         }
     }
 
+    #[inline(always)]
     fn dealloc(&mut self, key: usize) -> bool {
         let i = key / T::CAP;
         self.bitset.set_bit(i, true);
         self.sub[i].dealloc(key % T::CAP)
     }
 
+    #[inline(always)]
     fn dealloc_contiguous(&mut self, base: usize, size: usize) -> bool {
         let mut success = true;
         let Range { start, end } = base..base + size;
@@ -174,6 +177,7 @@ impl<T: BitAlloc> BitAlloc for BitAllocCascade16<T> {
     fn any(&self) -> bool {
         !self.is_empty()
     }
+    #[inline(always)]
     fn is_empty(&self) -> bool {
         self.bitset == 0
     }
@@ -247,6 +251,7 @@ impl BitAlloc for BitAlloc16 {
 
     const DEFAULT: Self = Self(0);
 
+    #[inline(always)]
     fn alloc(&mut self) -> Option<usize> {
         let i = self.0.trailing_zeros() as usize;
         if i < Self::CAP {
@@ -273,12 +278,14 @@ impl BitAlloc for BitAlloc16 {
         }
     }
 
+    #[inline(always)]
     fn dealloc(&mut self, key: usize) -> bool {
         let success = !self.test(key);
         self.0.set_bit(key, true);
         success
     }
 
+    #[inline(always)]
     fn dealloc_contiguous(&mut self, base: usize, size: usize) -> bool {
         if self.0.get_bits(base..base + size) == 0 {
             self.insert(base..base + size);
@@ -296,6 +303,7 @@ impl BitAlloc for BitAlloc16 {
     fn any(&self) -> bool {
         !self.is_empty()
     }
+    #[inline(always)]
     fn is_empty(&self) -> bool {
         self.0 == 0
     }

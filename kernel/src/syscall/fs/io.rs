@@ -210,6 +210,22 @@ pub fn sys_read(thr: &Thread, fd: i32, buf: *mut u8, len: usize) -> AxResult<isi
 pub fn sys_readv(thr: &Thread, fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
     #[cfg(debug_assertions)]
     debug!("sys_readv <= fd: {fd}, iovcnt: {iovcnt}");
+    if iovcnt == 1
+        && let Ok(one) = crate::mm::load_iovec(iov, 0)
+    {
+        if one.iov_len < 0 {
+            return Err(AxError::InvalidInput);
+        }
+        if one.iov_len > 0 {
+            let dst = VmBytesMut::new(one.iov_base, one.iov_len as usize);
+            return with_fd_object(thr, fd, |obj| match obj {
+                FdObjectRef::File(file) => file.read_vm(dst).map(|n| n as _),
+                FdObjectRef::Other(file) => file
+                    .read(&mut VmBytesMut::new(dst.ptr, dst.len))
+                    .map(|n| n as _),
+            });
+        }
+    }
     let mut dst = IoVectorBuf::new(iov, iovcnt)?.into_io();
     with_fd_object(thr, fd, |obj| match obj {
         FdObjectRef::File(file) => file.read_typed(&mut dst).map(|n| n as _),
@@ -242,6 +258,22 @@ pub fn sys_write(thr: &Thread, fd: i32, buf: *mut u8, len: usize) -> AxResult<is
 pub fn sys_writev(thr: &Thread, fd: i32, iov: *const IoVec, iovcnt: usize) -> AxResult<isize> {
     #[cfg(debug_assertions)]
     debug!("sys_writev <= fd: {fd}, iovcnt: {iovcnt}");
+    if iovcnt == 1
+        && let Ok(one) = crate::mm::load_iovec(iov, 0)
+    {
+        if one.iov_len < 0 {
+            return Err(AxError::InvalidInput);
+        }
+        if one.iov_len > 0 {
+            let src = VmBytes::new(one.iov_base, one.iov_len as usize);
+            return with_fd_object(thr, fd, |obj| match obj {
+                FdObjectRef::File(file) => file.write_vm(src).map(|n| n as _),
+                FdObjectRef::Other(file) => file
+                    .write(&mut VmBytes::new(src.ptr, src.len))
+                    .map(|n| n as _),
+            });
+        }
+    }
     let mut src = IoVectorBuf::new(iov, iovcnt)?.into_io();
     with_fd_object(thr, fd, |obj| match obj {
         FdObjectRef::File(file) => file.write_typed(&mut src).map(|n| n as _),
@@ -398,6 +430,13 @@ pub fn sys_pread64(
         if offset < 0 {
             return Err(AxError::InvalidInput);
         }
+        let mut copy = |data: &[u8]| -> AxResult<usize> {
+            crate::mm::copy_to_user(buf, data)?;
+            Ok(data.len())
+        };
+        if let Some(n) = f.inner().read_at_fast(offset as u64, len, &mut copy)? {
+            return Ok(n as _);
+        }
         let read = f.inner().read_at(VmBytesMut::new(buf, len), offset as _)?;
         Ok(read as _)
     })
@@ -417,6 +456,19 @@ pub fn sys_pwrite64(
     with_positional_file(thr, fd, |f| {
         if offset < 0 {
             return Err(AxError::InvalidInput);
+        }
+        let mut copy = |page: &mut [u8]| -> AxResult<usize> {
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(
+                    page.as_mut_ptr() as *mut core::mem::MaybeUninit<u8>,
+                    page.len(),
+                )
+            };
+            crate::mm::copy_from_user(buf, dst)?;
+            Ok(page.len())
+        };
+        if let Some(n) = f.inner().write_at_fast(offset as u64, len, &mut copy)? {
+            return Ok(n as _);
         }
         let write = f.inner().write_at(VmBytes::new(buf, len), offset as _)?;
         Ok(write as _)

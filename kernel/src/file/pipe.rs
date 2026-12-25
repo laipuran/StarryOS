@@ -83,29 +83,31 @@ impl WaitSet {
     }
 
     fn wake(&self) -> usize {
+        // Snapshot the current waiters before waking them. Waking can run a
+        // waiter immediately (preemption), and that waiter may register again
+        // in this set; it must not be picked up by the same wake call. Swap in
+        // a fresh fixed-size table without heap allocation in the critical
+        // section so allocation failure cannot panic in wake/drop paths.
         let mut woken = 0;
-        loop {
-            let waker = {
-                let mut inner = self.0.lock();
-                if inner.len == 0 {
-                    return woken;
-                }
-                let mut found = None;
-                for slot in inner.slots.iter_mut() {
-                    if let Some(waker) = slot.take() {
-                        found = Some(waker);
-                        break;
-                    }
-                }
-                let Some(waker) = found else {
-                    return woken;
-                };
-                inner.len -= 1;
-                waker
-            };
-            waker.wake();
+        let old = {
+            let mut inner = self.0.lock();
+            if inner.len == 0 {
+                return 0;
+            }
+            mem::replace(
+                &mut *inner,
+                WaitInner {
+                    slots: [const { None }; WAITER_SLOTS],
+                    evict: 0,
+                    len: 0,
+                },
+            )
+        };
+        for waker in old.slots.into_iter().flatten() {
             woken += 1;
+            waker.wake();
         }
+        woken
     }
 }
 

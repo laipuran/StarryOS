@@ -342,6 +342,7 @@ pub struct PageCache {
 }
 
 impl PageCache {
+    #[inline(always)]
     fn new(charge: Option<axfs_ng_vfs::PageCharge>, in_memory: bool) -> VfsResult<Self> {
         let reserve = if in_memory { TMPFS_RESERVE_PAGES } else { 0 };
         let addr = global_allocator()
@@ -427,11 +428,22 @@ impl PageBlock {
 /// per-page hash/LRU node allocations and keeps common lookups O(1).
 const SMALL_BLOCKS: u32 = 64;
 
+/// Raw pointer to a page slot protected by the enclosing `page_cache` mutex.
+#[derive(Clone, Copy)]
+struct HotPagePtr(*mut PageCache);
+// SAFETY: only accessed while the owning `Mutex<PageCacheMap>` is locked.
+unsafe impl Send for HotPagePtr {}
+unsafe impl Sync for HotPagePtr {}
+
 struct PageCacheMap {
     small: Vec<Option<Box<PageBlock>>>,
     blocks: BTreeMap<u32, Box<PageBlock>>,
     len: usize,
     evict_cursor: u32,
+    /// Most recently accessed page; points into a live `PageBlock` slot and
+    /// is invalidated by every removal/replacement/clear.
+    hot_pn: u32,
+    hot_page: Option<HotPagePtr>,
 }
 
 impl PageCacheMap {
@@ -441,6 +453,8 @@ impl PageCacheMap {
             blocks: BTreeMap::new(),
             len: 0,
             evict_cursor: 0,
+            hot_pn: u32::MAX,
+            hot_page: None,
         }
     }
 
@@ -497,8 +511,19 @@ impl PageCacheMap {
 
     #[inline(always)]
     fn get_mut(&mut self, pn: u32) -> Option<&mut PageCache> {
+        if pn == self.hot_pn
+            && let Some(ptr) = self.hot_page
+        {
+            // SAFETY: `hot_page` points into a live slot of this map and is
+            // cleared whenever that slot is removed, replaced or cleared.
+            return Some(unsafe { &mut *ptr.0 });
+        }
         let block = self.block_mut(pn >> PAGE_BLOCK_SHIFT)?;
-        block.pages[(pn & PAGE_BLOCK_MASK) as usize].as_mut()
+        let page = block.pages[(pn & PAGE_BLOCK_MASK) as usize].as_mut()?;
+        let ptr = HotPagePtr(page as *mut PageCache);
+        self.hot_pn = pn;
+        self.hot_page = Some(ptr);
+        Some(unsafe { &mut *ptr.0 })
     }
 
     fn put(&mut self, pn: u32, page: PageCache) -> Option<PageCache> {
@@ -514,6 +539,9 @@ impl PageCacheMap {
     }
 
     fn pop(&mut self, pn: u32) -> Option<PageCache> {
+        if pn == self.hot_pn {
+            self.hot_page = None;
+        }
         let block_key = pn >> PAGE_BLOCK_SHIFT;
         let off = (pn & PAGE_BLOCK_MASK) as usize;
         let removed = {
@@ -547,18 +575,23 @@ impl PageCacheMap {
     {
         let block_key = pn >> PAGE_BLOCK_SHIFT;
         let off = (pn & PAGE_BLOCK_MASK) as usize;
-        let missing = self
-            .block(block_key)
-            .is_none_or(|block| block.pages[off].is_none());
+        let mut missing = false;
+        let ptr = {
+            let block = self.block_mut_or_insert(block_key);
+            if block.pages[off].is_none() {
+                block.pages[off] = Some(f());
+                block.present |= 1u64 << off;
+                missing = true;
+            }
+            HotPagePtr(block.pages[off].as_mut().unwrap() as *mut PageCache)
+        };
         if missing {
             self.len += 1;
         }
-        let block = self.block_mut_or_insert(block_key);
-        if missing {
-            block.pages[off] = Some(f());
-            block.present |= 1u64 << off;
-        }
-        block.pages[off].as_mut().unwrap()
+        self.hot_pn = pn;
+        self.hot_page = Some(ptr);
+        // SAFETY: `ptr` points into the live block owned by this map.
+        unsafe { &mut *ptr.0 }
     }
 
     fn keys(&self) -> impl Iterator<Item = u32> + '_ {
@@ -690,6 +723,8 @@ impl PageCacheMap {
     }
 
     fn clear_discard(&mut self) {
+        self.hot_pn = u32::MAX;
+        self.hot_page = None;
         for block in self
             .small
             .iter_mut()
@@ -815,7 +850,7 @@ fn zero_unwritten_extension(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn write_into_cached_page(
     buf: &mut impl Read,
     page: &mut PageCache,
@@ -827,7 +862,9 @@ fn write_into_cached_page(
     end: u64,
 ) -> VfsResult<usize> {
     let extend = end > old_len;
-    let read = match buf.read(&mut page.data()[page_offset..page_offset + count]) {
+    let read = match buf.read(unsafe {
+        page.data().get_unchecked_mut(page_offset..page_offset + count)
+    }) {
         Ok(read) => read,
         Err(err) => {
             if extend {
@@ -1139,8 +1176,13 @@ impl CachedFile {
     /// Reads data from the file at `offset` into `dst`.
     #[inline(always)]
     pub fn read_at(&self, mut dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
-        let file = self.inner.entry().as_file()?;
-        let len = self.file_len(file)?;
+        let len = if let Some(cache) = &self.shared.length_cache
+            && let Some(len) = cache.cached_len()
+        {
+            len
+        } else {
+            self.inner.entry().as_file()?.len()?
+        };
         let end = (offset + dst.remaining_mut() as u64).min(len);
         if end <= offset {
             return Ok(0);
@@ -1156,7 +1198,11 @@ impl CachedFile {
             let count = (end - offset) as usize;
             let mut guard = self.shared.page_cache.lock();
             if let Some(page) = guard.get_mut(page_key) {
-                let read = dst.write(&page.data()[page_offset..page_offset + count])?;
+                // Single-page branch guarantees the range stays in this page.
+                let slice = unsafe {
+                    page.data().get_unchecked(page_offset..page_offset + count)
+                };
+                let read = dst.write(slice)?;
                 return Ok(read);
             }
         }
@@ -1204,10 +1250,141 @@ impl CachedFile {
             |_| Ok((0, None)),
             |read, page, range| {
                 let len = range.end - range.start;
-                dst.write(&page.data()[range.start..range.end])?;
+                dst.write(unsafe { page.data().get_unchecked(range.start..range.end) })?;
                 Ok(read + len)
             },
         )
+    }
+
+    /// Fast single-page read from a cached disk file.
+    #[inline(always)]
+    fn read_fast<F>(
+        &self,
+        offset: u64,
+        requested: usize,
+        copy: &mut F,
+    ) -> VfsResult<Option<usize>>
+    where
+        F: FnMut(&[u8]) -> VfsResult<usize>,
+    {
+        if self.in_memory || requested == 0 {
+            return Ok(None);
+        }
+        let Some(len) = self
+            .shared
+            .length_cache
+            .as_ref()
+            .and_then(|cache| cache.cached_len())
+        else {
+            return Ok(None);
+        };
+        let end = (offset + requested as u64).min(len);
+        if end <= offset {
+            return Ok(Some(0));
+        }
+        let start_page = offset / PAGE_SIZE as u64;
+        if start_page != (end - 1) / PAGE_SIZE as u64 {
+            return Ok(None);
+        }
+        let Ok(page_key) = u32::try_from(start_page) else {
+            return Ok(None);
+        };
+        let page_offset = (offset % PAGE_SIZE as u64) as usize;
+        let count = (end - offset) as usize;
+        let mut guard = self.shared.page_cache.lock();
+        let Some(page) = guard.get_mut(page_key) else {
+            return Ok(None);
+        };
+        let data = unsafe { page.data().get_unchecked(page_offset..page_offset + count) };
+        Ok(Some(copy(data)?))
+    }
+
+    /// Fast single-page write into a cached disk file (including EOF extension).
+    #[inline(always)]
+    fn write_fast<F>(
+        &self,
+        offset: u64,
+        requested: usize,
+        copy: &mut F,
+    ) -> VfsResult<Option<usize>>
+    where
+        F: FnMut(&mut [u8]) -> VfsResult<usize>,
+    {
+        if self.in_memory || requested == 0 {
+            return Ok(None);
+        }
+        let Some(len) = self
+            .shared
+            .length_cache
+            .as_ref()
+            .and_then(|cache| cache.cached_len())
+        else {
+            return Ok(None);
+        };
+        let end = offset + requested as u64;
+        if end <= offset {
+            return Ok(None);
+        }
+        let start_page = offset / PAGE_SIZE as u64;
+        if start_page != (end - 1) / PAGE_SIZE as u64 {
+            return Ok(None);
+        }
+        let Ok(page_key) = u32::try_from(start_page) else {
+            return Ok(None);
+        };
+        let page_offset = (offset % PAGE_SIZE as u64) as usize;
+        let count = (end - offset) as usize;
+
+        if end <= len {
+            let mut guard = self.shared.page_cache.lock();
+            let Some(page) = guard.get_mut(page_key) else {
+                return Ok(None);
+            };
+            let slice = unsafe {
+                page.data()
+                    .get_unchecked_mut(page_offset..page_offset + count)
+            };
+            let read = copy(slice)?;
+            if read > 0 {
+                page.dirty = true;
+            }
+            return Ok(Some(read));
+        }
+
+        let file = self.inner.entry().as_file()?;
+        let mut guard = self.shared.page_cache.lock();
+        self.extend_file_len(file, len, end)?;
+        let old_last_page = (len / PAGE_SIZE as u64) as u32;
+        if old_last_page != page_key {
+            zero_cached_tail_page(&mut guard, len, end);
+        }
+        let page_start = page_key as u64 * PAGE_SIZE as u64;
+        let page = match guard.get_mut(page_key) {
+            Some(page) => page,
+            None => {
+                let skip_read = page_start >= len;
+                self.page_or_insert(file, &mut guard, page_key, skip_read, true, false)?
+                    .0
+            }
+        };
+        let read = match copy(unsafe {
+            page.data()
+                .get_unchecked_mut(page_offset..page_offset + count)
+        }) {
+            Ok(read) => read,
+            Err(err) => {
+                zero_unwritten_extension(page.data(), page_start, len, offset, end, 0);
+                page.dirty = true;
+                return Err(err);
+            }
+        };
+        if !(offset <= len && offset.saturating_add(read as u64) >= end) {
+            zero_unwritten_extension(page.data(), page_start, len, offset, end, read);
+        }
+        if read > 0 || end > len {
+            page.dirty = true;
+        }
+        Ok(Some(read))
     }
 
     #[inline(always)]
@@ -1229,13 +1406,49 @@ impl CachedFile {
         {
             let page_offset = (offset % PAGE_SIZE as u64) as usize;
             let count = (end - offset) as usize;
+            if let Some(len) = self
+                .shared
+                .length_cache
+                .as_ref()
+                .and_then(|cache| cache.cached_len())
+            {
+                let mut guard = self.shared.page_cache.lock();
+                if end <= len
+                    && let Some(page) = guard.get_mut(page_key)
+                {
+                    let slice = unsafe {
+                        page.data().get_unchecked_mut(page_offset..page_offset + count)
+                    };
+                    let read = buf.read(slice)?;
+                    if read > 0 {
+                        page.dirty = true;
+                    }
+                    return Ok(read);
+                }
+                let file = self.inner.entry().as_file()?;
+                return self.write_at_disk_extend(
+                    buf,
+                    offset,
+                    end,
+                    page_key,
+                    page_offset,
+                    start_page * PAGE_SIZE as u64,
+                    count,
+                    file,
+                    len,
+                    guard,
+                );
+            }
             let file = self.inner.entry().as_file()?;
             let mut guard = self.shared.page_cache.lock();
             let len = self.file_len(file)?;
             if end <= len
                 && let Some(page) = guard.get_mut(page_key)
             {
-                let read = buf.read(&mut page.data()[page_offset..page_offset + count])?;
+                let slice = unsafe {
+                    page.data().get_unchecked_mut(page_offset..page_offset + count)
+                };
+                let read = buf.read(slice)?;
                 if read > 0 {
                     page.dirty = true;
                 }
@@ -1257,7 +1470,7 @@ impl CachedFile {
         self.write_at_disk_pages(buf, offset, end)
     }
 
-    #[inline(never)]
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn write_at_disk_extend(
         &self,
@@ -1316,7 +1529,7 @@ impl CachedFile {
             },
             |written, page, range| {
                 let len = range.end - range.start;
-                buf.read(&mut page.data()[range.start..range.end])?;
+                buf.read(unsafe { page.data().get_unchecked_mut(range.start..range.end) })?;
                 if !self.in_memory {
                     page.dirty = true;
                 }
@@ -1427,7 +1640,11 @@ impl CachedFile {
                         self.page_or_insert(file, &mut cache, page_number, skip_read, true, false)?.0
                     }
                 };
-                page.data()[page_offset..page_offset + read].copy_from_slice(&buf[..read]);
+                unsafe {
+                    page.data()
+                        .get_unchecked_mut(page_offset..page_offset + read)
+                        .copy_from_slice(buf.get_unchecked(..read));
+                }
                 if end > old_len && offset > old_len {
                     zero_unwritten_extension(page.data(), page_start, old_len, offset, end, read);
                 }
@@ -1802,6 +2019,41 @@ impl FileBackend {
         }
     }
 
+    #[inline(always)]
+    fn read_fast<F>(
+        &self,
+        offset: u64,
+        requested: usize,
+        copy: &mut F,
+    ) -> VfsResult<Option<usize>>
+    where
+        F: FnMut(&[u8]) -> VfsResult<usize>,
+    {
+        match self {
+            Self::Cached(cached) => cached.read_fast(offset, requested, copy),
+            Self::Direct(_) => Ok(None),
+        }
+    }
+
+    #[inline(always)]
+    fn write_at_fast<F>(
+        &self,
+        offset: u64,
+        requested: usize,
+        copy: &mut F,
+    ) -> VfsResult<Option<usize>>
+    where
+        F: FnMut(&mut [u8]) -> VfsResult<usize>,
+    {
+        match self {
+            Self::Cached(cached) => {
+                let _guard = cached.append_lock.read();
+                cached.write_fast(offset, requested, copy)
+            }
+            Self::Direct(_) => Ok(None),
+        }
+    }
+
     /// Writes `src` to the file at `offset` while the caller already holds
     /// this handle's cursor serialization (`File::write` non-append path).
     #[inline(always)]
@@ -2036,13 +2288,23 @@ impl File {
     /// Reads a number of bytes starting from a given offset.
     #[inline(always)]
     pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
-        self.access(FileFlags::READ)?.read_at(dst, offset)
+        if self.flags().bits() & (FileFlags::READ.bits() | FileFlags::PATH.bits())
+            != FileFlags::READ.bits()
+        {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        self.inner.read_at(dst, offset)
     }
 
     /// Writes a number of bytes starting from a given offset.
     #[inline(always)]
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        self.access(FileFlags::WRITE)?.write_at(src, offset)
+        if self.flags().bits() & (FileFlags::WRITE.bits() | FileFlags::PATH.bits())
+            != FileFlags::WRITE.bits()
+        {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        self.inner.write_at(src, offset)
     }
 
     /// Writes the readable prefix of `src` at an explicit file offset.
@@ -2051,7 +2313,81 @@ impl File {
     /// successfully written prefix.
     #[inline(always)]
     pub fn write_at_prefix(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        self.access(FileFlags::WRITE)?.write_at_prefix(src, offset)
+        if self.flags().bits() & (FileFlags::WRITE.bits() | FileFlags::PATH.bits())
+            != FileFlags::WRITE.bits()
+        {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        self.inner.write_at_prefix(src, offset)
+    }
+
+    /// Fast cursor read for a cached disk file; returns `None` to fall back.
+    #[inline(always)]
+    pub fn read_cursor_fast<F>(
+        &self,
+        requested: usize,
+        copy: &mut F,
+    ) -> axio::Result<Option<usize>>
+    where
+        F: FnMut(&[u8]) -> VfsResult<usize>,
+    {
+        let flags = self.mark_flags(Self::TIME_READ);
+        if flags.bits() & (FileFlags::READ.bits() | FileFlags::PATH.bits())
+            != FileFlags::READ.bits()
+        {
+            return Err(VfsError::BadFileDescriptor.into());
+        }
+        if requested == 0 {
+            return Ok(None);
+        }
+        let Some(pos) = self.position.as_ref() else {
+            return Ok(None);
+        };
+        let mut pos = pos.lock();
+        let offset = *pos;
+        let Some(n) = self.inner.read_fast(offset, requested, copy)? else {
+            return Ok(None);
+        };
+        *pos += n as u64;
+        Ok(Some(n))
+    }
+
+    /// Fast positional read for a cached disk file; returns `None` to fall back.
+    #[inline(always)]
+    pub fn read_at_fast<F>(
+        &self,
+        offset: u64,
+        requested: usize,
+        copy: &mut F,
+    ) -> VfsResult<Option<usize>>
+    where
+        F: FnMut(&[u8]) -> VfsResult<usize>,
+    {
+        if self.flags().bits() & (FileFlags::READ.bits() | FileFlags::PATH.bits())
+            != FileFlags::READ.bits()
+        {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        self.inner.read_fast(offset, requested, copy)
+    }
+
+    /// Fast positional write for a cached disk file; returns `None` to fall back.
+    #[inline(always)]
+    pub fn write_at_fast<F>(
+        &self,
+        offset: u64,
+        requested: usize,
+        copy: &mut F,
+    ) -> VfsResult<Option<usize>>
+    where
+        F: FnMut(&mut [u8]) -> VfsResult<usize>,
+    {
+        if self.flags().bits() & (FileFlags::WRITE.bits() | FileFlags::PATH.bits())
+            != FileFlags::WRITE.bits()
+        {
+            return Err(VfsError::BadFileDescriptor);
+        }
+        self.inner.write_at_fast(offset, requested, copy)
     }
 
     /// Records a read/write access in the same atomic word as the flags.
@@ -2084,7 +2420,7 @@ impl File {
     #[inline(always)]
     pub fn read(&self, dst: impl Write + IoBufMut) -> axio::Result<usize> {
         let flags = self.mark_flags(Self::TIME_READ);
-        if !flags.contains(FileFlags::READ) || flags.contains(FileFlags::PATH) {
+        if flags.bits() & (FileFlags::READ.bits() | FileFlags::PATH.bits()) != FileFlags::READ.bits() {
             return Err(VfsError::BadFileDescriptor.into());
         }
         if let Some(pos) = self.position.as_ref() {
@@ -2101,7 +2437,7 @@ impl File {
     #[inline(always)]
     pub fn write(&self, src: impl Read + IoBuf) -> axio::Result<usize> {
         let flags = self.mark_flags(Self::TIME_READ | Self::TIME_WRITE);
-        if !flags.contains(FileFlags::WRITE) || flags.contains(FileFlags::PATH) {
+        if flags.bits() & (FileFlags::WRITE.bits() | FileFlags::PATH.bits()) != FileFlags::WRITE.bits() {
             return Err(VfsError::BadFileDescriptor.into());
         }
         if let Some(pos) = self.position.as_ref() {

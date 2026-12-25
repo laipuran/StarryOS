@@ -67,7 +67,7 @@ user_copy:
      * XLENB holds 4 for RV32 and 8 for RV64
      */
     li      a3, 9*XLENB-1 /* size must >= (word_copy REG_Side + XLENB-1) */
-    bltu    a2, a3, .Lbyte_copy_tail
+    bltu    a2, a3, .Lsmall_copy
 
     /* Fast path when both user pointers are already word-aligned. */
     or      a3, a0, a1
@@ -144,6 +144,25 @@ user_copy:
 .Lword_copy_done:
 
     addi    t0, t0, 8*XLENB /* revert to original value */
+    j   .Lword_tail
+
+.Lsmall_copy:
+    /* Small aligned copies still benefit from word-width accesses. */
+    or      a3, a0, a1
+    andi    a3, a3, XLENB-1
+    bnez    a3, .Lbyte_copy_tail
+
+.Lword_tail:
+    sub     a3, t0, a0
+    li      a4, XLENB
+    bltu    a3, a4, .Lbyte_copy_tail
+.Lword_tail_loop:
+    fixup   LDR a5, a1, 0
+    fixup   STR a5, a0, 0
+    addi    a0, a0, XLENB
+    addi    a1, a1, XLENB
+    sub     a3, t0, a0
+    bgeu    a3, a4, .Lword_tail_loop
     j   .Lbyte_copy_tail
 
 .Lshift_copy:

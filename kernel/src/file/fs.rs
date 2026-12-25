@@ -276,12 +276,28 @@ impl File {
 
     #[inline(always)]
     pub(crate) fn read_vm(&self, mut dst: VmBytesMut) -> AxResult<usize> {
-        self.read_typed(&mut dst)
+        if likely(self.direct_io) {
+            let ptr = dst.ptr;
+            let mut copy = |data: &[u8]| -> AxResult<usize> {
+                crate::mm::copy_to_user(ptr, data)?;
+                Ok(data.len())
+            };
+            if let Some(n) = self.inner.read_cursor_fast(dst.len, &mut copy)? {
+                return Ok(n);
+            }
+            Ok(self.inner.read(dst)?)
+        } else {
+            self.read_typed_slow(&mut dst)
+        }
     }
 
     #[inline(always)]
     pub(crate) fn write_vm(&self, mut src: VmBytes) -> AxResult<usize> {
-        self.write_typed(&mut src)
+        if likely(self.direct_io) {
+            Ok(self.inner.write(src)?)
+        } else {
+            self.write_typed_slow(&mut src)
+        }
     }
 
     pub fn seek(&self, pos: SeekFrom) -> AxResult<u64> {

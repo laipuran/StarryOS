@@ -42,12 +42,14 @@ pub struct GeneralRegisters {
     pub s8: usize,
 }
 
-/// Floating-point registers of LoongArch64
-#[repr(C)]
+/// Floating-point/vector registers of LoongArch64
+#[repr(C, align(16))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FpuState {
-    /// Floating-point registers (f0-f31)
-    pub fp: [u64; 32],
+    /// Full 128-bit vector registers (vr0-vr31), which contain f0-f31 in their
+    /// low halves. Saving the full registers preserves LSX state across context
+    /// switches and allows kernel copy paths to use LSX temporarily.
+    pub vr: [u128; 32],
     /// Floating-point Condition Code register
     pub fcc: [u8; 8],
     /// Floating-point Control and Status register
