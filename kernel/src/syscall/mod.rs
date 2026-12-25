@@ -967,6 +967,11 @@ fn handle_ext_syscall(uctx: &mut UserContext, thr: &Thread) {
     const SYS_STATAT: usize = Sysno::fstatat as usize;
 
     let nr = uctx.sysno();
+    // fd-mutating calls handled on this fast path must invalidate the
+    // per-thread owner-only fd cache, matching handle_other_syscall().
+    if nr == SYS_OPENAT || nr == SYS_CLOSE {
+        crate::file::clear_current_fd_cache();
+    }
     let result = match nr {
         SYS_GETPID => Ok(thr.proc_data.proc.pid() as isize),
         SYS_GETPPID => thr

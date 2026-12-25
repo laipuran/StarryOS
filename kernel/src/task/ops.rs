@@ -364,6 +364,12 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     }
 
     let process = &thr.proc_data.proc;
+    // Let a live fork child make progress before parent exit becomes visible
+    // to its waiter. This preserves daemon-style startup ordering without
+    // delaying every fork (independent of whether the child is CPU-bound).
+    if process.children().iter().any(|child| !child.is_zombie()) {
+        axtask::yield_now();
+    }
     if !super::posix::has_cpu_timers(thr)
         && let Some(system) = thr.charge_system_fast()
     {
