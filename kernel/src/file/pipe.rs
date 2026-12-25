@@ -9,7 +9,7 @@ use axerrno::{AxError, AxResult};
 use axpoll::{IoEvents, Pollable};
 use axsync::Mutex;
 use axtask::{
-    TaskState, WeakAxTaskRef, current,
+    current,
     future::{block_on, poll_io},
 };
 use kspin::SpinNoIrq;
@@ -62,7 +62,6 @@ impl WaitSet {
         drop(removed);
     }
 
-    #[inline(always)]
     fn wake(&self) -> usize {
         let target = { self.0.lock().len() };
         let mut woken = 0usize;
@@ -101,8 +100,6 @@ struct PipeBuffer {
     head: usize,
     tail: usize,
     len: usize,
-    last_writer: WeakAxTaskRef,
-    last_reader: WeakAxTaskRef,
 }
 
 impl PipeBuffer {
@@ -112,8 +109,6 @@ impl PipeBuffer {
             head: 0,
             tail: 0,
             len: 0,
-            last_writer: Default::default(),
-            last_reader: Default::default(),
         }
     }
 
@@ -303,8 +298,6 @@ impl Pipe {
     }
 }
 
-#[cold]
-#[inline(never)]
 fn raise_pipe() {
     let curr = current();
     send_signal_to_process(
@@ -346,11 +339,6 @@ impl Pipe {
                 Err(AxError::WouldBlock)
             };
         }
-        let curr = current();
-        let curr_ref: &axtask::AxTaskRef = &curr;
-        if buf.last_reader.as_ptr() != Arc::as_ptr(curr_ref) {
-            buf.last_reader = Arc::downgrade(curr_ref);
-        }
         buf.advance_read_index(count);
         drop(buf);
         self.shared.poll_tx.wake();
@@ -379,11 +367,6 @@ impl Pipe {
                     count += src.read(right)?;
                 }
                 if count != 0 {
-                    let curr = current();
-                    let curr_ref: &axtask::AxTaskRef = &curr;
-                    if buf.last_writer.as_ptr() != Arc::as_ptr(curr_ref) {
-                        buf.last_writer = Arc::downgrade(curr_ref);
-                    }
                     buf.advance_write_index(count);
                 }
                 count
@@ -416,7 +399,17 @@ impl FileLike for Pipe {
         if self.nonblocking() {
             return Err(AxError::WouldBlock);
         }
-        self.read_wait(dst)
+
+        // Optimistically let a runnable peer produce data before building the
+        // full blocking wait state; fall back to sleeping if it is not ready.
+        axtask::yield_now();
+        match self.try_read(dst) {
+            Ok(count) => return Ok(count),
+            Err(AxError::WouldBlock) => {}
+            Err(err) => return Err(err),
+        }
+
+        block_on(poll_io(self, IoEvents::IN, false, || self.try_read(dst)))
     }
 
     fn write(&self, src: &mut IoSrc) -> AxResult<usize> {
@@ -443,7 +436,36 @@ impl FileLike for Pipe {
                 Err(AxError::WouldBlock)
             };
         }
-        self.write_wait(src, size, atomic, written)
+
+        let mut total_written = written;
+        // Optimistically give a runnable reader a chance to free space before
+        // building the full blocking wait state.
+        axtask::yield_now();
+        match self.try_write(src, size, atomic) {
+            Ok(0) => {}
+            Ok(count) => {
+                total_written += count;
+                if total_written == size || self.nonblocking() {
+                    return Ok(total_written);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        block_on(poll_io(self, IoEvents::OUT, false, || {
+            match self.try_write(src, size, atomic) {
+                Ok(0) => Err(AxError::WouldBlock),
+                Ok(count) => {
+                    total_written += count;
+                    if total_written == size || self.nonblocking() {
+                        Ok(())
+                    } else {
+                        Err(AxError::WouldBlock)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }))?;
+        Ok(total_written)
     }
 
     fn stat(&self) -> AxResult<Kstat> {
@@ -463,9 +485,7 @@ impl FileLike for Pipe {
     }
 
     fn nonblocking(&self) -> bool {
-        // O_NONBLOCK is a per-description flag read on every syscall; relaxed
-        // is sufficient for the same-description ordering Linux guarantees.
-        self.non_blocking.load(Ordering::Relaxed)
+        self.non_blocking.load(Ordering::Acquire)
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> AxResult<usize> {
@@ -476,90 +496,6 @@ impl FileLike for Pipe {
             }
             _ => Err(AxError::NotATty),
         }
-    }
-}
-
-impl Pipe {
-    fn last_writer_ready(&self) -> bool {
-        let task = self.shared.buffer.lock().last_writer.upgrade();
-        task.is_some_and(|task| task.state() == TaskState::Ready)
-    }
-
-    fn last_reader_ready(&self) -> bool {
-        let task = self.shared.buffer.lock().last_reader.upgrade();
-        task.is_some_and(|task| task.state() == TaskState::Ready)
-    }
-
-    #[inline(never)]
-    fn read_wait(&self, dst: &mut IoDst) -> AxResult<usize> {
-        // Only hand the CPU to a runnable peer that is expected to produce data
-        // (the common two-process ping-pong). When the peer is already blocked,
-        // yielding would schedule some unrelated task and force a second switch
-        // before this task actually blocks.
-        if self.last_writer_ready() {
-            axtask::yield_now();
-            match self.try_read(dst) {
-                Ok(count) => return Ok(count),
-                Err(AxError::WouldBlock) => {}
-                Err(err) => return Err(err),
-            }
-        }
-        self.read_block(dst)
-    }
-
-    #[inline(never)]
-    fn read_block(&self, dst: &mut IoDst) -> AxResult<usize> {
-        block_on(poll_io(self, IoEvents::IN, false, || self.try_read(dst)))
-    }
-
-    #[inline(never)]
-    fn write_wait(
-        &self,
-        src: &mut IoSrc,
-        size: usize,
-        atomic: bool,
-        written: usize,
-    ) -> AxResult<usize> {
-        let mut total_written = written;
-        if self.last_reader_ready() {
-            axtask::yield_now();
-            match self.try_write(src, size, atomic) {
-                Ok(0) => {}
-                Ok(count) => {
-                    total_written += count;
-                    if total_written == size || self.nonblocking() {
-                        return Ok(total_written);
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        self.write_block(src, size, atomic, &mut total_written)?;
-        Ok(total_written)
-    }
-
-    #[inline(never)]
-    fn write_block(
-        &self,
-        src: &mut IoSrc,
-        size: usize,
-        atomic: bool,
-        total_written: &mut usize,
-    ) -> AxResult<()> {
-        block_on(poll_io(self, IoEvents::OUT, false, || {
-            match self.try_write(src, size, atomic) {
-                Ok(0) => Err(AxError::WouldBlock),
-                Ok(count) => {
-                    *total_written += count;
-                    if *total_written == size || self.nonblocking() {
-                        Ok(())
-                    } else {
-                        Err(AxError::WouldBlock)
-                    }
-                }
-                Err(err) => Err(err),
-            }
-        }))
     }
 }
 

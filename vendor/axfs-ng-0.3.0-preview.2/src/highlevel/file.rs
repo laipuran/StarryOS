@@ -818,88 +818,6 @@ fn write_page_fully(file: &FileNode, data: &[u8], offset: u64) -> VfsResult<()> 
     Ok(())
 }
 
-/// Flushes all dirty cached pages, combining consecutive full pages into one
-/// write so the filesystem sees a single contiguous range.
-fn flush_dirty_pages_in_place(file: &FileNode, cache: &mut PageCacheMap) -> VfsResult<()> {
-    if !cache.any_dirty() {
-        return Ok(());
-    }
-    let mut pages = Vec::new();
-    cache.try_for_each_mut(|pn, page| {
-        if page.dirty {
-            pages.push(pn);
-        }
-        Ok(())
-    })?;
-    if pages.is_empty() {
-        return Ok(());
-    }
-    let file_len = file.len()?;
-    let mut i = 0;
-    while i < pages.len() {
-        let pn = pages[i];
-        let page_start = pn as u64 * PAGE_SIZE as u64;
-        let len = file_len.saturating_sub(page_start).min(PAGE_SIZE as u64) as usize;
-        if len == 0 {
-            if let Some(page) = cache.get_mut(pn) {
-                page.dirty = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        // Gather the whole run of consecutive dirty pages. The last page of a
-        // run may be the partial final page of the file; round it up so the
-        // filesystem writes complete, contiguous blocks, then restore the
-        // logical file size.
-        let mut run_end = i + 1;
-        while run_end < pages.len() && pages[run_end] == pages[run_end - 1] + 1 {
-            run_end += 1;
-        }
-        let last_pn = pages[run_end - 1];
-        let last_start = last_pn as u64 * PAGE_SIZE as u64;
-        let last_len = file_len.saturating_sub(last_start).min(PAGE_SIZE as u64) as usize;
-        let padded = last_len > 0 && last_len < PAGE_SIZE;
-        let run_count = run_end - i;
-
-        if run_count == 1 && !padded {
-            let page = cache.get_mut(pn).unwrap();
-            write_page_fully(file, &page.data()[..len], page_start)?;
-            page.dirty = false;
-            i += 1;
-            continue;
-        }
-
-        let write_len = run_count * PAGE_SIZE;
-        if run_count == 1 {
-            {
-                let page = cache.get_mut(pn).unwrap();
-                write_page_fully(file, &page.data()[..write_len], page_start)?;
-            }
-        } else {
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(write_len)
-                .map_err(|_| VfsError::NoMemory)?;
-            buf.resize(write_len, 0);
-            for (k, &p) in pages[i..run_end].iter().enumerate() {
-                let page = cache.get_mut(p).unwrap();
-                buf[k * PAGE_SIZE..(k + 1) * PAGE_SIZE].copy_from_slice(page.data());
-            }
-            write_page_fully(file, &buf, page_start)?;
-        }
-        if padded {
-            file.set_len(file_len)?;
-        }
-        for &p in &pages[i..run_end] {
-            if let Some(page) = cache.get_mut(p) {
-                page.dirty = false;
-            }
-        }
-        i = run_end;
-    }
-    Ok(())
-}
-
 fn zero_cached_tail_page(cache: &mut PageCacheMap, old_len: u64, len: u64) {
     if len <= old_len {
         return;
@@ -1990,7 +1908,21 @@ impl CachedFile {
     fn flush_pages_in_place(&self) -> VfsResult<usize> {
         let file = self.inner.entry().as_file()?;
         let mut guard = self.shared.page_cache.lock();
-        flush_dirty_pages_in_place(file, &mut guard)?;
+        if guard.any_dirty() {
+            guard.try_for_each_mut(|pn, page| {
+                if !page.dirty {
+                    return Ok(());
+                }
+                let page_start = pn as u64 * PAGE_SIZE as u64;
+                let len = (file.len()?.saturating_sub(page_start))
+                    .min(PAGE_SIZE as u64) as usize;
+                if len > 0 {
+                    write_page_fully(file, &page.data()[..len], page_start)?;
+                }
+                page.dirty = false;
+                Ok(())
+            })?;
+        }
         let page_count = guard.len();
         drop(guard);
         self.shared.materialize_len(file)?;
@@ -2014,7 +1946,18 @@ impl CachedFile {
             // Unmapped ext4 files can retain clean pages across fsync. A failed
             // or short write leaves the page dirty for retry and never drops
             // cached dirty data.
-            flush_dirty_pages_in_place(file, &mut guard)?;
+            guard.try_for_each_mut(|pn, page| {
+                if !page.dirty {
+                    return Ok(());
+                }
+                let page_start = pn as u64 * PAGE_SIZE as u64;
+                let len = (file.len()?.saturating_sub(page_start)).min(PAGE_SIZE as u64) as usize;
+                if len > 0 {
+                    write_page_fully(file, &page.data()[..len], page_start)?;
+                }
+                page.dirty = false;
+                Ok(())
+            })?;
             self.shared.materialize_len(file)?;
             file.sync(data_only)?;
             return Ok(());

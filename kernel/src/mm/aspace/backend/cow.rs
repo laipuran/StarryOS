@@ -349,7 +349,6 @@ impl BackendOps for CowBackend {
         old_pt: &mut PageTableCursor,
         new_pt: &mut PageTableCursor,
         _new_aspace: &Arc<Mutex<AddrSpace>>,
-        copy_budget: &mut usize,
     ) -> AxResult<Backend> {
         let cow_flags = flags - MappingFlags::WRITE;
         let step = self.size as usize;
@@ -386,29 +385,6 @@ impl BackendOps for CowBackend {
                     }
                 };
                 assert_eq!(page_size, self.size);
-
-                // For a small amount of writable private memory, giving the
-                // child its own frame up front avoids repeated COW faults and
-                // TLB flushes on both sides while bounding the copy per fork.
-                let bytes = self.size as usize;
-                if flags.contains(MappingFlags::WRITE) && *copy_budget >= bytes {
-                    let new_frame = self.alloc_new_frame(false)?;
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            phys_to_virt(paddr).as_ptr(),
-                            phys_to_virt(new_frame).as_mut_ptr(),
-                            bytes,
-                        );
-                    }
-                    if let Err(err) = new_pt.map(vaddr, new_frame, self.size, flags) {
-                        self.release_unused_frame(new_frame);
-                        return Err(err.into());
-                    }
-                    *copy_budget -= bytes;
-                    mapped_end = vaddr + step;
-                    next = vaddr + step;
-                    continue;
-                }
 
                 new_pt.map(vaddr, paddr, self.size, cow_flags)?;
                 // Read-only pages and pages shared by an earlier fork already

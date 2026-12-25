@@ -15,10 +15,6 @@ use memory_set::{MemoryArea, MemorySet};
 
 mod backend;
 
-/// Upper bound of writable private memory copied eagerly on fork instead of
-/// leaving it copy-on-write, avoiding later fault and TLB-flush costs.
-const CLONE_EAGER_COPY_BYTES: usize = 64 * 1024;
-
 pub use self::backend::*;
 
 /// The virtual memory address space.
@@ -86,19 +82,10 @@ impl AddrSpace {
 
     /// Creates a new empty address space.
     pub fn new_empty(base: VirtAddr, size: usize) -> AxResult<Self> {
-        let pt = PageTable::try_new().map_err(|_| AxError::NoMemory)?;
-        #[cfg(target_arch = "loongarch64")]
-        {
-            // Without cross-CPU TLB shootdown, retaining per-ASID translations
-            // across switches is only safe on a single CPU.
-            if axhal::cpu_num() == 1 {
-                let _ = axhal::asm::register_aspace_asid(pt.root_paddr());
-            }
-        }
         Ok(Self {
             va_range: VirtAddrRange::from_start_size(base, size),
             areas: MemorySet::new(),
-            pt,
+            pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
         })
     }
 
@@ -412,7 +399,6 @@ impl AddrSpace {
         let mut guard = new_aspace.lock();
 
         let mut self_modify = self.pt.cursor();
-        let mut copy_budget = CLONE_EAGER_COPY_BYTES;
         for area in self.areas.iter() {
             let new_backend = {
                 let mut new_pt = guard.pt.cursor();
@@ -422,7 +408,6 @@ impl AddrSpace {
                     &mut self_modify,
                     &mut new_pt,
                     &new_aspace_clone,
-                    &mut copy_budget,
                 )?;
                 // The new address space has never been active, so no CPU can
                 // have cached a translation for it. Skip the cursor's TLB flush.
@@ -511,11 +496,5 @@ impl fmt::Debug for AddrSpace {
 impl Drop for AddrSpace {
     fn drop(&mut self) {
         self.clear();
-        #[cfg(target_arch = "loongarch64")]
-        {
-            if axhal::cpu_num() == 1 {
-                axhal::asm::release_aspace_asid(self.pt.root_paddr());
-            }
-        }
     }
 }

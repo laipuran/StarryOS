@@ -348,7 +348,6 @@ static void ext4_dir_set_dx_csum(struct ext4_inode_ref *inode_ref,
 
 int ext4_dir_dx_init(struct ext4_inode_ref *dir, struct ext4_inode_ref *parent)
 {
-	ext4_fs_invalidate_dir_hint(dir->fs);
 	/* Load block 0, where will be index root located */
 	ext4_fsblk_t fblock;
 	uint32_t iblock = 0;
@@ -1234,7 +1233,6 @@ int ext4_dir_dx_add_entry(struct ext4_inode_ref *parent,
 {
 	int rc2 = EOK;
 	int r;
-	ext4_fs_invalidate_dir_hint(parent->fs);
 	/* Get direct block 0 (index root) */
 	ext4_fsblk_t rblock_addr;
 	r =  ext4_fs_get_inode_dblk_idx(parent, 0, &rblock_addr, false);
@@ -1367,7 +1365,6 @@ release_index:
 int ext4_dir_dx_reset_parent_inode(struct ext4_inode_ref *dir,
                                    uint32_t parent_inode)
 {
-	ext4_fs_invalidate_dir_hint(dir->fs);
 	/* Load block 0, where will be index root located */
 	ext4_fsblk_t fblock;
 	int rc = ext4_fs_get_inode_dblk_idx(dir, 0, &fblock, false);

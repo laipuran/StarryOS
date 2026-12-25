@@ -53,16 +53,6 @@ extern "C" {
 #include <stdint.h>
 #include <stdbool.h>
 
-#define EXT4_DIR_ENTRY_CACHE_SIZE 512
-struct ext4_dir_entry_cache_slot {
-	uint32_t parent;
-	uint32_t hash;
-	uint64_t fblock;
-	uint32_t offset;
-	uint32_t ino;
-	uint16_t name_len;
-};
-
 struct ext4_fs {
 	bool read_only;
 
@@ -84,26 +74,10 @@ struct ext4_fs {
 	uint32_t block_alloc_hint_bg;
 	uint32_t block_alloc_hint;
 
-	/* Cached linear directory miss/insertion hint. */
-	uint32_t dir_hint_parent;
-	uint32_t dir_hint_name_len;
-	char dir_hint_name[256];
-	uint64_t dir_hint_fblock;
-	uint32_t dir_hint_offset;
-	uint32_t dir_hint_cap;
-	uint8_t dir_hint_state;
-
-	struct ext4_dir_entry_cache_slot dir_entry_cache[EXT4_DIR_ENTRY_CACHE_SIZE];
-
 	struct jbd_fs *jbd_fs;
 	struct jbd_journal *jbd_journal;
 	struct jbd_trans *curr_trans;
 };
-
-static inline void ext4_fs_invalidate_dir_hint(struct ext4_fs *fs)
-{
-	fs->dir_hint_state = 0;
-}
 
 struct ext4_block_group_ref {
 	struct ext4_block block;

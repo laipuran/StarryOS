@@ -10,6 +10,7 @@ use starry_vm::{VmMutPtr, VmPtr};
 use super::{
     AsThread, TimerState, account_kernel_entry, account_user_return, check_signals,
     raise_signal_fatal, set_thread_timer_state, set_thread_timer_state_deferred,
+    unblock_next_signal,
 };
 use crate::syscall::handle_syscall;
 
@@ -77,7 +78,7 @@ pub fn new_user_task(name: &str, mut uctx: UserContext, set_child_tid: usize) ->
 
                 // Only rt_sigreturn sets this flag; the unchecked-load fast
                 // path makes the check cheap enough to keep on every trap.
-                let unblock = thr.signal.unblock_next_signal();
+                let unblock = unblock_next_signal();
                 let mut exited = thr.pending_exit();
                 if !unblock && !exited {
                     // A group exit may have queued SIGKILL while this thread
