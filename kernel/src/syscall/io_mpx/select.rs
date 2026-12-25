@@ -1,9 +1,8 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::Cell,
-    fmt,
     mem::MaybeUninit,
-    ptr, slice,
+    slice,
     task::{Context, Waker},
     time::Duration,
 };
@@ -24,7 +23,6 @@ use crate::{
 };
 
 const FD_WORDS: usize = __FD_SETSIZE as usize / 64;
-const FD_BYTES: usize = FD_WORDS * 8;
 const PACK_FD_MASK: u32 = 0x3ff;
 const PACK_FILE_SHIFT: u32 = 10;
 const PACK_EVENTS_SHIFT: u32 = 20;
@@ -32,8 +30,43 @@ const EV_IN: u32 = IoEvents::IN.bits();
 const EV_OUT: u32 = IoEvents::OUT.bits();
 const EV_ERR: u32 = IoEvents::ERR.bits();
 
-#[derive(Clone, Copy)]
-struct FdSet([u64; FD_WORDS]);
+struct FdSet([MaybeUninit<u64>; FD_WORDS]);
+
+impl FdSet {
+    #[inline(always)]
+    const fn uninit() -> Self {
+        Self([const { MaybeUninit::uninit() }; FD_WORDS])
+    }
+
+    /// Reads a word that was initialized for the current `word_len`.
+    #[inline(always)]
+    fn word(&self, index: usize) -> u64 {
+        // SAFETY: `load_fd_set` initializes every word below `word_len`, and
+        // all callers only read those words.
+        unsafe { self.0[index].assume_init() }
+    }
+
+    #[inline(always)]
+    fn set_word(&mut self, index: usize, value: u64) {
+        self.0[index].write(value);
+    }
+
+    #[inline(always)]
+    fn as_mut_bytes(&mut self, byte_len: usize) -> &mut [MaybeUninit<u8>] {
+        // SAFETY: `byte_len` never exceeds `FD_WORDS * 8`, and
+        // `MaybeUninit<u8>` may alias the bytes of the whole array.
+        unsafe {
+            slice::from_raw_parts_mut(self.0.as_mut_ptr().cast::<MaybeUninit<u8>>(), byte_len)
+        }
+    }
+
+    #[inline(always)]
+    fn as_bytes(&self, byte_len: usize) -> &[u8] {
+        // SAFETY: the first `byte_len` bytes were initialized by
+        // `load_fd_set`/`clear_select_sets`.
+        unsafe { slice::from_raw_parts(self.0.as_ptr().cast::<u8>(), byte_len) }
+    }
+}
 
 #[inline(always)]
 fn read_user<T>(ptr: *const T) -> AxResult<T> {
@@ -43,44 +76,27 @@ fn read_user<T>(ptr: *const T) -> AxResult<T> {
     Ok(unsafe { value.assume_init() })
 }
 
-fn load_fd_set(nfds: usize, ptr: *mut __kernel_fd_set) -> AxResult<FdSet> {
-    let mut words = [0u64; FD_WORDS];
+fn load_fd_set(
+    nfds: usize,
+    ptr: *mut __kernel_fd_set,
+    word_len: usize,
+    dst: &mut FdSet,
+) -> AxResult<()> {
+    for word in 0..word_len {
+        dst.set_word(word, 0);
+    }
     if !ptr.is_null() {
         let byte_len = nfds.div_ceil(8);
         if byte_len > 0 {
-            let mut raw = [MaybeUninit::<u8>::uninit(); FD_BYTES];
-            vm_read_slice(ptr.cast::<u8>(), &mut raw[..byte_len])?;
-            // SAFETY: the first `byte_len` bytes of `raw` were initialized and
-            // `words` has `FD_BYTES` bytes of storage.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    raw.as_ptr().cast::<u8>(),
-                    words.as_mut_ptr().cast::<u8>(),
-                    byte_len,
-                );
-            }
+            vm_read_slice(ptr.cast::<u8>(), dst.as_mut_bytes(byte_len))?;
         }
     }
     let rem = nfds % 64;
     if rem != 0 {
-        words[nfds / 64] &= (1u64 << rem) - 1;
+        let last = word_len - 1;
+        dst.set_word(last, dst.word(last) & ((1u64 << rem) - 1));
     }
-    Ok(FdSet(words))
-}
-
-impl fmt::Debug for FdSet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut list = f.debug_list();
-        for (word_idx, word) in self.0.iter().enumerate() {
-            let mut bits = *word;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                list.entry(&(word_idx * 64 + bit));
-            }
-        }
-        list.finish()
-    }
+    Ok(())
 }
 
 struct SelectFile {
@@ -135,15 +151,15 @@ fn poll_select(
         let bit = 1u64 << (fd & 63);
         if events & EV_IN != 0 {
             res += 1;
-            read_out.0[word] |= bit;
+            read_out.set_word(word, read_out.word(word) | bit);
         }
         if events & EV_OUT != 0 {
             res += 1;
-            write_out.0[word] |= bit;
+            write_out.set_word(word, write_out.word(word) | bit);
         }
         if events & EV_ERR != 0 {
             res += 1;
-            except_out.0[word] |= bit;
+            except_out.set_word(word, except_out.word(word) | bit);
         }
     }
     res
@@ -158,36 +174,41 @@ struct SelectSets {
 }
 
 fn clear_select_sets(sets: &mut SelectSets) {
-    let word_len = sets.word_len;
-    sets.read.0[..word_len].fill(0);
-    sets.write.0[..word_len].fill(0);
-    sets.except.0[..word_len].fill(0);
+    for word in 0..sets.word_len {
+        sets.read.set_word(word, 0);
+        sets.write.set_word(word, 0);
+        sets.except.set_word(word, 0);
+    }
 }
 
 fn apply_select_masks(sets: &mut SelectSets, ready: IoEvents) -> usize {
     let in_mask = if ready.contains(IoEvents::IN) { !0 } else { 0 };
     let out_mask = if ready.contains(IoEvents::OUT) { !0 } else { 0 };
     let err_mask = if ready.contains(IoEvents::ERR) { !0 } else { 0 };
-    let word_len = sets.word_len;
     let mut res = 0usize;
-    for word in 0..word_len {
-        let read = sets.read.0[word] & in_mask;
-        let write = sets.write.0[word] & out_mask;
-        let except = sets.except.0[word] & err_mask;
-        sets.read.0[word] = read;
-        sets.write.0[word] = write;
-        sets.except.0[word] = except;
-        res +=
-            read.count_ones() as usize + write.count_ones() as usize + except.count_ones() as usize;
+    for word in 0..sets.word_len {
+        let read = sets.read.word(word) & in_mask;
+        let write = sets.write.word(word) & out_mask;
+        let except = sets.except.word(word) & err_mask;
+        sets.read.set_word(word, read);
+        sets.write.set_word(word, write);
+        sets.except.set_word(word, except);
+        if read != 0 {
+            res += read.count_ones() as usize;
+        }
+        if write != 0 {
+            res += write.count_ones() as usize;
+        }
+        if except != 0 {
+            res += except.count_ones() as usize;
+        }
     }
     res
 }
 
 fn store_set(dst: *mut __kernel_fd_set, src: &FdSet, byte_len: usize) -> AxResult<()> {
     if !dst.is_null() && byte_len > 0 {
-        // SAFETY: `src` has `FD_BYTES` initialized bytes.
-        let bytes = unsafe { slice::from_raw_parts(src.0.as_ptr().cast::<u8>(), byte_len) };
-        vm_write_slice(dst.cast::<u8>(), bytes)?;
+        vm_write_slice(dst.cast::<u8>(), src.as_bytes(byte_len))?;
     }
     Ok(())
 }
@@ -249,15 +270,15 @@ fn scan_fast_select(thr: &Thread, sets: &SelectSets) -> AxResult<Option<FastSele
     let mut has_write_bits = false;
     let mut has_except_bits = false;
     for word in 0..word_len {
-        if sets.read.0[word] != 0 {
+        if sets.read.word(word) != 0 {
             has_read_bits = true;
             interest |= IoEvents::IN;
         }
-        if sets.write.0[word] != 0 {
+        if sets.write.word(word) != 0 {
             has_write_bits = true;
             interest |= IoEvents::OUT;
         }
-        if sets.except.0[word] != 0 {
+        if sets.except.word(word) != 0 {
             has_except_bits = true;
             interest |= IoEvents::ERR;
         }
@@ -274,25 +295,14 @@ fn scan_fast_select(thr: &Thread, sets: &SelectSets) -> AxResult<Option<FastSele
 
     let Some(result) = thr.with_current_fd_table(|files| -> AxResult<Option<FastSelectInfo>> {
         let fd_table = files.read();
-        let mut first: Option<&Arc<dyn FileLike>> = None;
-        for word in 0..word_len {
-            let mut bits = sets.read.0[word] | sets.write.0[word] | sets.except.0[word];
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let fd = (word << 6) + bit;
-                let entry = fd_table.get(fd).ok_or(AxError::BadFileDescriptor)?;
-                match first {
-                    None => first = Some(&entry.inner),
-                    Some(file)
-                        if Arc::as_ptr(file) as *const ()
-                            == Arc::as_ptr(&entry.inner) as *const () => {}
-                    Some(_) => return Ok(None),
-                }
-            }
-        }
+        let Some(first) = fd_table.scan_same_file(word_len, |word| {
+            sets.read.word(word) | sets.write.word(word) | sets.except.word(word)
+        })?
+        else {
+            return Ok(None);
+        };
         Ok(Some(FastSelectInfo {
-            file: first.map(Arc::clone),
+            file: Some(first.inner.clone()),
             interest,
             has_read_bits,
             has_write_bits,
@@ -379,7 +389,7 @@ fn poll_ready_fds(
 ) -> AxResult<usize> {
     let mut res = 0usize;
     for word in 0..sets.word_len {
-        let mut bits = sets.read.0[word] | sets.write.0[word] | sets.except.0[word];
+        let mut bits = sets.read.word(word) | sets.write.word(word) | sets.except.word(word);
         while bits != 0 {
             let bit = bits.trailing_zeros() as usize;
             bits &= bits - 1;
@@ -387,16 +397,16 @@ fn poll_ready_fds(
             let mask = 1u64 << bit;
             let file = get_file_like(fd as i32)?;
             let ready = file.poll();
-            if ready.contains(IoEvents::IN) && sets.read.0[word] & mask != 0 {
-                read_out.0[word] |= mask;
+            if ready.contains(IoEvents::IN) && sets.read.word(word) & mask != 0 {
+                read_out.set_word(word, read_out.word(word) | mask);
                 res += 1;
             }
-            if ready.contains(IoEvents::OUT) && sets.write.0[word] & mask != 0 {
-                write_out.0[word] |= mask;
+            if ready.contains(IoEvents::OUT) && sets.write.word(word) & mask != 0 {
+                write_out.set_word(word, write_out.word(word) | mask);
                 res += 1;
             }
-            if ready.contains(IoEvents::ERR) && sets.except.0[word] & mask != 0 {
-                except_out.0[word] |= mask;
+            if ready.contains(IoEvents::ERR) && sets.except.word(word) & mask != 0 {
+                except_out.set_word(word, except_out.word(word) | mask);
                 res += 1;
             }
         }
@@ -432,19 +442,18 @@ fn do_select(
     let word_len = (nfds as usize).div_ceil(64);
     let byte_len = (nfds as usize).div_ceil(8);
     let mut sets = SelectSets {
-        read: load_fd_set(nfds as usize, readfds)?,
-        write: load_fd_set(nfds as usize, writefds)?,
-        except: load_fd_set(nfds as usize, exceptfds)?,
+        read: FdSet::uninit(),
+        write: FdSet::uninit(),
+        except: FdSet::uninit(),
         word_len,
         byte_len,
     };
+    load_fd_set(nfds as usize, readfds, word_len, &mut sets.read)?;
+    load_fd_set(nfds as usize, writefds, word_len, &mut sets.write)?;
+    load_fd_set(nfds as usize, exceptfds, word_len, &mut sets.except)?;
 
     #[cfg(debug_assertions)]
-    debug!(
-        "sys_select <= nfds: {nfds} sets: [read: {:?}, write: {:?}, except: {:?}] timeout: \
-         {timeout:?}",
-        &sets.read, &sets.write, &sets.except
-    );
+    debug!("sys_select <= nfds: {nfds} word_len: {word_len} timeout: {timeout:?}");
 
     if let Some(info) = scan_fast_select(thr, &sets)? {
         return select_single_file(
@@ -457,12 +466,13 @@ fn do_select(
         // example iperf readiness polls). Check each fd once on the stack and
         // write the result directly before allocating a blocking poll set.
         let mut ready_sets = SelectSets {
-            read: FdSet([0u64; FD_WORDS]),
-            write: FdSet([0u64; FD_WORDS]),
-            except: FdSet([0u64; FD_WORDS]),
+            read: FdSet::uninit(),
+            write: FdSet::uninit(),
+            except: FdSet::uninit(),
             word_len,
             byte_len,
         };
+        clear_select_sets(&mut ready_sets);
         let res = poll_ready_fds(
             &sets,
             &mut ready_sets.read,
@@ -483,8 +493,8 @@ fn do_select(
 
         let mut fd_count = 0usize;
         for word in 0..word_len {
-            fd_count += (sets.read.0[word] | sets.write.0[word] | sets.except.0[word]).count_ones()
-                as usize;
+            fd_count += (sets.read.word(word) | sets.write.word(word) | sets.except.word(word))
+                .count_ones() as usize;
         }
         let Some(poll_set) = thr.with_current_fd_table(|files| -> AxResult<SelectPollSet> {
             let fd_table = files.read();
@@ -493,7 +503,8 @@ fn do_select(
                 fds: Vec::with_capacity(fd_count),
             };
             for word in 0..word_len {
-                let mut bits = sets.read.0[word] | sets.write.0[word] | sets.except.0[word];
+                let mut bits =
+                    sets.read.word(word) | sets.write.word(word) | sets.except.word(word);
                 while bits != 0 {
                     let bit = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
@@ -501,13 +512,13 @@ fn do_select(
                     let mask = 1u64 << bit;
                     let entry = fd_table.get(fd).ok_or(AxError::BadFileDescriptor)?;
                     let mut events = 0u32;
-                    if sets.read.0[word] & mask != 0 {
+                    if sets.read.word(word) & mask != 0 {
                         events |= EV_IN;
                     }
-                    if sets.write.0[word] & mask != 0 {
+                    if sets.write.word(word) & mask != 0 {
                         events |= EV_OUT;
                     }
-                    if sets.except.0[word] & mask != 0 {
+                    if sets.except.word(word) & mask != 0 {
                         events |= EV_ERR;
                     }
                     let file_index = match poll_set.files.last_mut() {
@@ -597,7 +608,7 @@ pub fn sys_select(
         writefds,
         exceptfds,
         timeout,
-        ptr::null(),
+        core::ptr::null(),
     )
 }
 
