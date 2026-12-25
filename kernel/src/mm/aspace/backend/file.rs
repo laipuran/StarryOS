@@ -13,9 +13,12 @@ use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 
 use super::{AddrSpace, Backend, BackendOps, PopulateCallback, pages_in};
 
-/// Number of pages a file read fault may map around the faulting page when
-/// they are already present in the page cache.
-const FAULT_AROUND_PAGES: usize = 16;
+/// Number of already-cached pages a file fault may map before and after the
+/// faulting page. The window is bounded to at most 192 pages of resident cache
+/// and maps a full 128-page forward run in one fault while still covering
+/// preceding pages so backward access stays batched in both directions.
+const FAULT_AROUND_BACK_PAGES: usize = 64;
+const FAULT_AROUND_FORWARD_PAGES: usize = 128;
 
 #[doc(hidden)]
 pub struct FileBackendInner {
@@ -129,13 +132,17 @@ impl FileBackend {
         if pages == 0 {
             return Ok((pages, callback));
         }
-        let first_next = page_addr + PAGE_SIZE_4K;
-        let window_end = area_range.end.min(VirtAddr::from(
+        let window_start = VirtAddr::from(
             page_addr
                 .as_usize()
-                .saturating_add(FAULT_AROUND_PAGES * PAGE_SIZE_4K),
-        ));
-        if first_next >= window_end {
+                .saturating_sub(FAULT_AROUND_BACK_PAGES * PAGE_SIZE_4K),
+        )
+        .max(area_range.start)
+        .max(self.0.start);
+        let window_end = area_range
+            .end
+            .min(page_addr + FAULT_AROUND_FORWARD_PAGES * PAGE_SIZE_4K);
+        if window_start >= window_end {
             return Ok((pages, callback));
         }
         let map_flags = if self.0.cache.in_memory() {
@@ -143,27 +150,25 @@ impl FileBackend {
         } else {
             flags - MappingFlags::WRITE
         };
-        if first_next >= self.0.start {
-            let first_pn = self.0.offset_page + ((first_next - self.0.start) / PAGE_SIZE_4K) as u32;
-            let end_pn = first_pn + ((window_end - first_next) / PAGE_SIZE_4K) as u32;
-            let mapped = self
-                .0
-                .cache
-                .with_present_pages(first_pn, end_pn, |pn, page| {
-                    let addr =
-                        self.0.start + (pn as usize - self.0.offset_page as usize) * PAGE_SIZE_4K;
-                    match pt.map(addr, page.paddr(), PageSize::Size4K, map_flags) {
-                        Ok(()) => Ok(true),
-                        Err(PagingError::AlreadyMapped) => Ok(false),
-                        Err(err) => {
-                            warn!("Failed to map page {addr:?}: {err:?}");
-                            Err(AxError::from(err))
-                        }
+        let first_pn = self.0.offset_page + ((window_start - self.0.start) / PAGE_SIZE_4K) as u32;
+        let end_pn = first_pn + ((window_end - window_start) / PAGE_SIZE_4K) as u32;
+        let mapped = self
+            .0
+            .cache
+            .with_present_pages(first_pn, end_pn, |pn, page| {
+                let addr =
+                    self.0.start + (pn as usize - self.0.offset_page as usize) * PAGE_SIZE_4K;
+                match pt.map(addr, page.paddr(), PageSize::Size4K, map_flags) {
+                    Ok(()) => Ok(true),
+                    Err(PagingError::AlreadyMapped) => Ok(false),
+                    Err(err) => {
+                        warn!("Failed to map page {addr:?}: {err:?}");
+                        Err(AxError::from(err))
                     }
-                });
-            if let Ok(mapped) = mapped {
-                pages += mapped;
-            }
+                }
+            });
+        if let Ok(mapped) = mapped {
+            pages += mapped;
         }
         Ok((pages, callback))
     }
