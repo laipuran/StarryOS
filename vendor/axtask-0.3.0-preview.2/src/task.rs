@@ -365,6 +365,13 @@ impl TaskInner {
     #[inline]
     #[cfg(feature = "preempt")]
     pub(crate) fn set_preempt_pending(&self, pending: bool) {
+        // The idle task is not requeued by preemption (it is only selected as
+        // the fallback when the ready queue is empty), so preempting it while
+        // it holds a lock can strand both the idle task and that lock forever.
+        // It yields explicitly after each idle-loop iteration instead.
+        if pending && self.is_idle() {
+            return;
+        }
         self.need_resched.store(pending, Ordering::Release)
     }
 
