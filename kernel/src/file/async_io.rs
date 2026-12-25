@@ -1,6 +1,7 @@
 //! Signal-driven I/O state belongs to the open description, not the fd table.
 
 use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use axerrno::{AxError, AxResult};
 use axtask::{WeakAxTaskRef, current};
@@ -92,7 +93,7 @@ struct State {
 }
 
 #[derive(Default)]
-pub(crate) struct IoSignals(SpinNoPreempt<State>);
+pub(crate) struct IoSignals(SpinNoPreempt<State>, AtomicBool);
 
 impl IoSignals {
     fn set_owner(&self, owner: f_owner_ex) -> AxResult {
@@ -169,7 +170,9 @@ impl IoSignals {
     }
 
     pub(crate) fn enable(&self, fd: Option<i32>) {
+        let enabled = fd.is_some();
         self.0.lock().async_fd = fd;
+        self.1.store(enabled, Ordering::Relaxed);
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -186,7 +189,19 @@ impl IoSignals {
 
     /// Lease breaks are independent of O_ASYNC. Never deliver while holding
     /// the state lock: a signal may wake a task changing its registration.
+    #[inline(always)]
     pub(super) fn notify(&self, reason: u32, lease_fd: Option<i32>) {
+        // The common case has O_ASYNC disabled and no lease break to deliver;
+        // avoid even a call into the slow builder and its state lock.
+        if lease_fd.is_none() && !self.1.load(Ordering::Relaxed) {
+            return;
+        }
+        self.notify_slow(reason, lease_fd);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn notify_slow(&self, reason: u32, lease_fd: Option<i32>) {
         let (owner, signal, fd) = {
             let state = self.0.lock();
             let Some(fd) = lease_fd.or(state.async_fd) else {
