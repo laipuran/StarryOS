@@ -1,6 +1,9 @@
 //! Wrapper functions for assembly instructions.
 
-use core::arch::asm;
+use core::{
+    arch::asm,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+};
 
 use loongArch64::register::{crmd, ecfg, eentry, pgdh, pgdl};
 use memory_addr::{PhysAddr, VirtAddr};
@@ -66,6 +69,19 @@ pub unsafe fn write_user_page_table(root_paddr: PhysAddr) {
     pgdl::set_base(root_paddr.as_usize() as _);
 }
 
+/// Writes the address space identifier (`ASID`).
+///
+/// # Safety
+///
+/// This function is unsafe as it changes how the TLB matches user mappings.
+#[inline]
+pub unsafe fn write_asid(asid: u32) {
+    let mut value = asid as usize;
+    unsafe {
+        core::arch::asm!("csrwr {},{}", inout(reg) value, const 0x18);
+    }
+}
+
 /// Writes the register to update the current page table root for kernel space
 /// (`PGDH`).
 ///
@@ -103,7 +119,13 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
             //
             // When the operation indicated by op does not require an ASID, the
             // general register rj should be set to r0.
-            asm!("dbar 0; invtlb 0x06, $r0, {reg}", reg = in(reg) vaddr.as_usize());
+            let asid: usize;
+            asm!("csrrd {}, 0x18", out(reg) asid);
+            asm!(
+                "dbar 0; invtlb 0x06, {asid}, {reg}",
+                asid = in(reg) asid,
+                reg = in(reg) vaddr.as_usize()
+            );
         } else {
             // op 0x0: Clear all page table entries
             asm!("dbar 0; invtlb 0x00, $r0, $r0");
@@ -118,6 +140,151 @@ pub fn flush_user_tlb() {
         // op 0x3: Clear all page table entries with G=0 (non-global).
         asm!("dbar 0; invtlb 0x03, $r0, $r0");
     }
+}
+
+const ASID_SLOTS: usize = 256;
+const MAX_ASID: u32 = 1023;
+
+static ASID_LOCK: AtomicBool = AtomicBool::new(false);
+static ASID_ROOTS: [AtomicUsize; ASID_SLOTS] = [const { AtomicUsize::new(0) }; ASID_SLOTS];
+static ASID_VALS: [AtomicU32; ASID_SLOTS] = [const { AtomicU32::new(0) }; ASID_SLOTS];
+static ASID_USED: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static ASID_DIRTY: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static NEXT_ASID: AtomicU32 = AtomicU32::new(1);
+
+fn with_asid_lock<R>(f: impl FnOnce() -> R) -> R {
+    let was_enabled = irqs_enabled();
+    disable_irqs();
+    while ASID_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let result = f();
+    ASID_LOCK.store(false, Ordering::Release);
+    if was_enabled {
+        enable_irqs();
+    }
+    result
+}
+
+fn invalidate_asid(asid: u32) {
+    unsafe {
+        asm!(
+            "dbar 0; invtlb 0x04, {asid}, $r0",
+            asid = in(reg) asid as usize
+        );
+    }
+}
+
+fn alloc_asid_locked() -> u32 {
+    let start = NEXT_ASID.load(Ordering::Relaxed).clamp(1, MAX_ASID);
+    for step in 0..MAX_ASID {
+        let asid = ((start - 1 + step) % MAX_ASID) + 1;
+        let word = asid as usize / 64;
+        let bit = 1u64 << (asid as usize % 64);
+        if ASID_USED[word].load(Ordering::Relaxed) & bit == 0 {
+            ASID_USED[word].fetch_or(bit, Ordering::Relaxed);
+            if ASID_DIRTY[word].load(Ordering::Relaxed) & bit != 0 {
+                invalidate_asid(asid);
+                ASID_DIRTY[word].fetch_and(!bit, Ordering::Relaxed);
+            }
+            NEXT_ASID.store(if asid == MAX_ASID { 1 } else { asid + 1 }, Ordering::Relaxed);
+            return asid;
+        }
+    }
+    0
+}
+
+fn free_asid_locked(asid: u32) {
+    if asid == 0 || asid > MAX_ASID {
+        return;
+    }
+    let asid = asid as usize;
+    let word = asid / 64;
+    let bit = 1u64 << (asid % 64);
+    ASID_USED[word].fetch_and(!bit, Ordering::Relaxed);
+    ASID_DIRTY[word].fetch_or(bit, Ordering::Relaxed);
+}
+
+/// Registers a user page-table root and assigns it a fresh TLB ASID.
+///
+/// Returns 0 when the ASID table is full; such address spaces fall back to
+/// flushing the user TLB on every switch.
+pub fn register_aspace_asid(root: PhysAddr) -> u32 {
+    with_asid_lock(|| {
+        let root = root.as_usize();
+        if root == 0 {
+            return 0;
+        }
+        let mut free_slot = None;
+        for i in 0..ASID_SLOTS {
+            let existing = ASID_ROOTS[i].load(Ordering::Relaxed);
+            if existing == root {
+                let old = ASID_VALS[i].load(Ordering::Relaxed);
+                free_asid_locked(old);
+                let asid = alloc_asid_locked();
+                if asid == 0 {
+                    ASID_ROOTS[i].store(0, Ordering::Relaxed);
+                    ASID_VALS[i].store(0, Ordering::Relaxed);
+                } else {
+                    ASID_VALS[i].store(asid, Ordering::Relaxed);
+                }
+                return asid;
+            }
+            if existing == 0 && free_slot.is_none() {
+                free_slot = Some(i);
+            }
+        }
+        let Some(slot) = free_slot else {
+            return 0;
+        };
+        let asid = alloc_asid_locked();
+        if asid == 0 {
+            return 0;
+        }
+        ASID_ROOTS[slot].store(root, Ordering::Relaxed);
+        ASID_VALS[slot].store(asid, Ordering::Relaxed);
+        asid
+    })
+}
+
+/// Looks up the ASID assigned to a registered user page-table root.
+///
+/// Returns 0 when the root uses the flush-on-switch fallback.
+pub fn lookup_aspace_asid(root: PhysAddr) -> u32 {
+    with_asid_lock(|| {
+        let root = root.as_usize();
+        if root == 0 {
+            return 0;
+        }
+        for i in 0..ASID_SLOTS {
+            if ASID_ROOTS[i].load(Ordering::Relaxed) == root {
+                return ASID_VALS[i].load(Ordering::Relaxed);
+            }
+        }
+        0
+    })
+}
+
+/// Releases a user page-table root's ASID registration.
+pub fn release_aspace_asid(root: PhysAddr) {
+    with_asid_lock(|| {
+        let root = root.as_usize();
+        if root == 0 {
+            return;
+        }
+        for i in 0..ASID_SLOTS {
+            if ASID_ROOTS[i].load(Ordering::Relaxed) == root {
+                let asid = ASID_VALS[i].load(Ordering::Relaxed);
+                ASID_ROOTS[i].store(0, Ordering::Relaxed);
+                ASID_VALS[i].store(0, Ordering::Relaxed);
+                free_asid_locked(asid);
+                return;
+            }
+        }
+    })
 }
 
 /// Writes the Exception Entry Base Address register (`EENTRY`).
