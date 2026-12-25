@@ -231,9 +231,6 @@ pub struct TaskContext {
     #[cfg(feature = "uspace")]
     /// user page table root
     pub pgdl: usize,
-    #[cfg(feature = "uspace")]
-    /// diagnostic address space id
-    pub asid: u32,
     #[cfg(feature = "fp-simd")]
     /// Floating Point Unit states
     pub fpu: FpuState,
@@ -260,7 +257,6 @@ impl TaskContext {
     #[cfg(feature = "uspace")]
     pub fn set_page_table_root(&mut self, pgdl: memory_addr::PhysAddr) {
         self.pgdl = pgdl.as_usize();
-        self.asid = crate::asm::lookup_aspace_asid(pgdl);
     }
 
     /// Switches to another task.
@@ -275,28 +271,11 @@ impl TaskContext {
         }
         #[cfg(feature = "uspace")]
         {
-            let pgdl_changed = self.pgdl != next_ctx.pgdl;
-            let asid_changed = self.asid != next_ctx.asid;
-            if pgdl_changed || asid_changed {
-                if pgdl_changed {
-                    unsafe { crate::asm::write_user_page_table(pa!(next_ctx.pgdl)) };
-                }
-                if next_ctx.asid != 0 {
-                    if asid_changed {
-                        unsafe { crate::asm::write_asid(next_ctx.asid) };
-                    } else if pgdl_changed {
-                        // Same ASID with a different root is not expected; fall
-                        // back to a user TLB flush to keep the mapping correct.
-                        crate::asm::flush_user_tlb();
-                    }
-                } else {
-                    if asid_changed {
-                        unsafe { crate::asm::write_asid(0) };
-                    }
-                    if pgdl_changed {
-                        crate::asm::flush_user_tlb();
-                    }
-                }
+            if self.pgdl != next_ctx.pgdl {
+                unsafe { crate::asm::write_user_page_table(pa!(next_ctx.pgdl)) };
+                // User mappings are non-global (G=0); kernel mappings are global
+                // (G=1) and can stay in the TLB across address-space switches.
+                crate::asm::flush_user_tlb();
             }
         }
         #[cfg(feature = "fp-simd")]
