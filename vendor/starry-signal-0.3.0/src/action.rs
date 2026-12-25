@@ -66,7 +66,7 @@ pub struct k_sigaction {
     pub mask: SignalSet,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Copy)]
 pub enum SignalDisposition {
     #[default]
     /// Use the default signal action.
@@ -96,7 +96,7 @@ impl SignalAction {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct SignalAction {
     pub flags: SignalActionFlags,
     pub mask: SignalSet,

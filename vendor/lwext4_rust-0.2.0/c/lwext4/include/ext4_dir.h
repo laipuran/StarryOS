@@ -64,6 +64,7 @@ struct ext4_dir_iter {
 struct ext4_dir_search_result {
 	struct ext4_block block;
 	struct ext4_dir_en *dentry;
+	struct ext4_dir_en *prev;
 };
 
 
@@ -291,6 +292,11 @@ int ext4_dir_find_in_block(struct ext4_block *block, struct ext4_sblock *sb,
  */
 int ext4_dir_destroy_result(struct ext4_inode_ref *parent,
 			    struct ext4_dir_search_result *result);
+
+void ext4_dir_cache_clear(struct ext4_fs *fs);
+void ext4_dir_cache_put(struct ext4_fs *fs, uint32_t parent, const char *name,
+			uint32_t name_len, uint64_t fblock, uint32_t offset,
+			uint32_t ino);
 
 void ext4_dir_set_csum(struct ext4_inode_ref *inode_ref,
 		       struct ext4_dir_en *dirent);

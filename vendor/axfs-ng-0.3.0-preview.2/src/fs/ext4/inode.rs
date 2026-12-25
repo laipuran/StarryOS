@@ -105,9 +105,22 @@ impl Inode {
     }
 
     fn lookup_locked(&self, fs: &mut LwExt4Filesystem, name: &str) -> VfsResult<DirEntry> {
-        let mut result = fs.lookup(self.ino, name).map_err(into_vfs_err)?;
-        let entry = result.entry();
-        Ok(self.create_entry(&entry, name))
+        if self.fs.has_negative_lookup(self.ino, name) {
+            return Err(VfsError::NotFound);
+        }
+        match fs.lookup(self.ino, name) {
+            Ok(mut result) => {
+                let entry = result.entry();
+                Ok(self.create_entry(&entry, name))
+            }
+            Err(err) => {
+                let err = into_vfs_err(err);
+                if err == VfsError::NotFound {
+                    self.fs.remember_negative_lookup(self.ino, name);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn update_ctime_locked(&self, fs: &mut LwExt4Filesystem, ino: u32) -> VfsResult<()> {
@@ -399,6 +412,7 @@ impl DirNodeOps for Inode {
         let (ino, attr) = fs
             .create(self.ino, name, inode_type, permission.bits() as _)
             .map_err(into_vfs_err)?;
+        self.fs.invalidate_negative_lookup(self.ino);
         self.fs.reset_inode_cache(ino);
         self.cache.invalidate_metadata();
 
@@ -446,6 +460,7 @@ impl DirNodeOps for Inode {
         let mut fs = self.fs.lock();
         fs.link(self.ino, name, node.inode() as _)
             .map_err(into_vfs_err)?;
+        self.fs.invalidate_negative_lookup(self.ino);
         self.update_ctime_locked(&mut fs, node.inode() as _)?;
         self.cache.invalidate_metadata();
         self.lookup_locked(&mut fs, name)
@@ -456,6 +471,7 @@ impl DirNodeOps for Inode {
         let (child_ino, nlink, is_dir) = fs
             .unlink(self.ino, name)
             .map_err(into_vfs_err)?;
+        self.fs.invalidate_negative_lookup(self.ino);
         self.cache.invalidate_metadata();
         if is_dir || nlink <= 1 {
             self.fs.reset_inode_cache(child_ino);
@@ -486,6 +502,8 @@ impl DirNodeOps for Inode {
         };
         fs.rename(self.ino, src_name, dst_dir.ino, dst_name)
             .map_err(into_vfs_err)?;
+        self.fs.invalidate_negative_lookup(self.ino);
+        self.fs.invalidate_negative_lookup(dst_dir.ino);
         self.cache.invalidate_metadata();
         dst_dir.cache.invalidate_metadata();
         self.fs.invalidate_metadata_for_inode(src_ino);

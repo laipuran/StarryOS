@@ -53,19 +53,75 @@ static int ext4_bcache_lba_compare(struct ext4_buf *a, struct ext4_buf *b)
 	 return 0;
 }
 
-static int ext4_bcache_lru_compare(struct ext4_buf *a, struct ext4_buf *b)
-{
-	if (a->lru_id > b->lru_id)
-		return 1;
-	else if (a->lru_id < b->lru_id)
-		return -1;
-	return 0;
-}
-
 RB_GENERATE_INTERNAL(ext4_buf_lba, ext4_buf, lba_node,
 		     ext4_bcache_lba_compare, static inline)
-RB_GENERATE_INTERNAL(ext4_buf_lru, ext4_buf, lru_node,
-		     ext4_bcache_lru_compare, static inline)
+
+static inline uint32_t ext4_buf_hash(uint64_t lba)
+{
+	lba ^= lba >> 17;
+	lba ^= lba >> 9;
+	return (uint32_t)(lba & 511u);
+}
+
+static inline void ext4_bcache_lru_remove(struct ext4_bcache *bc,
+					  struct ext4_buf *buf)
+{
+	if (!buf->on_lru)
+		return;
+
+	if (buf->lru_prev)
+		buf->lru_prev->lru_next = buf->lru_next;
+	else
+		bc->lru_head = buf->lru_next;
+	if (buf->lru_next)
+		buf->lru_next->lru_prev = buf->lru_prev;
+	else
+		bc->lru_tail = buf->lru_prev;
+
+	buf->lru_prev = NULL;
+	buf->lru_next = NULL;
+	buf->on_lru = false;
+}
+
+static inline void ext4_bcache_lru_insert_tail(struct ext4_bcache *bc,
+					       struct ext4_buf *buf)
+{
+	if (buf->on_lru)
+		return;
+
+	buf->lru_id = ++bc->lru_ctr;
+	buf->lru_prev = bc->lru_tail;
+	buf->lru_next = NULL;
+	if (bc->lru_tail)
+		bc->lru_tail->lru_next = buf;
+	else
+		bc->lru_head = buf;
+	bc->lru_tail = buf;
+	buf->on_lru = true;
+}
+
+static inline void ext4_bcache_hash_insert(struct ext4_bcache *bc,
+					   struct ext4_buf *buf)
+{
+	uint32_t h = ext4_buf_hash(buf->lba);
+	buf->hash_next = bc->lba_hash[h];
+	bc->lba_hash[h] = buf;
+}
+
+static inline void ext4_bcache_hash_remove(struct ext4_bcache *bc,
+					   struct ext4_buf *buf)
+{
+	uint32_t h = ext4_buf_hash(buf->lba);
+	struct ext4_buf **pp = &bc->lba_hash[h];
+	while (*pp) {
+		if (*pp == buf) {
+			*pp = buf->hash_next;
+			buf->hash_next = NULL;
+			return;
+		}
+		pp = &(*pp)->hash_next;
+	}
+}
 
 int ext4_bcache_init_dynamic(struct ext4_bcache *bc, uint32_t cnt,
 			     uint32_t itemsize)
@@ -146,16 +202,18 @@ static void ext4_buf_free(struct ext4_buf *buf)
 static struct ext4_buf *
 ext4_buf_lookup(struct ext4_bcache *bc, uint64_t lba)
 {
-	struct ext4_buf tmp = {
-		.lba = lba
-	};
-
-	return RB_FIND(ext4_buf_lba, &bc->lba_root, &tmp);
+	struct ext4_buf *buf = bc->lba_hash[ext4_buf_hash(lba)];
+	while (buf) {
+		if (buf->lba == lba)
+			return buf;
+		buf = buf->hash_next;
+	}
+	return NULL;
 }
 
 struct ext4_buf *ext4_buf_lowest_lru(struct ext4_bcache *bc)
 {
-	return RB_MIN(ext4_buf_lru, &bc->lru_root);
+	return bc->lru_head;
 }
 
 void ext4_bcache_drop_buf(struct ext4_bcache *bc, struct ext4_buf *buf)
@@ -166,8 +224,9 @@ void ext4_bcache_drop_buf(struct ext4_bcache *bc, struct ext4_buf *buf)
 				"lba: %" PRIu64 ", refctr: %" PRIu32 "\n",
 				buf->lba, buf->refctr);
 	} else
-		RB_REMOVE(ext4_buf_lru, &bc->lru_root, buf);
+		ext4_bcache_lru_remove(bc, buf);
 
+	ext4_bcache_hash_remove(bc, buf);
 	RB_REMOVE(ext4_buf_lba, &bc->lba_root, buf);
 
 	/*Forcibly drop dirty buffer.*/
@@ -232,7 +291,7 @@ ext4_bcache_find_get(struct ext4_bcache *bc, struct ext4_block *b,
 			/* Assign new value to LRU id and increment LRU counter
 			 * by 1*/
 			buf->lru_id = ++bc->lru_ctr;
-			RB_REMOVE(ext4_buf_lru, &bc->lru_root, buf);
+			ext4_bcache_lru_remove(bc, buf);
 			if (ext4_bcache_test_flag(buf, BC_DIRTY))
 				ext4_bcache_remove_dirty_node(bc, buf);
 
@@ -263,6 +322,7 @@ int ext4_bcache_alloc(struct ext4_bcache *bc, struct ext4_block *b,
 		return ENOMEM;
 
 	RB_INSERT(ext4_buf_lba, &bc->lba_root, buf);
+	ext4_bcache_hash_insert(bc, buf);
 	/* One more buffer in bcache now. :-) */
 	bc->ref_blocks++;
 
@@ -303,7 +363,7 @@ int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b)
 
 	/* We are the last one touching this buffer, do the cleanups. */
 	if (!buf->refctr) {
-		RB_INSERT(ext4_buf_lru, &bc->lru_root, buf);
+		ext4_bcache_lru_insert_tail(bc, buf);
 		/* This buffer is ready to be flushed. */
 		if (ext4_bcache_test_flag(buf, BC_DIRTY) &&
 		    ext4_bcache_test_flag(buf, BC_UPTODATE)) {
