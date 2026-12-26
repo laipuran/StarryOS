@@ -313,7 +313,36 @@ pub fn run_idle() -> ! {
             continue;
         }
         trace!("idle task: waiting for IRQs...");
-        #[cfg(feature = "irq")]
-        axhal::asm::wait_for_irqs();
+        #[cfg(all(
+            feature = "irq",
+            feature = "preempt",
+            any(target_arch = "loongarch64", target_arch = "riscv64")
+        ))]
+        if matches!(
+            axconfig::PLATFORM,
+            "loongarch64-qemu-virt" | "riscv64-qemu-virt"
+        ) {
+            // Close the lost-wakeup window between the ready check above and
+            // halting: with IRQs disabled, consume any recorded wake and only
+            // halt when none is pending. On these QEMU targets a pending
+            // enabled interrupt still wakes the wait instruction while IRQs are
+            // masked, and the interrupt is taken after the guard drops.
+            let guard = kernel_guard::NoPreemptIrqSave::new();
+            if !crate::current().take_preempt_pending() {
+                axhal::asm::wait_for_irqs_masked();
+            }
+            drop(guard);
+        } else {
+            axhal::asm::wait_for_irqs();
+        }
+        #[cfg(not(all(
+            feature = "irq",
+            feature = "preempt",
+            any(target_arch = "loongarch64", target_arch = "riscv64")
+        )))]
+        {
+            #[cfg(feature = "irq")]
+            axhal::asm::wait_for_irqs();
+        }
     }
 }

@@ -365,14 +365,17 @@ impl TaskInner {
     #[inline]
     #[cfg(feature = "preempt")]
     pub(crate) fn set_preempt_pending(&self, pending: bool) {
-        // The idle task is not requeued by preemption (it is only selected as
-        // the fallback when the ready queue is empty), so preempting it while
-        // it holds a lock can strand both the idle task and that lock forever.
-        // It yields explicitly after each idle-loop iteration instead.
-        if pending && self.is_idle() {
-            return;
-        }
+        // The idle task is never preempted by the generic scheduler (it is not
+        // requeued, so preempting it while it holds a lock could strand both
+        // the idle task and that lock). Its pending flag is instead consumed
+        // at the idle-loop yield/halt boundary.
         self.need_resched.store(pending, Ordering::Release)
+    }
+
+    #[inline]
+    #[cfg(feature = "preempt")]
+    pub(crate) fn take_preempt_pending(&self) -> bool {
+        self.need_resched.swap(false, Ordering::AcqRel)
     }
 
     #[inline]
@@ -403,6 +406,11 @@ impl TaskInner {
     #[cold]
     fn preempt_if_pending(&self) {
         use kernel_guard::NoPreemptIrqSave;
+        // The idle task is never preempted here: its pending flag is consumed
+        // by run_idle, so a wake cannot strand the idle task or its locks.
+        if self.is_idle() {
+            return;
+        }
         // Recheck under the run queue guard: acquiring it disables preemption.
         let mut rq = crate::current_run_queue::<NoPreemptIrqSave>();
         if self.need_resched.load(Ordering::Acquire) {

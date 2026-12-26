@@ -32,6 +32,8 @@ pub(crate) struct GeneralOptions {
     recv_timeout_nanos: AtomicU64,
 
     device_mask: AtomicU32,
+    /// Use the preemptible network poll variant for local transports.
+    preemptible_network_poll: AtomicBool,
 }
 impl Default for GeneralOptions {
     fn default() -> Self {
@@ -52,6 +54,27 @@ impl GeneralOptions {
             recv_timeout_nanos: AtomicU64::new(0),
 
             device_mask: AtomicU32::new(0),
+            preemptible_network_poll: AtomicBool::new(false),
+        }
+    }
+
+    /// Options for transports that do not use IP network interfaces
+    /// (Unix-domain sockets): their readiness changes through socket
+    /// operations, and their wait loops can poll shared network state with
+    /// preemption enabled so timer wakeups are not delayed by the whole poll.
+    pub fn local_only() -> Self {
+        let options = Self::new();
+        options
+            .preemptible_network_poll
+            .store(true, Ordering::Relaxed);
+        options
+    }
+
+    fn poll_network(&self) {
+        if self.preemptible_network_poll.load(Ordering::Relaxed) {
+            crate::poll_interfaces_preemptible();
+        } else {
+            crate::poll_interfaces();
         }
     }
 
@@ -128,7 +151,7 @@ impl GeneralOptions {
             Err(AxError::WouldBlock) => {}
             Err(error) => return Err(error),
         }
-        crate::poll_interfaces();
+        self.poll_network();
         match f() {
             Ok(value) => return Ok(value),
             Err(AxError::WouldBlock) => {}
@@ -141,7 +164,7 @@ impl GeneralOptions {
         let wait = async {
             let result = interruptible(poll_fn(|cx| {
                 if axtask::future::take_deferred_wake() {
-                    crate::poll_interfaces();
+                    self.poll_network();
                 }
                 match f() {
                     Ok(value) => Poll::Ready(Ok(value)),
@@ -150,7 +173,7 @@ impl GeneralOptions {
                         pollable.register(cx, events);
                         let mut attempts = 0usize;
                         while attempts < 4 && axtask::future::take_deferred_wake() {
-                            crate::poll_interfaces();
+                            self.poll_network();
                             match f() {
                                 Ok(value) => return Poll::Ready(Ok(value)),
                                 Err(AxError::WouldBlock) => {}
@@ -198,7 +221,7 @@ impl GeneralOptions {
         let timeout = self.send_timeout();
         let result = self.wait_io(pollable, IoEvents::OUT, timeout, force_nonblocking, f)?;
         // Flush newly queued transmit data while the caller is still active.
-        crate::poll_interfaces();
+        self.poll_network();
         Ok(result)
     }
 

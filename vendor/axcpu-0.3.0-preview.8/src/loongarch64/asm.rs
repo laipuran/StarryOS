@@ -31,6 +31,19 @@ pub fn wait_for_irqs() {
     unsafe { loongArch64::asm::idle() }
 }
 
+/// Waits for an interrupt with local IRQs masked.
+///
+/// This is only valid on targets where the wait instruction resumes when an
+/// enabled interrupt becomes pending even if global interrupts are masked:
+/// LoongArch64 `idle` raises/wakes on a pending interrupt regardless of the
+/// global IRQ enable bit. The caller must keep IRQs masked while checking
+/// its wake condition and re-enable them afterwards so the interrupt is taken.
+/// Other architectures must keep using [`wait_for_irqs`] with IRQs enabled.
+#[inline]
+pub fn wait_for_irqs_masked() {
+    wait_for_irqs()
+}
+
 /// Halt the current CPU.
 #[inline]
 pub fn halt() {
