@@ -199,6 +199,14 @@ impl MappingBackend for Backend {
             warn!("Failed to protect area: {err:?}");
             return false;
         }
+        // A freshly reserved mapping (e.g. a large thread stack before its
+        // first fault) has no populated page-table leaves. The generic
+        // page-by-page protect path would still walk every 4 KiB slot in the
+        // range, so skip it when the range contains no leaf entries at all.
+        // Any non-empty range keeps the generic path untouched.
+        if cursor.next_leaf(start, range.end).is_none() {
+            return true;
+        }
         cursor.protect_region(start, size, new_flags).is_ok()
     }
 }
