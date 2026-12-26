@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from page_table_multiarch 0.6.1 (crates.io).
 use core::{marker::PhantomData, ops::Deref};
 
 use arrayvec::ArrayVec;

@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axtask 0.3.0-preview.2 (crates.io).
 #[cfg(feature = "smp")]
 use alloc::sync::Weak;
 use alloc::{collections::VecDeque, sync::Arc};

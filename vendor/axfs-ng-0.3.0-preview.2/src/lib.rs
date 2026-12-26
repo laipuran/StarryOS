@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axfs-ng 0.3.0-preview.2 (crates.io).
 //! ArceOS filesystem module.
 //!
 //! Provides high-level filesystem operations built on top of the VFS layer,

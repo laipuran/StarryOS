@@ -5,6 +5,7 @@
 // See LICENSES for license details.
 //
 // This file has been modified by KylinSoft on 2025.
+// Modified by Team 又是内核 (2026) from Starry-OS/StarryOS at 2e075acc (Apache-2.0; see LICENSE and NOTICE).
 
 use alloc::{
     borrow::Cow,

@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axfatfs 0.1.0-pre.0 (crates.io).
 use core::convert::TryFrom;
 
 use crate::dir_entry::DirEntryEditor;

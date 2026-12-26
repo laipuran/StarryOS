@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from bitmap-allocator 0.2.1 (crates.io).
 #![no_std]
 #![doc = include_str!("../README.md")]
 

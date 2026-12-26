@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from kernel-elf-parser 0.3.4 (crates.io).
 //! Initialize the user stack for the application
 //!
 //! The structure of the user stack is described in the following figure:

@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from starry-signal 0.3.0 (crates.io).
 use core::ffi::c_ulong;
 
 use bitflags::bitflags;

@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from starry-smoltcp 0.12.1-preview.1 (crates.io).
 use super::*;
 
 /// Enum used for the process_hopbyhop function. In some cases, when discarding a packet, an ICMP

@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axallocator 0.2.0 (crates.io).
 //! Bitmap allocation in page-granularity.
 
 use bitmap_allocator::BitAlloc;
