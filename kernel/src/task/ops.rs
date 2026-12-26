@@ -342,10 +342,11 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
 
     // Publish owner death before clearing the thread ID and waking joiners.
     let head = thr.robust_list_head() as *const RobustListHead;
-    if !head.is_null()
-        && let Err(err) = exit_robust_list(head)
-    {
-        warn!("exit robust list failed: {err:?}");
+    if !head.is_null() {
+        // Linux ignores faults while walking the robust list at exit. In
+        // particular, a detached musl thread may unmap its own stack before
+        // issuing exit, so EFAULT here is expected and must stay silent.
+        let _ = exit_robust_list(head);
     }
 
     let clear_child_tid = thr.clear_child_tid() as *mut u32;

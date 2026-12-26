@@ -102,6 +102,42 @@ impl<B: MappingBackend> MemorySet<B> {
         }
     }
 
+    /// Finds a free area scanning from the top of the limit range downward.
+    pub fn find_free_area_topdown(
+        &self,
+        size: usize,
+        limit: AddrRange<B::Addr>,
+        align: usize,
+    ) -> Option<B::Addr> {
+        if size % align != 0 {
+            return None;
+        }
+        let fit = |lo: B::Addr, hi: B::Addr| -> Option<B::Addr> {
+            let max_start = hi.checked_sub(size)?;
+            let start = max_start.align_down(align);
+            (start >= lo).then_some(start)
+        };
+        let mut gap_end = limit.end;
+        for (_, area) in self.areas.range(..limit.end).rev() {
+            let range = area.va_range();
+            if range.start >= limit.end {
+                continue;
+            }
+            if range.end <= limit.start {
+                break;
+            }
+            let lower = range.end.max(limit.start);
+            if let Some(start) = fit(lower, gap_end) {
+                return Some(start);
+            }
+            if range.start <= limit.start {
+                return None;
+            }
+            gap_end = gap_end.min(range.start);
+        }
+        fit(limit.start, gap_end)
+    }
+
     /// Add a new memory mapping.
     ///
     /// The mapping is represented by a [`MemoryArea`].

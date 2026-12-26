@@ -5,6 +5,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
+use core::fmt;
 
 use axfs_ng_vfs::{
     Location, Metadata, NodePermission, NodeType, VfsError, VfsResult,
@@ -45,11 +46,43 @@ pub struct ReadDirEntry {
     pub offset: u64,
 }
 
+const PARENT_CACHE_SLOTS: usize = 64;
+
+#[derive(Clone)]
+struct ParentCacheEntry {
+    generation: u64,
+    path: String,
+    location: Location,
+}
+
+struct ParentCache {
+    entries: [Option<ParentCacheEntry>; PARENT_CACHE_SLOTS],
+}
+
+impl Default for ParentCache {
+    fn default() -> Self {
+        Self {
+            entries: core::array::from_fn(|_| None),
+        }
+    }
+}
+
+
 /// Provides `std::fs`-like interface.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FsContext {
     root_dir: Location,
     current_dir: Location,
+    parent_cache: Arc<Mutex<ParentCache>>,
+}
+
+impl fmt::Debug for FsContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FsContext")
+            .field("root_dir", &self.root_dir)
+            .field("current_dir", &self.current_dir)
+            .finish()
+    }
 }
 
 impl FsContext {
@@ -58,6 +91,7 @@ impl FsContext {
         Self {
             root_dir: root_dir.clone(),
             current_dir: root_dir,
+            parent_cache: Arc::new(Mutex::new(ParentCache::default())),
         }
     }
 
@@ -85,6 +119,7 @@ impl FsContext {
         Ok(Self {
             root_dir: self.root_dir.clone(),
             current_dir,
+            parent_cache: self.parent_cache.clone(),
         })
     }
 
@@ -204,6 +239,14 @@ impl FsContext {
         Ok((dir, entry_name))
     }
 
+    /// Resolves a single entry name below an already-resolved parent,
+    /// following a final symlink if present.
+    pub fn resolve_child(&self, parent: &Location, name: &str) -> VfsResult<Location> {
+        let loc = parent.lookup_no_follow(name)?;
+        let mut follow_count = 0;
+        self.follow_symlink_from(parent, loc, &mut follow_count, &mut |_| Ok(()))
+    }
+
     /// Resolves a path starting from `current_dir`.
     pub fn resolve(&self, path: impl AsRef<Path>) -> VfsResult<Location> {
         let mut follow_count = 0;
@@ -276,6 +319,67 @@ impl FsContext {
         }
     }
 
+    /// Resolves the parent of a simple absolute path, reusing a recently
+    /// resolved parent directory when the namespace topology is unchanged.
+    pub fn resolve_parent_cached<'a>(
+        &self,
+        path: &'a Path,
+    ) -> VfsResult<(Location, Cow<'a, str>)> {
+        let s = path.as_str();
+        if !s.starts_with('/') {
+            return self.resolve_parent(path);
+        }
+        let bytes = s.as_bytes();
+        let Some(back) = bytes.iter().rev().position(|&b| b == b'/') else {
+            return self.resolve_parent(path);
+        };
+        let slash = bytes.len() - 1 - back;
+        let name = &s[slash + 1..];
+        if name.is_empty() || name == "." || name == ".." || name.len() > 255 {
+            return self.resolve_parent(path);
+        }
+        let parent_str = if slash == 0 { "/" } else { &s[..slash] };
+        // `/proc/self` (and `/dev/fd`) resolve relative to the calling task.
+        // Caching these directories across forks or threads would bind later
+        // lookups to the task that populated the cache.
+        if parent_str == "/proc"
+            || parent_str.starts_with("/proc/")
+            || parent_str == "/dev/fd"
+            || parent_str.starts_with("/dev/fd/")
+        {
+            return self.resolve_parent(path);
+        }
+
+        let generation = axfs_ng_vfs::namespace_generation();
+        let parent_bytes = parent_str.as_bytes();
+        let slot = (parent_bytes.len()
+            ^ (parent_bytes.first().copied().unwrap_or(0) as usize)
+            ^ (parent_bytes.last().copied().unwrap_or(0) as usize))
+            & (PARENT_CACHE_SLOTS - 1);
+        {
+            let cache = self.parent_cache.lock();
+            if let Some(entry) = &cache.entries[slot]
+                && entry.generation == generation
+                && entry.path == parent_str
+            {
+                return Ok((entry.location.clone(), Cow::Borrowed(name)));
+            }
+        }
+
+        let (parent, resolved_name) = self.resolve_parent(path)?;
+        if axfs_ng_vfs::namespace_generation() == generation
+            && resolved_name == name
+        {
+            let mut cache = self.parent_cache.lock();
+            cache.entries[slot] = Some(ParentCacheEntry {
+                generation,
+                path: parent_str.to_owned(),
+                location: parent.clone(),
+            });
+        }
+        Ok((parent, resolved_name))
+    }
+
     /// Resolves a path starting from `current_dir`, returning the parent
     /// directory and the name of the entry.
     ///
@@ -333,20 +437,14 @@ impl FsContext {
 
     /// Removes a file from the filesystem.
     pub fn remove_file(&self, path: impl AsRef<Path>) -> VfsResult<()> {
-        let entry = self.resolve_no_follow(path.as_ref())?;
-        entry
-            .parent()
-            .ok_or(VfsError::IsADirectory)?
-            .unlink(&entry.name(), false)
+        let (parent, name) = self.resolve_parent_cached(path.as_ref())?;
+        parent.unlink(&name, false)
     }
 
     /// Removes a directory from the filesystem.
     pub fn remove_dir(&self, path: impl AsRef<Path>) -> VfsResult<()> {
-        let entry = self.resolve_no_follow(path.as_ref())?;
-        entry
-            .parent()
-            .ok_or(VfsError::ResourceBusy)?
-            .unlink(&entry.name(), true)
+        let (parent, name) = self.resolve_parent_cached(path.as_ref())?;
+        parent.unlink(&name, true)
     }
 
     /// Renames a file or directory to a new name, replacing the original file

@@ -174,21 +174,21 @@ pub fn sys_mmap(
         dst_addr
     } else {
         let align = page_size as usize;
-        aspace
-            .find_free_area(
-                VirtAddr::from(start),
-                length,
-                VirtAddrRange::new(aspace.base(), aspace.end()),
-                align,
-            )
-            .or(aspace.find_free_area(
-                aspace.base(),
-                length,
-                VirtAddrRange::new(aspace.base(), aspace.end()),
-                align,
-            ))
-            .ok_or(AxError::NoMemory)?
+        let limit = VirtAddrRange::new(aspace.base(), aspace.end());
+        let found = if addr == 0 {
+            aspace
+                .find_free_area_topdown(length, limit, align)
+                .or_else(|| aspace.find_free_area(aspace.base(), length, limit, align))
+        } else {
+            aspace
+                .find_free_area(VirtAddr::from(start), length, limit, align)
+                .or_else(|| aspace.find_free_area(aspace.base(), length, limit, align))
+        };
+        found.ok_or(AxError::NoMemory)?
     };
+    if addr == 0 && !map_flags.intersects(MmapFlags::FIXED | MmapFlags::FIXED_NOREPLACE) {
+        aspace.set_mmap_top_hint(Some(start));
+    }
 
     let backend = match map_type {
         MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE => {
@@ -207,43 +207,62 @@ pub fn sys_mmap(
                         )
                     }
                     FileBackend::Direct(loc) => {
-                        let device = loc
-                            .entry()
-                            .downcast::<Device>()
-                            .map_err(|_| AxError::NoSuchDevice)?;
-
-                        match device.mmap() {
-                            DeviceMmap::None => {
-                                return Err(AxError::NoSuchDevice);
-                            }
-                            DeviceMmap::Zero => {
-                                let may_write = file.flags().contains(FileFlags::WRITE);
-                                Backend::new_shared_with_write(
-                                    start,
-                                    Arc::new(SharedPages::new(length, PageSize::Size4K)?),
-                                    may_write,
-                                )
-                            }
-                            DeviceMmap::ReadOnly => {
-                                Backend::new_cow(start, page_size, backend, offset as u64, None)
-                            }
-                            DeviceMmap::Physical(mut range) => {
-                                range.start += offset;
-                                if range.is_empty() {
-                                    return Err(AxError::InvalidInput);
-                                }
-                                length = length.min(range.size().align_down(page_size));
-                                Backend::new_linear(
-                                    start.as_usize() as isize - range.start.as_usize() as isize,
-                                )
-                            }
-                            DeviceMmap::Cache(cache) => Backend::new_file(
+                        if loc.node_type() == axfs_ng_vfs::NodeType::RegularFile
+                            && let Ok(file_node) = loc.entry().as_file()
+                            && let Ok(node) = file_node
+                                .inner()
+                                .clone()
+                                .into_any()
+                                .downcast::<crate::pseudofs::MemoryNode>()
+                            && node.is_direct_fs()
+                        {
+                            let cache = node.promote_to_cached(&loc)?;
+                            Backend::new_file(
                                 start,
                                 cache,
                                 file.flags(),
                                 offset,
                                 &curr.as_thread().proc_data.aspace,
-                            ),
+                            )
+                        } else {
+                            let device = loc
+                                .entry()
+                                .downcast::<Device>()
+                                .map_err(|_| AxError::NoSuchDevice)?;
+
+                            match device.mmap() {
+                                DeviceMmap::None => {
+                                    return Err(AxError::NoSuchDevice);
+                                }
+                                DeviceMmap::Zero => {
+                                    let may_write = file.flags().contains(FileFlags::WRITE);
+                                    Backend::new_shared_with_write(
+                                        start,
+                                        Arc::new(SharedPages::new(length, PageSize::Size4K)?),
+                                        may_write,
+                                    )
+                                }
+                                DeviceMmap::ReadOnly => {
+                                    Backend::new_cow(start, page_size, backend, offset as u64, None)
+                                }
+                                DeviceMmap::Physical(mut range) => {
+                                    range.start += offset;
+                                    if range.is_empty() {
+                                        return Err(AxError::InvalidInput);
+                                    }
+                                    length = length.min(range.size().align_down(page_size));
+                                    Backend::new_linear(
+                                        start.as_usize() as isize - range.start.as_usize() as isize,
+                                    )
+                                }
+                                DeviceMmap::Cache(cache) => Backend::new_file(
+                                    start,
+                                    cache,
+                                    file.flags(),
+                                    offset,
+                                    &curr.as_thread().proc_data.aspace,
+                                ),
+                            }
                         }
                     }
                 }
@@ -330,13 +349,11 @@ pub fn sys_mremap(addr: usize, old_size: usize, new_size: usize, flags: u32) -> 
         return Err(AxError::InvalidInput);
     }
 
+    let limit = VirtAddrRange::new(aspace.base(), aspace.end());
+    let align = PageSize::Size4K as usize;
     let new_addr = aspace
-        .find_free_area(
-            addr,
-            new_size,
-            VirtAddrRange::new(aspace.base(), aspace.end()),
-            PageSize::Size4K as usize,
-        )
+        .find_free_area(addr, new_size, limit, align)
+        .or_else(|| aspace.find_free_area_topdown(new_size, limit, align))
         .ok_or(AxError::NoMemory)?;
     let new_backend = area_backend
         .new_file_like(new_addr, &curr.as_thread().proc_data.aspace)

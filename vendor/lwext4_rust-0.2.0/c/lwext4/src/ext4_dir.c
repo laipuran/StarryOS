@@ -399,14 +399,23 @@ void ext4_dir_write_entry(struct ext4_sblock *sb, struct ext4_dir_en *en,
 	memcpy(en->name, name, name_len);
 }
 
+struct ext4_dir_insert_hint {
+	uint32_t offset;
+	uint16_t rec_len;
+	uint16_t split_sz;
+	uint8_t kind;
+};
+
 /* Scan one linear directory leaf block without modifying it.
  * Detects an existing entry with the same name and whether the block has
  * space for an entry of @name_len bytes (with the same rules used by
- * ext4_dir_try_insert_entry()). */
+ * ext4_dir_try_insert_entry()). When @slot is non-NULL, records the first
+ * insertion point so the caller can insert without scanning the block again. */
 static int ext4_dir_scan_block(struct ext4_sblock *sb,
 			       struct ext4_block *block,
 			       const char *name, uint32_t name_len,
-			       bool *found, bool *has_space)
+			       bool *found, bool *has_space,
+			       struct ext4_dir_insert_hint *slot)
 {
 	uint32_t block_size = ext4_sb_get_block_size(sb);
 	uint16_t required_len = sizeof(struct ext4_fake_dir_entry) + name_len;
@@ -426,8 +435,15 @@ static int ext4_dir_scan_block(struct ext4_sblock *sb,
 
 		if (inode == 0) {
 			if ((itype != EXT4_DIRENTRY_DIR_CSUM) &&
-			    (rec_len >= required_len))
+			    (rec_len >= required_len)) {
 				*has_space = true;
+				if (slot && slot->kind == 0) {
+					slot->offset = (uint32_t)((uint8_t *)start -
+								block->data);
+					slot->rec_len = rec_len;
+					slot->kind = 1;
+				}
+			}
 		} else {
 			uint16_t used_len =
 			    ext4_dir_en_get_name_len(sb, start);
@@ -446,14 +462,68 @@ static int ext4_dir_scan_block(struct ext4_sblock *sb,
 
 			if (rec_len >= sz) {
 				free_space = rec_len - sz;
-				if (free_space >= required_len)
+				if (free_space >= required_len) {
 					*has_space = true;
+					if (slot && slot->kind == 0) {
+						slot->offset =
+						    (uint32_t)((uint8_t *)start -
+							       block->data);
+						slot->rec_len = rec_len;
+						slot->split_sz = (uint16_t)sz;
+						slot->kind = 2;
+					}
+				}
 			}
 		}
 
 		start = (void *)((uint8_t *)start + rec_len);
 	}
 
+	return EOK;
+}
+
+static inline void ext4_dir_bloom_set(struct ext4_fs *fs, const char *name,
+				      uint32_t name_len);
+static inline bool ext4_dir_bloom_maybe(struct ext4_fs *fs, const char *name,
+					uint32_t name_len);
+static inline void ext4_dir_bloom_add(struct ext4_fs *fs, const char *name,
+				      uint32_t name_len);
+
+static int ext4_dir_insert_with_hint(struct ext4_sblock *sb,
+				     struct ext4_inode_ref *parent,
+				     struct ext4_block *block,
+				     const struct ext4_dir_insert_hint *slot,
+				     struct ext4_inode_ref *child,
+				     const char *name, uint32_t name_len,
+				     uint64_t fblock)
+{
+	uint32_t new_offset;
+	if (slot->kind == 1) {
+		struct ext4_dir_en *e = (void *)(block->data + slot->offset);
+		ext4_dir_write_entry(sb, e, slot->rec_len, child, name,
+				     name_len);
+		new_offset = slot->offset;
+	} else if (slot->kind == 2) {
+		struct ext4_dir_en *e = (void *)(block->data + slot->offset);
+		struct ext4_dir_en *ne =
+		    (void *)((uint8_t *)e + slot->split_sz);
+		ext4_dir_en_set_entry_len(e, slot->split_sz);
+		ext4_dir_write_entry(sb, ne,
+				     (uint16_t)(slot->rec_len - slot->split_sz),
+				     child, name, name_len);
+		new_offset = slot->offset + slot->split_sz;
+	} else {
+		return ENOSPC;
+	}
+	ext4_dir_set_csum_lazy(parent, block);
+	struct ext4_fs *fs = parent->fs;
+	fs->ins_hint_state = 1;
+	fs->ins_hint_parent = parent->index;
+	fs->ins_hint_fblock = fblock;
+	fs->ins_hint_offset = new_offset;
+	ext4_dir_bloom_add(fs, name, name_len);
+	ext4_dir_cache_put(fs, parent->index, name, name_len, fblock,
+			   new_offset, child->index);
 	return EOK;
 }
 
@@ -468,6 +538,51 @@ static uint32_t ext4_dir_name_hash(const char *name, uint32_t len)
 	return h;
 }
 
+#define EXT4_DIR_BLOOM_BITS (sizeof(((struct ext4_fs *)0)->dir_bloom_bits) * 8u)
+
+static inline uint32_t ext4_dir_bloom_mix(uint32_t h, uint32_t i,
+					  uint32_t name_len)
+{
+	uint32_t x = h + i * 0x9e3779b1u + name_len * 0x85ebca6bu;
+	x ^= x >> 16;
+	x *= 0x7feb352du;
+	x ^= x >> 15;
+	return x & (EXT4_DIR_BLOOM_BITS - 1u);
+}
+
+static inline void ext4_dir_bloom_set(struct ext4_fs *fs, const char *name,
+				      uint32_t name_len)
+{
+	uint32_t h = ext4_dir_name_hash(name, name_len);
+	for (uint32_t i = 0; i < 3; i++) {
+		uint32_t bit = ext4_dir_bloom_mix(h, i, name_len);
+		fs->dir_bloom_bits[bit >> 5] |= 1u << (bit & 31u);
+	}
+}
+
+static inline bool ext4_dir_bloom_maybe(struct ext4_fs *fs, const char *name,
+					uint32_t name_len)
+{
+	uint32_t h = ext4_dir_name_hash(name, name_len);
+	for (uint32_t i = 0; i < 3; i++) {
+		uint32_t bit = ext4_dir_bloom_mix(h, i, name_len);
+		if (!(fs->dir_bloom_bits[bit >> 5] & (1u << (bit & 31u))))
+			return false;
+	}
+	return true;
+}
+
+static inline void ext4_dir_bloom_add(struct ext4_fs *fs, const char *name,
+				      uint32_t name_len)
+{
+	ext4_dir_bloom_set(fs, name, name_len);
+	if (fs->dir_bloom_state == 1) {
+		fs->dir_bloom_count++;
+		if (fs->dir_bloom_count > 4096)
+			fs->dir_bloom_state = 0;
+	}
+}
+
 static uint32_t ext4_dir_cache_index(uint32_t parent, uint32_t hash)
 {
 	return (hash ^ (parent * 2654435761u)) &
@@ -477,6 +592,13 @@ static uint32_t ext4_dir_cache_index(uint32_t parent, uint32_t hash)
 void ext4_dir_cache_clear(struct ext4_fs *fs)
 {
 	memset(fs->dir_entry_cache, 0, sizeof(fs->dir_entry_cache));
+	fs->dir_bloom_state = 0;
+	fs->dir_bloom_parent = 0;
+	fs->dir_bloom_count = 0;
+	fs->ins_hint_state = 0;
+	fs->ins_hint_parent = 0;
+	fs->rm_hint_state = 0;
+	fs->rm_hint_parent = 0;
 }
 
 void ext4_dir_cache_put(struct ext4_fs *fs, uint32_t parent, const char *name,
@@ -587,6 +709,144 @@ static int ext4_dir_scan_block_find(struct ext4_sblock *sb,
 	return ENOENT;
 }
 
+static int ext4_dir_bloom_build(struct ext4_inode_ref *parent,
+				uint32_t required_len)
+{
+	struct ext4_fs *fs = parent->fs;
+	struct ext4_sblock *sb = &fs->sb;
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	uint64_t inode_size = ext4_inode_get_size(sb, parent->inode);
+	uint32_t total_blocks = (uint32_t)(inode_size / block_size);
+
+	memset(fs->dir_bloom_bits, 0, sizeof(fs->dir_bloom_bits));
+	fs->dir_bloom_parent = parent->index;
+	fs->dir_bloom_count = 0;
+	fs->dir_bloom_state = 1;
+	fs->ins_hint_state = 0;
+	fs->ins_hint_parent = parent->index;
+
+	for (uint32_t iblock = 0; iblock < total_blocks; ++iblock) {
+		ext4_fsblk_t fblock;
+		int r = ext4_fs_get_inode_dblk_idx(parent, iblock, &fblock,
+						   false);
+		if (r != EOK)
+			return r;
+		struct ext4_block b;
+		r = ext4_trans_block_get(fs->bdev, &b, fblock);
+		if (r != EOK)
+			return r;
+		uint8_t *p = b.data;
+		uint8_t *end = b.data + block_size;
+		while (p + sizeof(struct ext4_fake_dir_entry) <= end) {
+			struct ext4_dir_en *e = (void *)p;
+			uint16_t rec_len = ext4_dir_en_get_entry_len(e);
+			if (rec_len < sizeof(struct ext4_fake_dir_entry) ||
+			    p + rec_len > end)
+				break;
+			uint32_t inode = ext4_dir_en_get_inode(e);
+			if (inode != 0) {
+				uint16_t nl = ext4_dir_en_get_name_len(sb, e);
+				if (nl <= rec_len -
+					      sizeof(struct ext4_fake_dir_entry)) {
+					ext4_dir_bloom_set(
+					    fs, (const char *)e->name, nl);
+					if (!fs->ins_hint_state) {
+						uint32_t sz =
+						    sizeof(struct
+							   ext4_fake_dir_entry) +
+						    nl;
+						if (sz & 3u)
+							sz += 4u - (sz & 3u);
+						if (rec_len >= sz &&
+						    rec_len - sz >=
+							required_len) {
+							fs->ins_hint_state = 1;
+							fs->ins_hint_fblock =
+							    fblock;
+							fs->ins_hint_offset =
+							    (uint32_t)(p -
+								       b.data);
+						}
+					}
+				}
+			} else if (!fs->ins_hint_state) {
+				uint8_t itype =
+				    ext4_dir_en_get_inode_type(sb, e);
+				if (itype != EXT4_DIRENTRY_DIR_CSUM &&
+				    rec_len >= required_len) {
+					fs->ins_hint_state = 1;
+					fs->ins_hint_fblock = fblock;
+					fs->ins_hint_offset =
+					    (uint32_t)(p - b.data);
+				}
+			}
+			p += rec_len;
+		}
+		r = ext4_block_set(fs->bdev, &b);
+		if (r != EOK)
+			return r;
+	}
+	return EOK;
+}
+
+static int ext4_dir_try_insert_from_hint(struct ext4_inode_ref *parent,
+					 struct ext4_inode_ref *child,
+					 const char *name, uint32_t name_len,
+					 uint32_t required_len)
+{
+	struct ext4_fs *fs = parent->fs;
+	struct ext4_sblock *sb = &fs->sb;
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	if (!fs->ins_hint_state || fs->ins_hint_parent != parent->index)
+		return ENOTSUP;
+	uint64_t fblock = fs->ins_hint_fblock;
+	uint32_t offset = fs->ins_hint_offset;
+	struct ext4_block b;
+	int r = ext4_trans_block_get(fs->bdev, &b, fblock);
+	if (r != EOK)
+		return r;
+	if (offset + sizeof(struct ext4_fake_dir_entry) > block_size) {
+		ext4_block_set(fs->bdev, &b);
+		return ENOTSUP;
+	}
+	struct ext4_dir_en *e = (void *)(b.data + offset);
+	uint16_t rec_len = ext4_dir_en_get_entry_len(e);
+	uint32_t inode = ext4_dir_en_get_inode(e);
+	uint32_t new_offset;
+	if (inode == 0) {
+		uint8_t itype = ext4_dir_en_get_inode_type(sb, e);
+		if (itype == EXT4_DIRENTRY_DIR_CSUM ||
+		    rec_len < required_len) {
+			ext4_block_set(fs->bdev, &b);
+			return ENOTSUP;
+		}
+		ext4_dir_write_entry(sb, e, rec_len, child, name, name_len);
+		new_offset = offset;
+	} else {
+		uint16_t used_len = ext4_dir_en_get_name_len(sb, e);
+		uint32_t sz = sizeof(struct ext4_fake_dir_entry) + used_len;
+		if (sz & 3u)
+			sz += 4u - (sz & 3u);
+		if (used_len > rec_len - sizeof(struct ext4_fake_dir_entry) ||
+		    rec_len < sz || rec_len - sz < required_len) {
+			ext4_block_set(fs->bdev, &b);
+			return ENOTSUP;
+		}
+		struct ext4_dir_en *ne = (void *)((uint8_t *)e + sz);
+		ext4_dir_en_set_entry_len(e, (uint16_t)sz);
+		ext4_dir_write_entry(sb, ne, (uint16_t)(rec_len - sz), child,
+				     name, name_len);
+		new_offset = offset + sz;
+	}
+	ext4_dir_set_csum_lazy(parent, &b);
+	fs->ins_hint_offset = new_offset;
+	ext4_dir_bloom_add(fs, name, name_len);
+	ext4_dir_cache_put(fs, parent->index, name, name_len, fblock,
+			   new_offset, child->index);
+	r = ext4_block_set(fs->bdev, &b);
+	return r;
+}
+
 int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 		       uint32_t name_len, struct ext4_inode_ref *child)
 {
@@ -637,7 +897,8 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 			if (r != EXT4_ERR_BAD_DX_DIR) {
 				if (r != EOK)
 					return r;
-
+				fs->dir_bloom_state = 0;
+				fs->ins_hint_state = 0;
 				return EOK;
 			}
 
@@ -645,6 +906,8 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 			ext4_inode_clear_flag(parent->inode,
 					      EXT4_INODE_FLAG_INDEX);
 			parent->dirty = true;
+			fs->dir_bloom_state = 0;
+			fs->ins_hint_state = 0;
 		}
 	}
 #endif
@@ -655,6 +918,29 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 	uint32_t block_size = ext4_sb_get_block_size(sb);
 	uint64_t inode_size = ext4_inode_get_size(sb, parent->inode);
 	uint32_t total_blocks = (uint32_t)(inode_size / block_size);
+
+	{
+		uint32_t required_len =
+		    sizeof(struct ext4_fake_dir_entry) + name_len;
+		if (required_len % 4)
+			required_len += 4 - (required_len % 4);
+		if (!fs->dir_bloom_state ||
+		    fs->dir_bloom_parent != parent->index ||
+		    fs->dir_bloom_count > 4096) {
+			r = ext4_dir_bloom_build(parent, required_len);
+			if (r != EOK)
+				return r;
+		}
+		if (!ext4_dir_bloom_maybe(fs, name, name_len)) {
+			r = ext4_dir_try_insert_from_hint(parent, child,
+							  name, name_len,
+							  required_len);
+			if (r == EOK)
+				return EOK;
+			if (r != ENOTSUP)
+				return r;
+		}
+	}
 
 	if (hint_ok && (hint_kind == 2 || hint_kind == 3)) {
 		uint16_t required_len =
@@ -743,6 +1029,11 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 
 				int hsr = ext4_block_set(fs->bdev, &hb);
 				if (done) {
+					fs->dir_bloom_state = 0;
+					fs->ins_hint_state = 1;
+					fs->ins_hint_parent = parent->index;
+					fs->ins_hint_fblock = hint_fblock;
+					fs->ins_hint_offset = hint_new_off;
 					if (hsr == EOK)
 						ext4_dir_cache_put(
 						    fs, parent->index, name,
@@ -776,8 +1067,9 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 			ext4_dbg(DEBUG_DIR,
 				 DBG_WARN "Leaf block checksum failed."
 				 "Inode: %" PRIu32"\n", parent->index);
+		struct ext4_dir_insert_hint slot = {0, 0, 0, 0};
 		r = ext4_dir_scan_block(sb, &block, name, name_len,
-					&found, &block_has_space);
+					&found, &block_has_space, &slot);
 		if (r != EOK) {
 			rs = ext4_block_set(fs->bdev, &block);
 			return r;
@@ -787,8 +1079,14 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 			return rs != EOK ? rs : EEXIST;
 		}
 		if (block_has_space) {
-			r = ext4_dir_try_insert_entry(sb, parent, &block,
-						      child, name, name_len);
+			r = ext4_dir_insert_with_hint(sb, parent, &block,
+						      &slot, child, name,
+						      name_len, fblock);
+			if (r == ENOSPC) {
+				fs->ins_hint_state = 0;
+				r = ext4_dir_try_insert_entry(
+				    sb, parent, &block, child, name, name_len);
+			}
 			rs = ext4_block_set(fs->bdev, &block);
 			if (r == EOK)
 				return rs;
@@ -805,9 +1103,11 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 	}
 
 	/* Single pass: reject duplicate names and remember a block with space */
+	struct ext4_dir_insert_hint space_slot = {0, 0, 0, 0};
 	for (iblock = 0; iblock < total_blocks; ++iblock) {
 		bool found = false;
 		bool block_has_space = false;
+		struct ext4_dir_insert_hint block_slot = {0, 0, 0, 0};
 		struct ext4_block block;
 		int rs;
 
@@ -829,7 +1129,7 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 		}
 
 		r = ext4_dir_scan_block(sb, &block, name, name_len,
-					&found, &block_has_space);
+					&found, &block_has_space, &block_slot);
 		rs = ext4_block_set(fs->bdev, &block);
 		if (r != EOK)
 			return r;
@@ -840,6 +1140,7 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 		if (block_has_space && !has_space) {
 			has_space = true;
 			space_fblock = fblock;
+			space_slot = block_slot;
 		}
 	}
 
@@ -858,8 +1159,14 @@ int ext4_dir_add_entry(struct ext4_inode_ref *parent, const char *name,
 				 parent->index);
 		}
 
-		r = ext4_dir_try_insert_entry(sb, parent, &block, child,
-					      name, name_len);
+		r = ext4_dir_insert_with_hint(sb, parent, &block, &space_slot,
+					      child, name, name_len,
+					      space_fblock);
+		if (r == ENOSPC) {
+			fs->ins_hint_state = 0;
+			r = ext4_dir_try_insert_entry(sb, parent, &block,
+						      child, name, name_len);
+		}
 		rs = ext4_block_set(fs->bdev, &block);
 		if (r == EOK && rs == EOK)
 			return EOK;
@@ -900,9 +1207,90 @@ append_dir_block:
 	}
 
 	ext4_dir_set_csum_lazy(parent, &b);
+	fs->ins_hint_state = 1;
+	fs->ins_hint_parent = parent->index;
+	fs->ins_hint_fblock = fblock;
+	fs->ins_hint_offset = 0;
+	ext4_dir_bloom_add(fs, name, name_len);
+	ext4_dir_cache_put(fs, parent->index, name, name_len, fblock, 0,
+			   child->index);
 	r = ext4_block_set(fs->bdev, &b);
 
 	return r;
+}
+
+/* Validate the next entry after the previous removed one.  A miss only
+ * disables the shortcut for this lookup; the caller then uses the regular
+ * directory search, so names and slots keep their Linux/ext4 semantics. */
+static int ext4_dir_cursor_find(struct ext4_dir_search_result *result,
+				struct ext4_inode_ref *parent,
+				const char *name, uint32_t name_len)
+{
+	struct ext4_fs *fs = parent->fs;
+	struct ext4_sblock *sb = &fs->sb;
+	if (!fs->rm_hint_state || fs->rm_hint_parent != parent->index)
+		return ENOENT;
+
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	uint64_t inode_size = ext4_inode_get_size(sb, parent->inode);
+	uint32_t total_blocks = (uint32_t)(inode_size / block_size);
+	uint32_t iblock = fs->rm_hint_iblock;
+	uint32_t offset = fs->rm_hint_offset;
+	if (offset >= block_size) {
+		++iblock;
+		offset = 0;
+	}
+	if (iblock >= total_blocks ||
+	    offset + sizeof(struct ext4_fake_dir_entry) > block_size)
+		return ENOENT;
+
+	ext4_fsblk_t fblock;
+	int r = ext4_fs_get_inode_dblk_idx(parent, iblock, &fblock, false);
+	if (r != EOK)
+		return ENOENT;
+	struct ext4_block b;
+	r = ext4_trans_block_get(fs->bdev, &b, fblock);
+	if (r != EOK)
+		return ENOENT;
+	if (!ext4_dir_verify_block(parent, &b)) {
+		ext4_dbg(DEBUG_DIR, DBG_WARN "Leaf block checksum failed."
+			 "Inode: %" PRIu32", Block: %" PRIu32"\n",
+			 parent->index, iblock);
+	}
+
+	struct ext4_dir_en *e = (void *)(b.data + offset);
+	uint16_t rec_len = ext4_dir_en_get_entry_len(e);
+	uint32_t inode = ext4_dir_en_get_inode(e);
+	if (rec_len < sizeof(struct ext4_fake_dir_entry) ||
+	    offset + rec_len > block_size || inode == 0)
+		goto miss;
+	uint16_t el = ext4_dir_en_get_name_len(sb, e);
+	if (el != name_len ||
+	    (uint32_t)el > (uint32_t)rec_len -
+			   (uint32_t)sizeof(struct ext4_fake_dir_entry) ||
+	    !ext4_dir_name_eq(name, (const char *)e->name, name_len))
+		goto miss;
+
+	result->block = b;
+	result->dentry = e;
+	result->prev = NULL;
+	result->iblock = iblock;
+	if (offset > 0) {
+		uint32_t poff = fs->rm_hint_prev_offset;
+		if (poff < offset &&
+		    poff + sizeof(struct ext4_fake_dir_entry) <= block_size) {
+			struct ext4_dir_en *p = (void *)(b.data + poff);
+			uint16_t plen = ext4_dir_en_get_entry_len(p);
+			if (plen >= sizeof(struct ext4_fake_dir_entry) &&
+			    poff + plen <= block_size && poff + plen == offset)
+				result->prev = p;
+		}
+	}
+	return EOK;
+
+miss:
+	ext4_block_set(fs->bdev, &b);
+	return ENOENT;
 }
 
 int ext4_dir_find_entry(struct ext4_dir_search_result *result,
@@ -917,6 +1305,7 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 	result->block.lb_id = 0;
 	result->dentry = NULL;
 	result->prev = NULL;
+	result->iblock = 0xFFFFFFFFu;
 
 	if (fs->dir_hint_state &&
 	    fs->dir_hint_parent == parent->index &&
@@ -951,6 +1340,9 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 	uint32_t block_size = ext4_sb_get_block_size(sb);
 	uint64_t inode_size = ext4_inode_get_size(sb, parent->inode);
 	uint32_t total_blocks = (uint32_t)(inode_size / block_size);
+
+	if (ext4_dir_cursor_find(result, parent, name, name_len) == EOK)
+		return EOK;
 
 	if (name_len <= 255) {
 		uint32_t h = ext4_dir_name_hash(name, name_len);
@@ -1037,6 +1429,7 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 			result->block = b;
 			result->dentry = res_entry;
 			result->prev = prev_entry;
+			result->iblock = iblock;
 			return EOK;
 		}
 
@@ -1076,12 +1469,16 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 		return ENOENT;
 
 	ext4_fs_invalidate_dir_hint(parent->fs);
+	parent->fs->ins_hint_state = 0;
+
+	/* Store entry position and original length before modifying the slot. */
+	uint32_t pos = (uint8_t *)result->dentry - result->block.data;
+	uint16_t del_len = ext4_dir_en_get_entry_len(result->dentry);
 
 	/* Invalidate entry */
 	ext4_dir_en_set_inode(result->dentry, 0);
 
-	/* Store entry position in block */
-	uint32_t pos = (uint8_t *)result->dentry - result->block.data;
+	uint32_t pred_off = 0;
 
 	/*
 	 * If entry is not the first in block, it must be merged
@@ -1100,10 +1497,9 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 			uint16_t prev_len =
 			    ext4_dir_en_get_entry_len(result->prev);
 			if (offset + prev_len == pos) {
-				uint16_t del_len;
-				del_len = ext4_dir_en_get_entry_len(result->dentry);
 				ext4_dir_en_set_entry_len(result->prev,
 							  prev_len + del_len);
+				pred_off = offset;
 				merged = true;
 			}
 		}
@@ -1123,13 +1519,24 @@ int ext4_dir_remove_found_entry(struct ext4_inode_ref *parent,
 		ext4_assert(de_len + offset == pos);
 
 		/* Add to removed entry length to predecessor's length */
-		uint16_t del_len;
-		del_len = ext4_dir_en_get_entry_len(result->dentry);
 		ext4_dir_en_set_entry_len(tmp_de, de_len + del_len);
+		pred_off = offset;
 		}
 	}
 
 	ext4_dir_set_csum_lazy(parent, &result->block);
+
+	struct ext4_fs *fs = parent->fs;
+	if (result->iblock != 0xFFFFFFFFu) {
+		fs->rm_hint_parent = parent->index;
+		fs->rm_hint_iblock = result->iblock;
+		fs->rm_hint_fblock = result->block.lb_id;
+		fs->rm_hint_offset = pos + del_len;
+		fs->rm_hint_prev_offset = pred_off;
+		fs->rm_hint_state = 1;
+	} else {
+		fs->rm_hint_state = 0;
+	}
 	return EOK;
 }
 

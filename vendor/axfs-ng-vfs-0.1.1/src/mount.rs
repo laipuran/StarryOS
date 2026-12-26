@@ -164,6 +164,13 @@ impl Location {
         self
     }
 
+    /// Looks up a cached child entry without touching the filesystem, if the
+    /// directory's dentry cache already contains it.
+    pub fn lookup_cached_no_follow(&self, name: &str) -> Option<Self> {
+        let entry = self.entry.as_dir().ok()?.lookup_cache(name)?;
+        Some(Self::new(self.mountpoint.clone(), entry).resolve_mountpoint())
+    }
+
     pub fn lookup_no_follow(&self, name: &str) -> VfsResult<Self> {
         Ok(match name {
             DOT => self.clone(),
@@ -249,10 +256,13 @@ impl Location {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let dir = self.entry.as_dir()?;
-        if self.backing_tree_busy(&dir.lookup(name)?) {
-            return Err(VfsError::ResourceBusy);
-        }
-        dir.unlink(name, is_dir)
+        dir.unlink_with_check(name, is_dir, |entry| {
+            if self.backing_tree_busy(entry) {
+                Err(VfsError::ResourceBusy)
+            } else {
+                Ok(())
+            }
+        })
     }
 
     pub fn open_file(&self, name: &str, options: &OpenOptions) -> VfsResult<Location> {

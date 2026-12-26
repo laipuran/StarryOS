@@ -302,9 +302,18 @@ impl ElfLoader {
             ldso.as_ref()
                 .map_or_else(|| elf.entry(), |ldso| ldso.entry()),
         );
-        let auxv = elf
+        let mut auxv = elf
             .aux_vector(PAGE_SIZE_4K, ldso.map(|elf| elf.base()))
             .collect::<Vec<_>>();
+        // glibc and musl treat missing credential auxv tags as secure mode,
+        // which disables LD_PRELOAD/LD_LIBRARY_PATH and some origin handling.
+        auxv.extend([
+            AuxEntry::new(kernel_elf_parser::AuxType::UID, 0),
+            AuxEntry::new(kernel_elf_parser::AuxType::EUID, 0),
+            AuxEntry::new(kernel_elf_parser::AuxType::GID, 0),
+            AuxEntry::new(kernel_elf_parser::AuxType::EGID, 0),
+            AuxEntry::new(kernel_elf_parser::AuxType::SECURE, 0),
+        ]);
 
         Ok(Ok((entry, auxv)))
     }

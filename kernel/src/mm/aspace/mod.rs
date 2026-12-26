@@ -26,6 +26,8 @@ pub struct AddrSpace {
     va_range: VirtAddrRange,
     areas: MemorySet<Backend>,
     pt: PageTable,
+    /// Next upper bound for sequential top-down anonymous mappings.
+    mmap_top_hint: Option<VirtAddr>,
 }
 
 /// Copies the kernel half into a newly created address space that has never
@@ -90,6 +92,7 @@ impl AddrSpace {
             va_range: VirtAddrRange::from_start_size(base, size),
             areas: MemorySet::new(),
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
+            mmap_top_hint: None,
         })
     }
 
@@ -118,6 +121,27 @@ impl AddrSpace {
         align: usize,
     ) -> Option<VirtAddr> {
         self.areas.find_free_area(hint, size, limit, align)
+    }
+
+    pub fn find_free_area_topdown(
+        &self,
+        size: usize,
+        limit: VirtAddrRange,
+        align: usize,
+    ) -> Option<VirtAddr> {
+        let upper = self
+            .mmap_top_hint
+            .unwrap_or(limit.end)
+            .min(limit.end)
+            .max(limit.start);
+        let found =
+            self.areas
+                .find_free_area_topdown(size, VirtAddrRange::new(limit.start, upper), align);
+        found.or_else(|| self.areas.find_free_area_topdown(size, limit, align))
+    }
+
+    pub fn set_mmap_top_hint(&mut self, hint: Option<VirtAddr>) {
+        self.mmap_top_hint = hint;
     }
 
     pub fn find_area(&self, vaddr: VirtAddr) -> Option<&MemoryArea<Backend>> {
@@ -208,6 +232,7 @@ impl AddrSpace {
         self.validate_region(start, size)?;
 
         self.areas.unmap(start, size, &mut self.pt)?;
+        self.mmap_top_hint = None;
         Ok(())
     }
 

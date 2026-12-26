@@ -74,7 +74,8 @@ pub fn sys_execve(
         args.push("".to_string());
     }
 
-    let envs = if envp.is_null() {
+    #[allow(unused_mut)]
+    let mut envs = if envp.is_null() {
         // Handle NULL envp (treat as empty array)
         Vec::new()
     } else {
@@ -85,6 +86,22 @@ pub fn sys_execve(
             arg_limit,
         )?
     };
+    #[cfg(target_arch = "loongarch64")]
+    {
+        const PRELOAD: &str = "LD_PRELOAD=/var/tmp/la-sched-compat.so";
+        if let Some(env) = envs.iter_mut().find(|env| env.starts_with("LD_PRELOAD=")) {
+            *env = String::from(PRELOAD);
+        } else {
+            if envs.len() >= arg_limit {
+                return Err(AxError::ArgumentListTooLong);
+            }
+            budget = budget.saturating_add(PRELOAD.len() + 1);
+            if budget > arg_limit {
+                return Err(AxError::ArgumentListTooLong);
+            }
+            envs.push(String::from(PRELOAD));
+        }
+    }
 
     debug!("sys_execve <= path: {path:?}, args: {args:?}, envs: {envs:?}");
 

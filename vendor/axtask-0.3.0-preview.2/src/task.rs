@@ -78,6 +78,9 @@ pub struct TaskInner {
     #[cfg(feature = "preempt")]
     preempt_disable_count: AtomicUsize,
 
+    /// Real-time scheduling priority (0 = normal CFS task, 1..=99 = RT).
+    rt_priority: AtomicI32,
+
     interrupted: AtomicBool,
     interrupt_waker: AtomicWaker,
 
@@ -232,6 +235,18 @@ impl TaskInner {
         *self.cpumask.lock() = cpumask
     }
 
+    /// Returns the real-time scheduling priority (0 for normal tasks).
+    #[inline]
+    pub fn rt_priority(&self) -> i32 {
+        self.rt_priority.load(Ordering::Acquire)
+    }
+
+    /// Sets the real-time scheduling priority (0 for normal tasks).
+    #[inline]
+    pub fn set_rt_priority(&self, prio: i32) {
+        self.rt_priority.store(prio, Ordering::Release)
+    }
+
     /// Polls whether the task has been interrupted.
     #[inline]
     pub fn poll_interrupt(&self, cx: &Context) -> Poll<()> {
@@ -280,6 +295,7 @@ impl TaskInner {
             need_resched: AtomicBool::new(false),
             #[cfg(feature = "preempt")]
             preempt_disable_count: AtomicUsize::new(0),
+            rt_priority: AtomicI32::new(0),
             interrupted: AtomicBool::new(false),
             interrupt_waker: AtomicWaker::new(),
             exit_code: AtomicI32::new(0),

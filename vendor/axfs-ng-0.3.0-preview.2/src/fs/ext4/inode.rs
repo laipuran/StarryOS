@@ -247,7 +247,7 @@ impl NodeOps for Inode {
     }
 
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
-        Ok(())
+        self.fs.lock().flush().map_err(into_vfs_err)
     }
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
@@ -274,18 +274,27 @@ impl FileNodeOps for Inode {
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         let mut fs = self.fs.lock();
         let old_len = self.cache.cached_len();
-        let result = fs.write_at(self.ino, buf, offset);
-        self.cache.invalidate_metadata();
+        let result = fs.write_at_with_attr(self.ino, buf, offset);
         self.invalidate_other_length_if_retired();
-        if let Ok(written) = &result
-            && let Some(old_len) = old_len
-        {
-            let end = offset.saturating_add(*written as u64);
-            self.cache.set_cached_len(old_len.max(end));
+        match result {
+            Ok((written, attr)) => {
+                let end = offset.saturating_add(written as u64);
+                let new_len = old_len.map_or(attr.size, |old| old.max(end));
+                let size = if self.cache_length { new_len } else { attr.size };
+                if self.cache.is_valid() {
+                    self.cache
+                        .set_cached_metadata(metadata_from_attr(self.ino, &attr, size));
+                }
+                if let Some(old_len) = old_len {
+                    self.cache.set_cached_len(old_len.max(end));
+                }
+                Ok(written)
+            }
+            Err(err) => {
+                self.cache.invalidate_metadata();
+                Err(into_vfs_err(err))
+            }
         }
-        // Keep the cached logical length on failure so deferred extension
-        // remains visible and can be retried by the next writeback.
-        result.map_err(into_vfs_err)
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
@@ -293,15 +302,24 @@ impl FileNodeOps for Inode {
         let length = fs
             .with_inode_ref(self.ino, |inode| Ok(inode.size()))
             .map_err(into_vfs_err)?;
-        let result = fs.write_at(self.ino, buf, length);
-        self.cache.invalidate_metadata();
+        let result = fs.write_at_with_attr(self.ino, buf, length);
         self.invalidate_other_length_if_retired();
-        if let Ok(written) = &result {
-            self.cache
-                .set_cached_len(length.saturating_add(*written as u64));
+        match result {
+            Ok((written, attr)) => {
+                let end = length.saturating_add(written as u64);
+                let size = if self.cache_length { end } else { attr.size };
+                if self.cache.is_valid() {
+                    self.cache
+                        .set_cached_metadata(metadata_from_attr(self.ino, &attr, size));
+                }
+                self.cache.set_cached_len(end);
+                Ok((written, end))
+            }
+            Err(err) => {
+                self.cache.invalidate_metadata();
+                Err(into_vfs_err(err))
+            }
         }
-        let written = result.map_err(into_vfs_err)?;
-        Ok((written, length + written as u64))
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
@@ -409,20 +427,20 @@ impl DirNodeOps for Inode {
             }
         };
         let mut fs = self.fs.lock();
-        let (ino, attr) = fs
-            .create(self.ino, name, inode_type, permission.bits() as _)
+        let (ino, attr, parent_changed) = fs
+            .create_tracked(self.ino, name, inode_type, permission.bits() as _)
             .map_err(into_vfs_err)?;
-        self.fs.invalidate_negative_lookup(self.ino);
-        self.fs.reset_inode_cache(ino);
-        self.cache.invalidate_metadata();
+        drop(fs);
+        if parent_changed {
+            self.cache.invalidate_metadata();
+        }
 
-        let inode_cache = self.fs.inode_cache_state(ino);
         let is_file = node_type == NodeType::RegularFile;
         let size = if is_file { 0 } else { attr.size };
-        inode_cache.set_cached_metadata(metadata_from_attr(ino, &attr, size));
-        if is_file {
-            inode_cache.set_cached_len(0);
-        }
+        let metadata = metadata_from_attr(ino, &attr, size);
+        let inode_cache =
+            self.fs
+                .create_inode_cache_state(self.ino, ino, metadata, is_file.then_some(0));
 
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
@@ -471,14 +489,8 @@ impl DirNodeOps for Inode {
         let (child_ino, nlink, is_dir) = fs
             .unlink(self.ino, name)
             .map_err(into_vfs_err)?;
-        self.fs.invalidate_negative_lookup(self.ino);
         self.cache.invalidate_metadata();
-        if is_dir || nlink <= 1 {
-            self.fs.reset_inode_cache(child_ino);
-        } else {
-            self.fs.invalidate_inode_cache(child_ino);
-            self.fs.invalidate_metadata_for_inode(child_ino);
-        }
+        self.fs.finish_unlink(self.ino, child_ino, is_dir, nlink);
         Ok(())
     }
 

@@ -962,7 +962,22 @@ fn handle_ext_syscall(uctx: &mut UserContext, thr: &Thread) {
     const SYS_STATX: usize = Sysno::statx as usize;
     const SYS_OPENAT: usize = Sysno::openat as usize;
     const SYS_CLOSE: usize = Sysno::close as usize;
+    const SYS_UNLINKAT: usize = Sysno::unlinkat as usize;
     const SYS_PSELECT6: usize = Sysno::pselect6 as usize;
+    const SYS_FUTEX: usize = Sysno::futex as usize;
+    const SYS_CLONE: usize = Sysno::clone as usize;
+    const SYS_EXIT: usize = Sysno::exit as usize;
+    const SYS_EXIT_GROUP: usize = Sysno::exit_group as usize;
+    const SYS_SET_TID_ADDRESS: usize = Sysno::set_tid_address as usize;
+    const SYS_SET_ROBUST_LIST: usize = Sysno::set_robust_list as usize;
+    const SYS_MMAP: usize = Sysno::mmap as usize;
+    const SYS_MUNMAP: usize = Sysno::munmap as usize;
+    const SYS_MPROTECT: usize = Sysno::mprotect as usize;
+    const SYS_BRK: usize = Sysno::brk as usize;
+    const SYS_NANOSLEEP: usize = Sysno::nanosleep as usize;
+    const SYS_CLOCK_NANOSLEEP: usize = Sysno::clock_nanosleep as usize;
+    const SYS_SCHED_SETSCHEDULER: usize = Sysno::sched_setscheduler as usize;
+    const SYS_SCHED_GETPARAM: usize = Sysno::sched_getparam as usize;
     #[cfg(target_arch = "riscv64")]
     const SYS_STATAT: usize = Sysno::newfstatat as usize;
     #[cfg(target_arch = "loongarch64")]
@@ -1006,6 +1021,7 @@ fn handle_ext_syscall(uctx: &mut UserContext, thr: &Thread) {
             uctx.arg3() as _,
         ),
         SYS_CLOSE => sys_close(uctx.arg0() as _),
+        SYS_UNLINKAT => sys_unlinkat(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _),
         SYS_PSELECT6 => sys_pselect6(
             thr,
             uctx.arg0() as _,
@@ -1015,6 +1031,48 @@ fn handle_ext_syscall(uctx: &mut UserContext, thr: &Thread) {
             uctx.arg4() as *const timespec,
             uctx.arg5() as *const SignalSetWithSize,
         ),
+        SYS_FUTEX => sys_futex(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+            uctx.arg5() as _,
+        ),
+        SYS_CLONE => sys_clone(
+            uctx,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2(),
+            uctx.arg3(),
+            uctx.arg4(),
+        ),
+        SYS_EXIT => sys_exit(uctx.arg0() as _),
+        SYS_EXIT_GROUP => sys_exit_group(uctx.arg0() as _),
+        SYS_SET_TID_ADDRESS => sys_set_tid_address(uctx.arg0()),
+        SYS_SET_ROBUST_LIST => sys_set_robust_list(uctx.arg0() as _, uctx.arg1() as _),
+        SYS_MMAP => sys_mmap(
+            uctx.arg0(),
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+            uctx.arg4() as _,
+            uctx.arg5() as _,
+        ),
+        SYS_MUNMAP => sys_munmap(uctx.arg0(), uctx.arg1() as _),
+        SYS_MPROTECT => sys_mprotect(uctx.arg0(), uctx.arg1() as _, uctx.arg2() as _),
+        SYS_BRK => sys_brk(uctx.arg0() as _),
+        SYS_NANOSLEEP => sys_nanosleep(uctx.arg0() as _, uctx.arg1() as _),
+        SYS_CLOCK_NANOSLEEP => sys_clock_nanosleep(
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3() as _,
+        ),
+        SYS_SCHED_SETSCHEDULER => {
+            sys_sched_setscheduler(uctx.arg0() as _, uctx.arg1() as _, uctx.arg2() as _)
+        }
+        SYS_SCHED_GETPARAM => sys_sched_getparam(uctx.arg0() as _, uctx.arg1() as _),
         _ => return handle_other_syscall(uctx, thr),
     };
     uctx.set_retval(result.unwrap_or_else(|err| -LinuxError::from(err).code() as _) as _);

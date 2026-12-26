@@ -2,7 +2,6 @@
 //! to its open description, and it must not keep the last descriptor alive.
 
 use alloc::{
-    collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -18,6 +17,7 @@ use axfs_ng_vfs::{Location, NodeType};
 use axhal::time::monotonic_time;
 use axpoll::{PollSet, PollSetGuard};
 use axtask::future::{block_on, interruptible, timeout};
+use hashbrown::HashMap;
 use kspin::SpinNoPreempt;
 use linux_raw_sys::general::{F_RDLCK, F_UNLCK, F_WRLCK, POLL_MSG};
 
@@ -62,7 +62,7 @@ impl Inode {
     }
 }
 
-static LEASES: SpinNoPreempt<BTreeMap<LockKey, Inode>> = SpinNoPreempt::new(BTreeMap::new());
+static LEASES: SpinNoPreempt<Option<HashMap<LockKey, Inode>>> = SpinNoPreempt::new(None);
 // Both registration and wake are protected against preemption by LEASES.
 static CHANGED: PollSet = PollSet::new();
 
@@ -85,7 +85,8 @@ impl Lease {
         let write = writable || truncate;
         let mut notifications = Vec::new();
         loop {
-            let mut leases = LEASES.lock();
+            let mut guard = LEASES.lock();
+            let leases = guard.get_or_insert_with(HashMap::new);
             let inode = leases.entry(key).or_default();
             if !inode.holders.is_empty() {
                 inode.expire(monotonic_time());
@@ -120,7 +121,7 @@ impl Lease {
                     next = Some(next.map_or(deadline, |d: Duration| d.min(deadline)));
                 }
             }
-            drop(leases);
+            drop(guard);
             for (file, fd) in notifications.drain(..) {
                 if let Some(file) = file.upgrade() {
                     file.io_signals.notify(POLL_MSG, Some(fd));
@@ -133,8 +134,8 @@ impl Lease {
             // must be processed by the outer loop rather than slept through.
             let mut guard = PollSetGuard::new(&CHANGED);
             let wait = poll_fn(|cx| {
-                let leases = LEASES.lock();
-                let Some(inode) = leases.get(&key) else {
+                let mut leases = LEASES.lock();
+                let Some(inode) = leases.as_mut().and_then(|map| map.get(&key)) else {
                     return Poll::Ready(());
                 };
                 if !inode.conflicts(write)
@@ -160,6 +161,7 @@ impl Lease {
 
     pub(crate) fn get(&self, file: &Arc<File>) -> u32 {
         let mut leases = LEASES.lock();
+        let leases = leases.get_or_insert_with(HashMap::new);
         let inode = leases.get_mut(&self.key).unwrap();
         inode.expire(monotonic_time());
         inode
@@ -171,6 +173,7 @@ impl Lease {
 
     pub(crate) fn set(&self, file: &Arc<File>, fd: i32, kind: u32) -> AxResult {
         let mut leases = LEASES.lock();
+        let leases = leases.get_or_insert_with(HashMap::new);
         let inode = leases.get_mut(&self.key).unwrap();
         inode.expire(monotonic_time());
         let index = inode
@@ -217,6 +220,7 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut leases = LEASES.lock();
+        let leases = leases.get_or_insert_with(HashMap::new);
         let inode = leases.get_mut(&self.key).unwrap();
         inode.opens -= 1;
         inode.writers -= usize::from(self.writable);

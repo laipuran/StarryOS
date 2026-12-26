@@ -93,7 +93,28 @@ struct ext4_fs {
 	uint32_t dir_hint_cap;
 	uint8_t dir_hint_state;
 
+	/* Linear directory membership Bloom filter and last insertion slot. */
+	uint32_t dir_bloom_parent;
+	uint32_t dir_bloom_count;
+	uint32_t dir_bloom_state;
+	uint32_t dir_bloom_bits[256];
+	uint32_t ins_hint_state;
+	uint32_t ins_hint_parent;
+	uint64_t ins_hint_fblock;
+	uint32_t ins_hint_offset;
+
+	/* Sequential linear-directory removal cursor. */
+	uint32_t rm_hint_parent;
+	uint32_t rm_hint_iblock;
+	uint64_t rm_hint_fblock;
+	uint32_t rm_hint_offset;
+	uint32_t rm_hint_prev_offset;
+	uint8_t rm_hint_state;
+
 	struct ext4_dir_entry_cache_slot dir_entry_cache[EXT4_DIR_ENTRY_CACHE_SIZE];
+
+	/* Direct-mapped pinned hot metadata/directory block cache. */
+	struct ext4_block hot_blocks[64];
 
 	struct jbd_fs *jbd_fs;
 	struct jbd_journal *jbd_journal;
@@ -199,6 +220,19 @@ int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
  * @return Error code
  */
 int ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref);
+
+/**@brief Get a metadata block, reusing a pinned hot buffer when available. */
+int ext4_fs_hot_block_get(struct ext4_fs *fs, struct ext4_block *b,
+			  uint64_t lba);
+
+/**@brief Fast unlink cleanup for one-inline-extent regular files. */
+int ext4_fs_free_inode_fast(struct ext4_inode_ref *inode_ref);
+
+/**@brief Flush dirty pinned metadata buffers. */
+int ext4_fs_flush_hot_blocks(struct ext4_fs *fs);
+
+/**@brief Flush and release all pinned metadata buffers. */
+int ext4_fs_release_hot_blocks(struct ext4_fs *fs);
 
 /**@brief Store the checksum of a block group descriptor.
  * @param sb   Superblock

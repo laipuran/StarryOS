@@ -208,15 +208,22 @@ impl OpenOptions {
             loc.check_is_dir()?;
         }
         if self.truncate {
-            if loc.filesystem().name() == "tmpfs"
-                || (loc.node_type() == NodeType::RegularFile
-                    && !loc.flags().contains(NodeFlags::NON_CACHEABLE))
-            {
-                CachedFile::get_or_create(loc.clone()).set_len(0)?;
-            } else {
-                reopen_cache::note_change(&loc);
-                loc.entry().as_file()?.set_len(0)?;
-                reopen_cache::note_change(&loc);
+            // Truncating an already-empty regular file is a no-op; in
+            // particular, creat() on a newly created file does not need to
+            // build and tear down a cached file handle just to set len 0.
+            let already_empty_regular =
+                loc.node_type() == NodeType::RegularFile && loc.len() == Ok(0);
+            if !already_empty_regular {
+                if loc.filesystem().name() == "tmpfs"
+                    || (loc.node_type() == NodeType::RegularFile
+                        && !loc.flags().contains(NodeFlags::NON_CACHEABLE))
+                {
+                    CachedFile::get_or_create(loc.clone()).set_len(0)?;
+                } else {
+                    reopen_cache::note_change(&loc);
+                    loc.entry().as_file()?.set_len(0)?;
+                    reopen_cache::note_change(&loc);
+                }
             }
         }
 
@@ -225,7 +232,7 @@ impl OpenOptions {
         } else {
             // TODO(mivik): is this correct?
             let non_cacheable_type = matches!(
-                loc.metadata()?.node_type,
+                loc.node_type(),
                 NodeType::CharacterDevice | NodeType::Fifo | NodeType::Socket
             );
 
@@ -281,6 +288,35 @@ impl OpenOptions {
             }
             Err(err) => return Err(err),
         };
+        self._open(loc)
+    }
+
+    /// Opens (or creates) an entry below an already-resolved parent
+    /// directory, avoiding a second path walk.
+    pub fn open_in(
+        &self,
+        context: &FsContext,
+        parent: &Location,
+        name: &str,
+    ) -> VfsResult<OpenResult> {
+        if !self.is_valid() {
+            return Err(VfsError::InvalidInput);
+        }
+        let mut loc = parent.open_file(
+            name,
+            &axfs_ng_vfs::OpenOptions {
+                create: self.create,
+                create_new: self.create_new,
+                node_type: self.node_type,
+                permission: NodePermission::from_bits_truncate(self.mode as _),
+                user: self.user,
+            },
+        )?;
+        if !self.no_follow && loc.node_type() == NodeType::Symlink {
+            loc = context
+                .with_current_dir(parent.clone())?
+                .try_resolve_symlink(loc, &mut 0)?;
+        }
         self._open(loc)
     }
 
@@ -392,7 +428,7 @@ struct EvictListener {
 
 intrusive_adapter!(EvictListenerAdapter = Box<EvictListener>: EvictListener { link: LinkedListAtomicLink });
 
-const PAGE_BLOCK_SHIFT: u32 = 6;
+const PAGE_BLOCK_SHIFT: u32 = 3;
 const PAGE_BLOCK_SIZE: usize = 1 << PAGE_BLOCK_SHIFT;
 const PAGE_BLOCK_MASK: u32 = (PAGE_BLOCK_SIZE as u32) - 1;
 
@@ -823,10 +859,12 @@ fn write_page_fully(file: &FileNode, data: &[u8], offset: u64) -> VfsResult<()> 
 }
 
 /// Flushes all dirty cached pages, combining consecutive full pages into one
-/// write so the filesystem sees a single contiguous range.
-fn flush_dirty_pages_in_place(file: &FileNode, cache: &mut PageCacheMap) -> VfsResult<()> {
+/// write so the filesystem sees a single contiguous range. Returns whether
+/// the last written byte reached the logical end of file, in which case the
+/// filesystem write already materialized the inode size.
+fn flush_dirty_pages_in_place(file: &FileNode, cache: &mut PageCacheMap) -> VfsResult<bool> {
     if !cache.any_dirty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut pages = Vec::new();
     cache.try_for_each_mut(|pn, page| {
@@ -836,9 +874,10 @@ fn flush_dirty_pages_in_place(file: &FileNode, cache: &mut PageCacheMap) -> VfsR
         Ok(())
     })?;
     if pages.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let file_len = file.len()?;
+    let mut covers_eof = false;
     let mut i = 0;
     while i < pages.len() {
         let pn = pages[i];
@@ -852,47 +891,39 @@ fn flush_dirty_pages_in_place(file: &FileNode, cache: &mut PageCacheMap) -> VfsR
             continue;
         }
 
-        // Gather the whole run of consecutive dirty pages. The last page of a
-        // run may be the partial final page of the file; round it up so the
-        // filesystem writes complete, contiguous blocks, then restore the
-        // logical file size.
+        // Gather the whole run of consecutive dirty pages and write exactly
+        // the logical range covered by the run.
         let mut run_end = i + 1;
-        while run_end < pages.len() && pages[run_end] == pages[run_end - 1] + 1 {
+        while run_end < pages.len()
+            && pages[run_end] == pages[run_end - 1] + 1
+            && (pages[run_end] as u64) * (PAGE_SIZE as u64) < file_len
+        {
             run_end += 1;
         }
         let last_pn = pages[run_end - 1];
         let last_start = last_pn as u64 * PAGE_SIZE as u64;
         let last_len = file_len.saturating_sub(last_start).min(PAGE_SIZE as u64) as usize;
-        let padded = last_len > 0 && last_len < PAGE_SIZE;
         let run_count = run_end - i;
 
-        if run_count == 1 && !padded {
+        if run_count == 1 {
             let page = cache.get_mut(pn).unwrap();
             write_page_fully(file, &page.data()[..len], page_start)?;
-            page.dirty = false;
-            i += 1;
-            continue;
-        }
-
-        let write_len = run_count * PAGE_SIZE;
-        if run_count == 1 {
-            {
-                let page = cache.get_mut(pn).unwrap();
-                write_page_fully(file, &page.data()[..write_len], page_start)?;
-            }
         } else {
+            let write_len = (run_count - 1) * PAGE_SIZE + last_len;
             let mut buf = Vec::new();
             buf.try_reserve_exact(write_len)
                 .map_err(|_| VfsError::NoMemory)?;
             buf.resize(write_len, 0);
             for (k, &p) in pages[i..run_end].iter().enumerate() {
+                let copy_len = if p == last_pn { last_len } else { PAGE_SIZE };
                 let page = cache.get_mut(p).unwrap();
-                buf[k * PAGE_SIZE..(k + 1) * PAGE_SIZE].copy_from_slice(page.data());
+                let start = k * PAGE_SIZE;
+                buf[start..start + copy_len].copy_from_slice(&page.data()[..copy_len]);
             }
             write_page_fully(file, &buf, page_start)?;
         }
-        if padded {
-            file.set_len(file_len)?;
+        if last_start + last_len as u64 >= file_len {
+            covers_eof = true;
         }
         for &p in &pages[i..run_end] {
             if let Some(page) = cache.get_mut(p) {
@@ -901,7 +932,7 @@ fn flush_dirty_pages_in_place(file: &FileNode, cache: &mut PageCacheMap) -> VfsR
         }
         i = run_end;
     }
-    Ok(())
+    Ok(covers_eof)
 }
 
 fn zero_cached_tail_page(cache: &mut PageCacheMap, old_len: u64, len: u64) {
@@ -1009,8 +1040,6 @@ impl Clone for CachedFile {
     }
 }
 
-struct InMemoryFileData(Arc<CachedFileShared>);
-
 enum DiskCacheState {
     Active(Weak<CachedFileShared>),
     /// Keep a cache alive after a failed writeback so retry can flush its
@@ -1045,7 +1074,6 @@ fn with_user_data<R>(location: &Location, f: impl FnOnce(&mut axfs_ng_vfs::TypeM
     let mut guard = location.user_data();
     f(&mut guard)
 }
-
 impl CachedFile {
     /// Returns an existing cached file for `location`, or creates a new one.
     pub fn get_or_create(location: Location) -> Self {
@@ -1059,10 +1087,9 @@ impl CachedFile {
         let shared = if in_memory {
             with_user_data(&location, |guard| {
                 let length_cache = length_cache.clone();
-                let data = guard.get_or_insert_with(|| {
-                    InMemoryFileData(Arc::new(CachedFileShared::new(length_cache)))
-                });
-                data.0.clone()
+                guard.get_or_insert_arc_with(|| {
+                    Arc::new(CachedFileShared::new(length_cache))
+                })
             })
         } else {
             let data = with_user_data(&location, |guard| {
@@ -1756,12 +1783,18 @@ impl CachedFile {
     ) -> VfsResult<usize> {
         let file = self.inner.entry().as_file()?;
         let mut written = 0usize;
-        let mut buf = [0; PAGE_SIZE];
+        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); PAGE_SIZE];
 
         while src.remaining() > 0 {
             let page_offset = (offset % PAGE_SIZE as u64) as usize;
             let requested = src.remaining().min(PAGE_SIZE - page_offset);
-            let read = match src.read(&mut buf[..requested]) {
+            // `Read` requires an initialized destination slice; only the bytes
+            // requested for this chunk are ever touched.
+            let dst = unsafe {
+                core::ptr::write_bytes(buf.as_mut_ptr() as *mut u8, 0, requested);
+                core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, requested)
+            };
+            let read = match src.read(dst) {
                 Ok(read) if read <= requested => read,
                 Ok(_) => {
                     return if written > 0 {
@@ -1818,9 +1851,11 @@ impl CachedFile {
                     }
                 };
                 unsafe {
-                    page.data()
-                        .get_unchecked_mut(page_offset..page_offset + read)
-                        .copy_from_slice(buf.get_unchecked(..read));
+                    core::ptr::copy_nonoverlapping(
+                        buf.as_ptr() as *const u8,
+                        page.data().as_mut_ptr().add(page_offset),
+                        read,
+                    );
                 }
                 if end > old_len && offset > old_len {
                     zero_unwritten_extension(page.data(), page_start, old_len, offset, end, read);
@@ -1941,6 +1976,20 @@ impl CachedFile {
         result
     }
 
+    /// Drops cached pages beyond `len` without changing the underlying inode
+    /// length. Used when a direct-mode tmpfs file has been promoted for mmap.
+    pub fn truncate_cached_pages(&self, len: u64) -> VfsResult<()> {
+        let mut guard = self.shared.page_cache.lock();
+        let keys = guard
+            .keys()
+            .filter(|&pn| u64::from(pn) * PAGE_SIZE as u64 >= len)
+            .collect::<Vec<_>>();
+        for pn in keys {
+            guard.pop(pn);
+        }
+        Ok(())
+    }
+
     fn set_len_inner(&self, len: u64) -> VfsResult<()> {
         let file = self.inner.entry().as_file()?;
         let mut guard = self.shared.page_cache.lock();
@@ -2003,11 +2052,13 @@ impl CachedFile {
     fn flush_pages_in_place(&self) -> VfsResult<usize> {
         let file = self.inner.entry().as_file()?;
         let mut guard = self.shared.page_cache.lock();
-        flush_dirty_pages_in_place(file, &mut guard)?;
+        let covers_eof = flush_dirty_pages_in_place(file, &mut guard)?;
+        if covers_eof {
+            self.shared.len_dirty.store(false, Ordering::Release);
+        }
         let page_count = guard.len();
         drop(guard);
         self.shared.materialize_len(file)?;
-        file.sync(false)?;
         Ok(page_count)
     }
 
@@ -2027,7 +2078,10 @@ impl CachedFile {
             // Unmapped ext4 files can retain clean pages across fsync. A failed
             // or short write leaves the page dirty for retry and never drops
             // cached dirty data.
-            flush_dirty_pages_in_place(file, &mut guard)?;
+            let covers_eof = flush_dirty_pages_in_place(file, &mut guard)?;
+            if covers_eof {
+                self.shared.len_dirty.store(false, Ordering::Release);
+            }
             self.shared.materialize_len(file)?;
             file.sync(data_only)?;
             return Ok(());
@@ -2199,11 +2253,25 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.read_at(dst, offset),
             Self::Direct(loc) => with_direct_coherence(loc, |loc| {
-                dst.read_from(&mut axio::read_fn(|buf| {
-                    loc.entry().as_file()?.read_at(buf, offset).inspect(|read| {
-                        offset += *read as u64;
-                    })
-                }))
+                let mut total = 0usize;
+                while dst.remaining_mut() > 0 {
+                    let before = dst.remaining_mut();
+                    let n = dst.read_from(&mut axio::read_fn(|buf| {
+                        loc.entry().as_file()?.read_at(buf, offset).inspect(|read| {
+                            offset += *read as u64;
+                        })
+                    }))?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    // Slice destinations consume the read directly without
+                    // advancing their remaining length; a short read is final.
+                    if dst.remaining_mut() == before {
+                        break;
+                    }
+                }
+                Ok(total)
             }),
         }
     }
@@ -2254,14 +2322,37 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.write_at(src, offset),
             Self::Direct(loc) => with_direct_coherence(loc, |loc| {
-                src.write_to(&mut axio::write_fn(|buf| {
-                    loc.entry()
-                        .as_file()?
-                        .write_at(buf, offset)
-                        .inspect(|written| {
-                            offset += *written as u64;
-                        })
-                }))
+                let mut total = 0usize;
+                while src.remaining() > 0 {
+                    let before = src.remaining();
+                    let n = src.write_to(&mut axio::write_fn(|buf| {
+                        loc.entry()
+                            .as_file()?
+                            .write_at(buf, offset)
+                            .inspect(|written| {
+                                offset += *written as u64;
+                            })
+                    }))?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if src.remaining() == before {
+                        // Slice sources use a specialized `write_to` that does
+                        // not advance the source; consume the bytes written.
+                        let mut scratch = [0u8; 256];
+                        let mut left = n;
+                        while left > 0 {
+                            let want = left.min(scratch.len());
+                            let got = src.read(&mut scratch[..want])?;
+                            if got == 0 {
+                                return Err(VfsError::UnexpectedEof);
+                            }
+                            left -= got;
+                        }
+                    }
+                }
+                Ok(total)
             }),
         }
     }
@@ -2340,13 +2431,34 @@ impl FileBackend {
             Self::Cached(cached) => cached.append(src),
             Self::Direct(loc) => with_direct_coherence(loc, |loc| {
                 let mut end = 0;
-                src.write_to(&mut axio::write_fn(|buf| {
-                    loc.entry().as_file()?.append(buf).map(|(n, offset)| {
-                        end = offset;
-                        n
-                    })
-                }))
-                .map(|n| (n, end))
+                let mut total = 0usize;
+                while src.remaining() > 0 {
+                    let before = src.remaining();
+                    let n = src
+                        .write_to(&mut axio::write_fn(|buf| {
+                            loc.entry().as_file()?.append(buf).map(|(n, offset)| {
+                                end = offset;
+                                n
+                            })
+                        }))?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if src.remaining() == before {
+                        let mut scratch = [0u8; 256];
+                        let mut left = n;
+                        while left > 0 {
+                            let want = left.min(scratch.len());
+                            let got = src.read(&mut scratch[..want])?;
+                            if got == 0 {
+                                return Err(VfsError::UnexpectedEof);
+                            }
+                            left -= got;
+                        }
+                    }
+                }
+                Ok((total, end))
             }),
         }
     }
@@ -2803,10 +2915,13 @@ mod reopen_cache {
         Some(parked)
     }
 
-    pub(super) fn invalidate_key(key: InodeCacheKey) {
-        with_cache(|cache| {
-            let _ = remove_key(cache, &key);
-        });
+    pub(super) fn invalidate_key(_key: InodeCacheKey) {
+        // Eviction is lazy: `note_change` already bumped the inode cache
+        // version, and `take` revalidates both the cache state/version and the
+        // file fingerprint before returning an entry. Keeping the stale slot
+        // avoids taking the global reopen-cache lock on every metadata
+        // change; the entry is replaced on the next `park` for this key or
+        // reclaimed by the bounded LRU/reclaim paths.
     }
 
     pub(super) fn note_change(location: &Location) {

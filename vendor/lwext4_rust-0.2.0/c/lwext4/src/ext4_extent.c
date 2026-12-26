@@ -1715,6 +1715,35 @@ static bool ext4_ext_more_to_rm(struct ext4_extent_path *path, ext4_lblk_t to)
 	return true;
 }
 
+int ext4_extent_get_single_inline(struct ext4_inode_ref *inode_ref,
+				  ext4_fsblk_t *first, uint32_t *count)
+{
+	if (ext_depth(inode_ref->inode) != 0)
+		return ENOTSUP;
+	struct ext4_extent_header *eh = ext_inode_hdr(inode_ref->inode);
+	uint16_t n = to_le16(eh->entries_count);
+	if (n != 1)
+		return ENOTSUP;
+	struct ext4_extent *ex = EXT_FIRST_EXTENT(eh);
+	uint16_t len = ext4_ext_get_actual_len(ex);
+	if (!len)
+		return ENOTSUP;
+	if (first)
+		*first = ext4_ext_pblock(ex);
+	if (count)
+		*count = len;
+	return EOK;
+}
+
+void ext4_extent_clear_inline(struct ext4_inode_ref *inode_ref)
+{
+	if (ext_depth(inode_ref->inode) == 0) {
+		struct ext4_extent_header *eh = ext_inode_hdr(inode_ref->inode);
+		eh->entries_count = to_le16(0);
+		inode_ref->dirty = true;
+	}
+}
+
 int ext4_extent_remove_space(struct ext4_inode_ref *inode_ref, ext4_lblk_t from,
 			     ext4_lblk_t to)
 {

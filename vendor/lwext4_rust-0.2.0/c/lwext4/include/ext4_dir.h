@@ -65,6 +65,7 @@ struct ext4_dir_search_result {
 	struct ext4_block block;
 	struct ext4_dir_en *dentry;
 	struct ext4_dir_en *prev;
+	uint32_t iblock;
 };
 
 

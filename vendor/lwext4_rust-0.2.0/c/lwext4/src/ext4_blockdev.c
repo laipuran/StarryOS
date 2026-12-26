@@ -46,6 +46,7 @@
 #include <ext4_dir.h>
 #include <ext4_fs.h>
 #include <ext4_journal.h>
+#include <ext4_trans.h>
 #include <ext4_super.h>
 
 #include <string.h>
@@ -453,6 +454,178 @@ int ext4_block_set(struct ext4_blockdev *bdev, struct ext4_block *b)
 		return EIO;
 
 	return ext4_bcache_free(bdev->bc, b);
+}
+
+int ext4_blocks_get_data(struct ext4_blockdev *bdev, void *buf, uint64_t lba,
+			 uint32_t cnt)
+{
+	uint32_t bs = bdev->lg_bsize;
+	uint8_t *out = buf;
+	uint32_t i = 0;
+	while (i < cnt) {
+		struct ext4_buf *b = ext4_bcache_peek(bdev->bc, lba + i);
+		if (b && ext4_bcache_test_flag(b, BC_UPTODATE)) {
+			memcpy(out + (size_t)i * bs, b->data, bs);
+			i++;
+			continue;
+		}
+		uint32_t run = 1;
+		while (i + run < cnt) {
+			struct ext4_buf *nb =
+			    ext4_bcache_peek(bdev->bc, lba + i + run);
+			if (nb && ext4_bcache_test_flag(nb, BC_UPTODATE))
+				break;
+			run++;
+		}
+		int r = ext4_blocks_get_direct(bdev, out + (size_t)i * bs,
+					       lba + i, run);
+		if (r != EOK)
+			return r;
+		i += run;
+	}
+	return EOK;
+}
+
+int ext4_blocks_set_data(struct ext4_blockdev *bdev, const void *buf,
+			 uint64_t lba, uint32_t cnt, bool cache)
+{
+	uint32_t bs = bdev->lg_bsize;
+	const uint8_t *in = buf;
+	if (!cache) {
+		ext4_bcache_invalidate_lba(bdev->bc, lba, cnt);
+		return ext4_blocks_set_direct(bdev, buf, lba, cnt);
+	}
+	for (uint32_t i = 0; i < cnt; i++) {
+		struct ext4_block b;
+		int r = ext4_block_get_noread(bdev, &b, lba + i);
+		if (r != EOK)
+			return r;
+		memcpy(b.data, in + (size_t)i * bs, bs);
+		ext4_trans_set_block_dirty(b.buf);
+		r = ext4_block_set(bdev, &b);
+		if (r != EOK)
+			return r;
+	}
+	return EOK;
+}
+
+int ext4_blocks_set_data_tail(struct ext4_blockdev *bdev, const void *buf,
+			      uint32_t len, uint64_t lba)
+{
+	uint32_t bs = bdev->lg_bsize;
+	if (len > bs)
+		return EINVAL;
+	struct ext4_block b;
+	int r = ext4_block_get_noread(bdev, &b, lba);
+	if (r != EOK)
+		return r;
+	memset(b.data, 0, bs);
+	if (len)
+		memcpy(b.data, buf, len);
+	ext4_trans_set_block_dirty(b.buf);
+	return ext4_block_set(bdev, &b);
+}
+
+int ext4_block_read_data_bytes(struct ext4_blockdev *bdev, uint64_t off,
+			       void *buf, uint32_t len)
+{
+	uint32_t bs = bdev->lg_bsize;
+	uint8_t *out = buf;
+	while (len > 0) {
+		uint64_t blk = off / bs;
+		uint32_t boff = (uint32_t)(off % bs);
+		struct ext4_buf *b = ext4_bcache_peek(bdev->bc, blk);
+		if (b && ext4_bcache_test_flag(b, BC_UPTODATE)) {
+			uint32_t chunk = bs - boff;
+			if (chunk > len)
+				chunk = len;
+			memcpy(out, b->data + boff, chunk);
+			out += chunk;
+			off += chunk;
+			len -= chunk;
+			continue;
+		}
+		if (boff == 0 && len >= bs) {
+			uint32_t run = 0;
+			while (run + bs <= len) {
+				struct ext4_buf *nb =
+				    ext4_bcache_peek(bdev->bc, blk + run / bs);
+				if (nb &&
+				    ext4_bcache_test_flag(nb, BC_UPTODATE))
+					break;
+				run += bs;
+			}
+			if (run) {
+				int r = ext4_blocks_get_direct(bdev, out, blk,
+							       run / bs);
+				if (r != EOK)
+					return r;
+				out += run;
+				off += run;
+				len -= run;
+				continue;
+			}
+		}
+		uint32_t chunk = bs - boff;
+		if (chunk > len)
+			chunk = len;
+		int r = ext4_block_readbytes(bdev, off, out, chunk);
+		if (r != EOK)
+			return r;
+		out += chunk;
+		off += chunk;
+		len -= chunk;
+	}
+	return EOK;
+}
+
+int ext4_block_write_data_bytes(struct ext4_blockdev *bdev, uint64_t off,
+				const void *buf, uint32_t len, bool cache)
+{
+	uint32_t bs = bdev->lg_bsize;
+	const uint8_t *in = buf;
+	while (len > 0) {
+		uint64_t blk = off / bs;
+		uint32_t boff = (uint32_t)(off % bs);
+		uint32_t chunk = bs - boff;
+		if (chunk > len)
+			chunk = len;
+		if (boff == 0 && chunk == bs && cache) {
+			uint32_t run = len / bs;
+			int r = ext4_blocks_set_data(bdev, in, blk, run, true);
+			if (r != EOK)
+				return r;
+			uint32_t done = run * bs;
+			in += done;
+			off += done;
+			len -= done;
+			continue;
+		}
+		if (boff == 0 && chunk == bs && !cache) {
+			uint32_t run = len / bs;
+			int r = ext4_blocks_set_data(bdev, in, blk, run, false);
+			if (r != EOK)
+				return r;
+			uint32_t done = run * bs;
+			in += done;
+			off += done;
+			len -= done;
+			continue;
+		}
+		struct ext4_block b;
+		int r = ext4_block_get(bdev, &b, blk);
+		if (r != EOK)
+			return r;
+		memcpy(b.data + boff, in, chunk);
+		ext4_trans_set_block_dirty(b.buf);
+		r = ext4_block_set(bdev, &b);
+		if (r != EOK)
+			return r;
+		in += chunk;
+		off += chunk;
+		len -= chunk;
+	}
+	return EOK;
 }
 
 int ext4_blocks_get_direct(struct ext4_blockdev *bdev, void *buf, uint64_t lba,

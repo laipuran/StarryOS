@@ -86,16 +86,20 @@ impl UserPathBuf {
         let Some(path) = path.nullable() else {
             return Ok(None);
         };
-        const CHUNK_ALIGN: usize = 32;
         const MAX_BYTES: usize = 131072;
+        const CHUNK_MAX: usize = 256;
+        const FIRST_CHUNK: usize = 64;
 
         let start = path as usize;
         let mut offset = 0usize;
         loop {
             let cur = start.wrapping_add(offset);
-            let end = cur.wrapping_add(1).next_multiple_of(CHUNK_ALIGN);
-            let len = end.wrapping_sub(cur);
-            let mut buf = [MaybeUninit::<u8>::uninit(); CHUNK_ALIGN];
+            // Keep every read inside the current user page; otherwise a path
+            // ending just before an unmapped next page would spuriously fault.
+            let page_left = 4096 - (cur & 0xfff);
+            let chunk_limit = if offset == 0 { FIRST_CHUNK } else { CHUNK_MAX };
+            let len = page_left.min(chunk_limit);
+            let mut buf = [MaybeUninit::<u8>::uninit(); CHUNK_MAX];
             vm_read_slice(cur as *const u8, &mut buf[..len])?;
             // SAFETY: `vm_read_slice` initialized the first `len` bytes.
             let chunk = unsafe { slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };

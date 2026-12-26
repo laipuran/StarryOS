@@ -268,6 +268,7 @@ impl SimpleDirOps for ThreadDir {
                         if !data.is_empty() {
                             let value = str::from_utf8(data)
                                 .ok()
+                                .map(str::trim)
                                 .and_then(|it| it.parse::<i32>().ok())
                                 .ok_or(VfsError::InvalidInput)?;
                             task.as_thread().set_oom_score_adj(value);

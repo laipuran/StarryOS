@@ -17,7 +17,7 @@ use linux_raw_sys::general::{LOCK_EX, LOCK_MAND, LOCK_NB, LOCK_SH, LOCK_UN};
 
 use super::{Directory, File, Pipe, get_file_like};
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum LockKey {
     Inode { filesystem: usize, inode: u64 },
     Pipe(usize),

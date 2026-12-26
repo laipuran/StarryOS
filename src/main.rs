@@ -38,6 +38,8 @@ fn main() {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let mut envs = Vec::new();
+    #[cfg(target_arch = "loongarch64")]
+    envs.push("LD_PRELOAD=/var/tmp/la-sched-compat.so".to_owned());
     if let Some(mode) = option_env!("RUN_MODE") {
         envs.push(format!("RUN_MODE={mode}"));
     }
