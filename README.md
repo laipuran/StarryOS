@@ -2,6 +2,10 @@
 
 *An experimental monolithic OS based on ArceOS*
 
+**2026 年中西部与华南区域赛 · OS 内核实现 · 又是内核**
+
+[设计与分析报告（含 AI 使用说明）](docs_cn/design.md) · [构建与运行](docs_cn/getting-started/README.md) · [官方评测记录](docs_cn/testing/contest-results.md)
+
 [![GitHub Stars](https://img.shields.io/github/stars/Starry-OS/StarryOS?style=for-the-badge)](https://github.com/Starry-OS/StarryOS/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/Starry-OS/StarryOS?style=for-the-badge)](https://github.com/Starry-OS/StarryOS/network)
 [![GitHub License](https://img.shields.io/github/license/Starry-OS/StarryOS?style=for-the-badge)](https://github.com/Starry-OS/StarryOS/blob/main/LICENSE)
@@ -129,7 +133,7 @@ If you're interested in contributing to the project, please see our [Contributin
 
 ## Competition build and run
 
-Build ELF kernels for both competition architectures with `make all`; the outputs are `kernel-rv` and `kernel-la`. For local use, `just run` boots a matching kernel image into an interactive BusyBox shell, while `just test` runs the test disk's suite. RV evaluator and local-run ELFs share QEMU-loadable physical addresses and the VirtIO MMIO driver; LA's local path remains a flat binary:
+Build ELF kernels for both competition architectures with `make all`; the outputs are `kernel-rv` and `kernel-la`. The [development Dockerfile](.devcontainer/Dockerfile) pins the contest image. For local use, `just run` boots a matching ELF into an interactive BusyBox shell, while `just test` runs the test disk's suite. QEMU loads the ELF directly on both architectures:
 
 ```bash
 just images all
@@ -145,4 +149,4 @@ See the [Chinese development workflow](./docs_cn/development/workflow.md), [test
 
 ## License
 
-This project is now released under the Apache License 2.0. All modifications and new contributions in our project are distributed under the same license. See the [LICENSE](./LICENSE) and [NOTICE](./NOTICE) files for details.
+StarryOS code and our modifications to it are distributed under the Apache License 2.0. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE). Third-party components retain their respective licenses. The team's original [Chinese competition documentation](docs_cn/README.md) is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
