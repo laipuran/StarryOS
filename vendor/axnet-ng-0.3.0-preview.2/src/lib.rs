@@ -268,26 +268,43 @@ pub(crate) fn recompute_udp_rx_pressure(wake_waiters: bool) {
     }
 }
 
-pub fn poll_interfaces() {
+fn poll_interfaces_impl(preemptible: bool) {
     loop {
         let more = {
             let mut service = get_service();
             let mut sockets = SOCKET_SET.inner.lock();
-            // Outer service/socket-set task mutexes are acquired above,
-            // outside no_preempt. Every lock used inside Service::poll
-            // (listener entries, pending ports, socket pool, poll sets, IRQ
-            // wakers and allocator) is SpinNoIrq/non-blocking, so disabling
-            // preemption here cannot hit an axsync slow path or block_on.
-            let guard = axtask::no_preempt();
-            let more = service.poll(&mut sockets);
-            drop(sockets);
-            drop(service);
-            drop(guard);
-            more
+            if preemptible {
+                // Local transports allow preemption at inner SpinNoIrq
+                // boundaries; the outer locks are sleeping axsync mutexes.
+                service.poll(&mut sockets)
+            } else {
+                // Outer service/socket-set task mutexes are acquired above,
+                // outside no_preempt. Every lock used inside Service::poll
+                // (listener entries, pending ports, socket pool, poll sets, IRQ
+                // wakers and allocator) is SpinNoIrq/non-blocking, so disabling
+                // preemption here cannot hit an axsync slow path or block_on.
+                let guard = axtask::no_preempt();
+                let more = service.poll(&mut sockets);
+                drop(sockets);
+                drop(service);
+                drop(guard);
+                more
+            }
         };
         if !more {
             break;
         }
         axtask::yield_now();
     }
+}
+
+pub fn poll_interfaces() {
+    poll_interfaces_impl(false);
+}
+
+/// Like [`poll_interfaces`], but leaves preemption enabled so timer wakeups
+/// are not delayed by the whole stack poll. Used by transports that only
+/// wait on local socket state (Unix-domain sockets).
+pub fn poll_interfaces_preemptible() {
+    poll_interfaces_impl(true);
 }

@@ -107,7 +107,7 @@ impl StreamTransport {
             conn_rx: Mutex::new(None),
             local_addr: Mutex::new(UnixSocketAddr::Unnamed),
             poll_state: PollSet::new(),
-            general: GeneralOptions::default(),
+            general: GeneralOptions::local_only(),
             pid,
             rx_closed: AtomicBool::new(false),
             tx_closed: AtomicBool::new(false),
