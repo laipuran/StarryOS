@@ -169,6 +169,10 @@ pub struct CowBackend {
 }
 
 impl CowBackend {
+    pub(crate) fn anonymous_size(&self) -> Option<PageSize> {
+        self.file.is_none().then_some(self.size)
+    }
+
     fn alloc_new_frame(&self, zeroed: bool) -> AxResult<PhysAddr> {
         let frame = alloc_frame(zeroed, self.size)?;
         FRAME_TABLE.lock().init_frame(frame);
