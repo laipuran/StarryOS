@@ -9,11 +9,20 @@ use axhal::{
 };
 use axsync::Mutex;
 use kspin::SpinNoIrq;
-use memory_addr::{PhysAddr, VirtAddr, VirtAddrRange};
+use memory_addr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange};
 
 use super::{
-    AddrSpace, Backend, BackendOps, PopulateCallback, alloc_frame, dealloc_frame, pages_in,
+    AddrSpace, AnonFaultWindow, Backend, BackendOps, PopulateCallback, alloc_frame, dealloc_frame,
+    pages_in,
 };
+
+/// Largest forward window once consecutive anonymous first-write faults have
+/// confirmed a sequential run.
+const ANON_FAULT_MAX_PAGES: usize = 16;
+
+/// Number of consecutive first-write faults required before prefetching
+/// neighbours; shorter bursts and sparse mappings stay single-page.
+const ANON_FAULT_CONFIRM_PAGES: u32 = 8;
 
 const EMPTY_KEY: usize = usize::MAX;
 const TOMBSTONE_KEY: usize = usize::MAX - 1;
@@ -173,6 +182,120 @@ impl CowBackend {
         self.file.is_none().then_some(self.size)
     }
 
+    fn populate_page(
+        &self,
+        addr: VirtAddr,
+        flags: MappingFlags,
+        access_flags: MappingFlags,
+        pt: &mut PageTableCursor,
+    ) -> AxResult<(usize, bool)> {
+        match pt.query(addr) {
+            Ok((paddr, page_flags, page_size)) => {
+                assert_eq!(self.size, page_size);
+                if access_flags.contains(MappingFlags::WRITE)
+                    && !page_flags.contains(MappingFlags::WRITE)
+                {
+                    self.handle_cow_fault(addr, paddr, flags, pt)?;
+                    Ok((1, false))
+                } else if page_flags.contains(access_flags) {
+                    Ok((1, false))
+                } else {
+                    Ok((0, false))
+                }
+            }
+            Err(PagingError::NotMapped) => {
+                self.alloc_new_at(addr, flags, pt)?;
+                Ok((1, true))
+            }
+            Err(_) => Err(AxError::BadAddress),
+        }
+    }
+
+    /// Populates one private anonymous write fault and adaptively maps ahead
+    /// only after a confirmed run of consecutive first-write faults.
+    ///
+    /// The window never crosses the VMA, never replaces existing mappings
+    /// (including fork COW pages), stays one page until at least eight
+    /// consecutive faults confirm a dense run, and stops best-effort on a
+    /// neighbour allocation failure so the faulting page still succeeds.
+    pub(super) fn populate_fault(
+        &self,
+        vaddr: VirtAddr,
+        flags: MappingFlags,
+        access_flags: MappingFlags,
+        area_range: VirtAddrRange,
+        window: &mut AnonFaultWindow,
+        pt: &mut PageTableCursor,
+    ) -> AxResult<(usize, Option<PopulateCallback>)> {
+        let page_size = self.size;
+        let page_addr = vaddr.align_down(page_size);
+        let (mut pages, fresh) = self.populate_page(page_addr, flags, access_flags, pt)?;
+        if !fresh {
+            *window = AnonFaultWindow::new();
+            return Ok((pages, None));
+        }
+        if pages == 0
+            || self.file.is_some()
+            || page_size != PageSize::Size4K
+            || !flags.contains(MappingFlags::WRITE)
+            || !access_flags.contains(MappingFlags::WRITE)
+        {
+            return Ok((pages, None));
+        }
+        let step = page_size as usize;
+        let available = ((area_range.end - page_addr) / step).max(1);
+        let consecutive = window.next == Some(page_addr);
+        if available <= 1 {
+            window.run = if consecutive {
+                window.run.saturating_add(1)
+            } else {
+                1
+            };
+            if !consecutive {
+                window.window = 1;
+            }
+            window.next = Some(page_addr + step);
+            return Ok((pages, None));
+        }
+        let window_pages = if !consecutive {
+            window.run = 1;
+            window.window = 1;
+            window.next = Some(page_addr + step);
+            1
+        } else if window.run < ANON_FAULT_CONFIRM_PAGES {
+            window.run = window.run.saturating_add(1);
+            window.window = 1;
+            window.next = Some(page_addr + step);
+            1
+        } else {
+            let requested = if window.window <= 1 {
+                2
+            } else {
+                window.window.saturating_mul(2).min(ANON_FAULT_MAX_PAGES)
+            };
+            let effective = requested.min(available);
+            window.run = window.run.saturating_add(1);
+            window.window = requested;
+            window.next = Some(page_addr + effective * step);
+            effective
+        };
+        if window_pages > 1 {
+            let mut addr = page_addr + step;
+            let end = area_range.end.min(page_addr + window_pages * step);
+            while addr < end {
+                if !matches!(pt.query(addr), Err(PagingError::NotMapped)) {
+                    break;
+                }
+                if self.alloc_new_at(addr, flags, pt).is_err() {
+                    break;
+                }
+                pages += 1;
+                addr += step;
+            }
+        }
+        Ok((pages, None))
+    }
+
     fn alloc_new_frame(&self, zeroed: bool) -> AxResult<PhysAddr> {
         let frame = alloc_frame(zeroed, self.size)?;
         FRAME_TABLE.lock().init_frame(frame);
@@ -323,25 +446,8 @@ impl BackendOps for CowBackend {
     ) -> AxResult<(usize, Option<PopulateCallback>)> {
         let mut pages = 0;
         for addr in pages_in(range, self.size)? {
-            match pt.query(addr) {
-                Ok((paddr, page_flags, page_size)) => {
-                    assert_eq!(self.size, page_size);
-                    if access_flags.contains(MappingFlags::WRITE)
-                        && !page_flags.contains(MappingFlags::WRITE)
-                    {
-                        self.handle_cow_fault(addr, paddr, flags, pt)?;
-                        pages += 1;
-                    } else if page_flags.contains(access_flags) {
-                        pages += 1;
-                    }
-                }
-                // If the page is not mapped, try map it.
-                Err(PagingError::NotMapped) => {
-                    self.alloc_new_at(addr, flags, pt)?;
-                    pages += 1;
-                }
-                Err(_) => return Err(AxError::BadAddress),
-            }
+            let (populated, _fresh) = self.populate_page(addr, flags, access_flags, pt)?;
+            pages += populated;
         }
         Ok((pages, None))
     }
