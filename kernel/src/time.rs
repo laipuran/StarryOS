@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from Starry-OS/StarryOS at 2e075acc (Apache-2.0; see LICENSE and NOTICE).
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use axerrno::{AxError, AxResult};

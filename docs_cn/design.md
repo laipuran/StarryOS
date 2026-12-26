@@ -49,16 +49,30 @@
 
 ## 第三方来源与许可
 
-StarryOS 源码沿用 [Apache-2.0](../LICENSE)，原始贡献者及版权声明见 [NOTICE](../NOTICE)。调度案例修改了 ArceOS 的 `axtask`，架构等待指令位于 `axcpu`。仓库以[离线依赖源码](../vendor/)参与编译，内核与执行器分别由 [Cargo.lock](../Cargo.lock) 和 [runner/Cargo.lock](../runner/Cargo.lock) 固定依赖版本。各组件的许可和归属以对应包的清单、许可文件及源码声明为准。
+StarryOS 自身源码沿用 [Apache-2.0](../LICENSE)，原始贡献者及版权声明见 [NOTICE](../NOTICE)。竞赛分支沿用并修改了上游内核、启动脚本和构建流程。第三方组件分别适用其包清单、许可文件和文件头中的条款。内核、用户态执行器和宿主机验证工具分别由 [Cargo.lock](../Cargo.lock)、[runner/Cargo.lock](../runner/Cargo.lock) 和 [tools/xtest/Cargo.lock](../tools/xtest/Cargo.lock) 记录依赖。
+
+下表按用途列出截至 `ce74ce74` 相对[首次离线导入 `00b008ab`](https://github.com/laipuran/StarryOS/tree/00b008abbc0c98a8f96f672664d4b66e3c58a9a9/vendor)修改了源码的 21 个包。链接指向仓库内对应版本的包清单，便于核对作者、来源和许可。其余离线包可在 [vendor](../vendor/) 按包名和版本查找，其中也包含构建工具、标准库和其他目标平台的依赖。
+
+| 使用位置 | 涉及的上游组件 |
+| --- | --- |
+| 内存分配和对象槽位 | [axalloc](../vendor/axalloc-0.3.0-preview.2/Cargo.toml)、[axallocator](../vendor/axallocator-0.2.0/Cargo.toml)、[bitmap-allocator](../vendor/bitmap-allocator-0.2.1/Cargo.toml)、[flatten_objects](../vendor/flatten_objects-0.2.4/Cargo.toml) |
+| 启动、架构和页表 | [axruntime](../vendor/axruntime-0.3.0-preview.2/Cargo.toml)、[axcpu](../vendor/axcpu-0.3.0-preview.8/Cargo.toml)、[axplat-loongarch64-qemu-virt](../vendor/axplat-loongarch64-qemu-virt-0.3.1-pre.6/Cargo.toml)、[page_table_entry](../vendor/page_table_entry-0.6.1/Cargo.toml)、[page_table_multiarch](../vendor/page_table_multiarch-0.6.1/Cargo.toml) |
+| 文件系统和挂载 | [axfs-ng](../vendor/axfs-ng-0.3.0-preview.2/Cargo.toml)、[axfs-ng-vfs](../vendor/axfs-ng-vfs-0.1.1/Cargo.toml)、[axfatfs](../vendor/axfatfs-0.1.0-pre.0/Cargo.toml)、[lwext4_rust](../vendor/lwext4_rust-0.2.0/Cargo.toml) |
+| 任务、同步和事件通知 | [axtask](../vendor/axtask-0.3.0-preview.2/Cargo.toml)、[axsync](../vendor/axsync-0.3.0-preview.2/Cargo.toml)、[axpoll](../vendor/axpoll-0.1.2/Cargo.toml) |
+| ELF 装载、进程和信号 | [kernel-elf-parser](../vendor/kernel-elf-parser-0.3.4/Cargo.toml)、[starry-process](../vendor/starry-process-0.2.0/Cargo.toml)、[starry-signal](../vendor/starry-signal-0.3.0/Cargo.toml) |
+| 套接字和协议栈 | [axnet-ng](../vendor/axnet-ng-0.3.0-preview.2/Cargo.toml)、[starry-smoltcp](../vendor/starry-smoltcp-0.12.1-preview.1/Cargo.toml) |
+
+`lwext4_rust` 的包清单声明 GPL-2.0，附有 [GPLv2 文本](../vendor/lwext4_rust-0.2.0/LICENSE.GPLv2)。其封装的 [lwext4](https://github.com/gkostka/lwext4) C 源码另有[许可说明](../vendor/lwext4_rust-0.2.0/c/lwext4/LICENSE)及逐文件版权声明。`axcpu` 的 [RISC-V 用户内存复制例程](../vendor/axcpu-0.3.0-preview.8/src/riscv/user_copy.S)沿用上游对 Linux v6.16 `arch/riscv/lib/uaccess.S` 的参考说明。
 
 上游沿用的[帧缓冲设备类型定义](../kernel/src/pseudofs/dev/fb.rs)在源码中注明来源为 [Tangzh33/asterinas](https://github.com/Tangzh33/asterinas)。该引用的范围是设备类型定义。本文原创内容采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.zh-hans)，署名为武汉大学又是内核队。
 
 ## AI 工具使用说明
 
-以下按可核实的开发记录列举交互方式。OpenCode 是任务执行工具，本报告整理时使用的客户端版本为 v2.6.7。模型按会话记录的标识列出。以下为任务摘要，未统计全项目的代码生成和人工修改比例。
+以下根据队员说明和可核实的开发记录列举交互方式。OpenCode 是任务执行工具，本报告整理时使用的客户端版本为 v2.6.7。前期工具版本未单独记录。以下为任务摘要，未统计全项目的代码生成和人工修改比例。
 
 | 环节 | 工具与模型 | 交互方式和判断依据 |
 | --- | --- | --- |
+| 前期验证工具与内核修复 | OpenCode / `gpt-6.3-astra`、`gpt-6-luna` | 队员在 [xtest](testing/xtest.md) 的设计和实现中使用两个模型讨论测试流程、辅助编写工具代码，也使用它们分析 LTP 用例失败并辅助修改内核。 |
 | 代码实现与修订 | OpenCode / `deepseek-v4.1-flash` | 要求实现 ext4 普通文件同步后跨关闭、重开复用干净页，保留实际写回和下层同步。复核时指出共享可写映射在写盘期间可能继续修改页面，要求调整回调顺序，并保留写回失败时的缓存页。 |
 | 性能实验 | OpenCode / `deepseek-v4.1-flash` | 指定轮转调度时间片作为变量，要求比较 `iozone` 表现和阻塞唤醒延迟；收益相近时优先考虑较短时间片，检查公平性风险。 |
 | 回归定位 | OpenCode / `deepseek-v4.1-flash` | 从 LA glibc 的 `shmat03` 超时出发，要求固定容器和测试盘快照，先单项复现，再检查同族共享内存用例，分别报告复现频率、证据和仍未验证的组合。 |

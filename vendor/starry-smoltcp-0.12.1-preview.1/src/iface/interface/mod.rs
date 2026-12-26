@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from starry-smoltcp 0.12.1-preview.1 (crates.io).
 // Heads up! Before working on this file you should read the parts
 // of RFC 1122 that discuss Ethernet, ARP and IP for any IPv4 work
 // and RFCs 8200 and 4861 for any IPv6 and NDISC work.

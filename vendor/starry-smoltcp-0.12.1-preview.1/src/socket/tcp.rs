@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from starry-smoltcp 0.12.1-preview.1 (crates.io).
 // Heads up! Before working on this file you should read, at least, RFC 793 and
 // the parts of RFC 1122 that discuss TCP, as well as RFC 7323 for some of the TCP options.
 // Consult RFC 7414 when implementing a new feature.

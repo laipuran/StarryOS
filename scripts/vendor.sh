@@ -45,6 +45,7 @@ from pathlib import Path
 filtered_suffixes = {".a", ".lib", ".dll"}
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "sync"
+registry_checksums = {}
 for checksum in Path("vendor").glob("*/cargo-checksum.json") if mode == "sync" else ():
     manifest = json.loads(checksum.read_text())
     for name in list(manifest["files"]):
@@ -82,9 +83,25 @@ else:
         and Path(p["manifest_path"]).parent.parent == Path("vendor").resolve()
     ]
     names = set(sys.argv[2:])
+    # These patched crates still resolve through the registry. Keep the archive
+    # checksum from Cargo.lock separate from the hashes of the edited files.
+    if mode == "refresh":
+        patched = {"axallocator": "0.2.0", "axpoll": "0.1.2", "bitmap-allocator": "0.2.1"}
+        for p in metadata["packages"]:
+            name = p["name"]
+            if name not in names or patched.get(name) != p["version"] or not p["source"]:
+                continue
+            directory = Path(p["manifest_path"]).parent
+            if directory != Path("vendor", f"{name}-{p['version']}").resolve():
+                continue
+            checksum = json.loads((directory / "cargo-checksum.json").read_text())["package"]
+            if not checksum:
+                raise SystemExit(f"Missing registry checksum: {directory}")
+            registry_checksums[directory] = checksum
+            local.append((name, directory))
     missing = names - {name for name, _ in local}
     if missing:
-        raise SystemExit(f"Unknown local crates: {sorted(missing)}")
+        raise SystemExit(f"Unknown patched crates: {sorted(missing)}")
     packages = {path for name, path in local if not names or name in names}
 
 if not packages:
@@ -119,7 +136,8 @@ for package_dir in sorted(packages):
     temporary = checksum.with_name(checksum.name + ".tmp")
     try:
         temporary.write_text(
-            json.dumps({"files": files, "package": None}, separators=(",", ":"), sort_keys=True)
+            json.dumps({"files": files, "package": registry_checksums.get(package_dir)},
+                       separators=(",", ":"), sort_keys=True)
             + "\n"
         )
         temporary.replace(checksum)

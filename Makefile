@@ -1,3 +1,4 @@
+# Modified by Team 又是内核 (2026) from Starry-OS/StarryOS at 2e075acc (Apache-2.0; see LICENSE and NOTICE).
 # Enter once for the entire goal list, including parallel prerequisites.
 ifndef XTEST_MAKE_ENTRY
 .DEFAULT_GOAL := all

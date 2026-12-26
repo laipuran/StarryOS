@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from Starry-OS/StarryOS at 2e075acc (Apache-2.0; see LICENSE and NOTICE).
 use axerrno::{AxError, AxResult, LinuxError};
 use axhal::time::{TimeValue, monotonic_time, monotonic_time_nanos, nanos_to_ticks};
 use axtask::current;

@@ -1,3 +1,4 @@
+/* Modified by Team 又是内核 (2026) from axcpu 0.3.0-preview.8 (crates.io). */
 // Ref: https://elixir.bootlin.com/linux/v6.16/source/arch/riscv/lib/uaccess.S
 
 .macro fixup op rs2 rs1 off
