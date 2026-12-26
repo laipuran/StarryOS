@@ -193,6 +193,28 @@ impl AddrSpace {
         Ok(())
     }
 
+    /// Maps a contiguous program-break heap extension, extending a compatible
+    /// heap predecessor in place so repeated `brk` growth does not fragment
+    /// the VMA map. Mappings outside the heap and successor mappings are never
+    /// merged.
+    pub fn map_heap_extend(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+        backend: Backend,
+    ) -> AxResult {
+        self.validate_region(start, size)?;
+
+        let area = MemoryArea::new(start, size, flags, backend);
+        self.areas.map_extend_prev(
+            area,
+            &mut self.pt,
+            VirtAddr::from(crate::config::USER_HEAP_BASE),
+        )?;
+        Ok(())
+    }
+
     /// Populates the area with physical frames, returning false if the area
     /// contains unmapped area.
     pub fn populate_area(

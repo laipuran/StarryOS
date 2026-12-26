@@ -209,4 +209,16 @@ impl MappingBackend for Backend {
         }
         cursor.protect_region(start, size, new_flags).is_ok()
     }
+
+    fn can_merge(&self, other: &Self, flags: MappingFlags, other_flags: MappingFlags) -> bool {
+        if flags != other_flags {
+            return false;
+        }
+        match (self, other) {
+            (Self::Cow(a), Self::Cow(b)) => {
+                a.anonymous_size().is_some() && a.anonymous_size() == b.anonymous_size()
+            }
+            _ => false,
+        }
+    }
 }
