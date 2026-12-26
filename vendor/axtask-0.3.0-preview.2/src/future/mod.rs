@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
 static DEFERRED_WAKE: AtomicBool = AtomicBool::new(false);
 static DEFERRED_WAKE_HANDLER: AtomicUsize = AtomicUsize::new(0);
+static DEFER_WAKE_PREEMPT: AtomicUsize = AtomicUsize::new(0);
 
 /// Mark that a deferred wakeup needs its owner to advance kernel I/O state.
 pub fn mark_deferred_wake() {
@@ -83,11 +84,32 @@ impl Wake for AxWaker {
         if let Some(task) = self.task.upgrade() {
             let mut rq = select_run_queue::<NoPreemptIrqSave>(&task);
             *self.woke.lock() = true;
-            // Wakeups must preempt the running task instead of waiting for
-            // its round-robin quantum to expire.
-            rq.unblock_task(task, true);
+            // Wakeups normally preempt the running task instead of waiting for
+            // its round-robin quantum to expire. Batching paths can defer that
+            // preemption while the woken task still becomes runnable.
+            #[cfg(feature = "preempt")]
+            let resched = DEFER_WAKE_PREEMPT.load(AtomicOrdering::Acquire) == 0;
+            #[cfg(not(feature = "preempt"))]
+            let resched = true;
+            rq.unblock_task(task, resched);
         }
     }
+}
+
+/// Temporarily suppresses wakeup-driven preemption. The woken task still
+/// becomes runnable and is scheduled when the current task yields, blocks, or
+/// exhausts its time slice.
+pub struct DeferWakePreemption(());
+
+impl Drop for DeferWakePreemption {
+    fn drop(&mut self) {
+        DEFER_WAKE_PREEMPT.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
+}
+
+pub fn defer_wake_preemption() -> DeferWakePreemption {
+    DEFER_WAKE_PREEMPT.fetch_add(1, AtomicOrdering::AcqRel);
+    DeferWakePreemption(())
 }
 
 /// Blocks the current task until the given future is resolved.

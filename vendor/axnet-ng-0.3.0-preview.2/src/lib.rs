@@ -21,6 +21,8 @@ mod consts;
 mod device;
 mod general;
 mod listen_table;
+mod loopback_tcp;
+mod loopback_udp;
 /// Socket option types and the [`Configurable`](options::Configurable) trait.
 pub mod options;
 mod pool;
@@ -50,6 +52,39 @@ use smoltcp::wire::{EthernetAddress, IpAddress, Ipv4Address, Ipv4Cidr};
 use spin::{Lazy, Once};
 
 pub use self::socket::*;
+
+/// A page-aligned user frame pinned for zero-copy loopback transfers.
+/// `pa` is the physical page base; `off`/`len` describe the live byte span.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ZcSeg {
+    pub pa: usize,
+    pub off: u32,
+    pub len: u32,
+}
+
+static ZC_RELEASE_HOOK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Install the kernel-owned hook that drops one pinned frame reference.
+pub fn set_zc_release_hook(hook: fn(usize)) {
+    ZC_RELEASE_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn release_zc_page(pa: usize) {
+    let hook = ZC_RELEASE_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: the kernel installs only a `fn(usize)` hook before any
+        // loopback zero-copy transaction can be created.
+        let hook: fn(usize) = unsafe { core::mem::transmute(hook) };
+        hook(pa);
+    }
+}
+
+pub(crate) fn release_zc_pages(segs: &[ZcSeg]) {
+    for seg in segs {
+        release_zc_page(seg.pa);
+    }
+}
 use self::{
     consts::{GATEWAY, IP, IP_PREFIX},
     device::{EthernetDevice, LoopbackDevice},
@@ -211,6 +246,100 @@ pub(crate) fn udp_socket_pressured(socket: &smoltcp::socket::udp::Socket<'_>) ->
     capacity != 0 && socket.recv_queue().saturating_mul(4) >= capacity.saturating_mul(3)
 }
 
+/// Hysteresis low watermark used before waking senders blocked by receive
+/// pressure. Draining only below the high watermark would wake a blocked
+/// sender after a single receive and reduce every burst to one datagram.
+pub(crate) fn udp_socket_pressure_released(socket: &smoltcp::socket::udp::Socket<'_>) -> bool {
+    let capacity = socket.payload_recv_capacity();
+    capacity == 0 || socket.recv_queue().saturating_mul(4) <= capacity
+}
+
+pub(crate) enum LoopbackDelivery {
+    Delivered,
+    Fallback,
+}
+
+/// Deliver an IPv4 loopback UDP datagram directly into every matching receive
+/// queue, skipping the loopback device and full packet processing. If no UDP
+/// socket accepts the destination, return `Fallback` so the normal stack can
+/// handle it (including ICMP port-unreachable responses).
+pub(crate) fn deliver_loopback_udp4(
+    sender: smoltcp::iface::SocketHandle,
+    source_addr: IpAddress,
+    dst: smoltcp::wire::IpEndpoint,
+    payload: &[u8],
+) -> AxResult<LoopbackDelivery> {
+    if !dst.addr.is_loopback() {
+        return Ok(LoopbackDelivery::Fallback);
+    }
+    if let IpAddress::Ipv4(addr) = dst.addr
+        && addr.is_broadcast()
+    {
+        return Ok(LoopbackDelivery::Fallback);
+    }
+    let mut sockets = SOCKET_SET.inner.lock();
+    let sender_port = {
+        let sender_socket = sockets.get::<smoltcp::socket::udp::Socket>(sender);
+        if !sender_socket.is_open() {
+            return Err(AxError::NotConnected);
+        }
+        sender_socket.endpoint().port
+    };
+    let source_endpoint = smoltcp::wire::IpEndpoint {
+        addr: source_addr,
+        port: sender_port,
+    };
+
+    // Waking receive tasks may enqueue them in the scheduler. Keep the socket
+    // set locked only while preemption is disabled, matching poll_interfaces.
+    // Do not immediately preempt the sender for each datagram: the receiver is
+    // queued and runs when the sender blocks or exhausts its time slice, which
+    // lets burst senders fill a batch before switching tasks.
+    let guard = axtask::no_preempt();
+    let (matched, any_pressured) = {
+        let _defer = axtask::future::defer_wake_preemption();
+        let mut matched = false;
+        let mut any_pressured = false;
+        for (handle, socket) in sockets.iter_mut() {
+            let smoltcp::socket::Socket::Udp(udp) = socket else {
+                continue;
+            };
+            let endpoint = udp.endpoint();
+            let address_matches = match endpoint.addr {
+                None => true,
+                Some(addr) => addr.is_unspecified() || addr == dst.addr,
+            };
+            if endpoint.port != dst.port || !address_matches {
+                continue;
+            }
+            matched = true;
+            let mut queued_bytes = false;
+            if loopback_udp::zc_active()
+                && let Some(queue) = loopback_udp::lookup_queue(handle)
+                && queue.has_packets()
+            {
+                queue.push_bytes(source_endpoint, payload.to_vec());
+                queued_bytes = true;
+            }
+            if !queued_bytes {
+                udp.enqueue_loopback(source_endpoint, dst.addr, payload);
+            }
+            any_pressured |= udp_socket_pressured(udp);
+        }
+        (matched, any_pressured)
+    };
+    drop(sockets);
+    drop(guard);
+    if any_pressured {
+        set_udp_rx_pressure();
+    }
+    Ok(if matched {
+        LoopbackDelivery::Delivered
+    } else {
+        LoopbackDelivery::Fallback
+    })
+}
+
 /// Whether all destination loopback sockets matching this endpoint are near
 /// their receive limit. If another matching socket still has capacity, do not
 /// block the sender because at least that socket can receive the datagram.
@@ -221,7 +350,7 @@ pub(crate) fn loopback_udp_destination_congested(dst: smoltcp::wire::IpEndpoint)
     let sockets = SOCKET_SET.inner.lock();
     let mut matched = false;
     let mut all_pressured = true;
-    for (_, socket) in sockets.iter() {
+    for (handle, socket) in sockets.iter() {
         let smoltcp::socket::Socket::Udp(udp) = socket else {
             continue;
         };
@@ -232,7 +361,10 @@ pub(crate) fn loopback_udp_destination_congested(dst: smoltcp::wire::IpEndpoint)
         };
         if address_matches && endpoint.port == dst.port {
             matched = true;
-            if !udp_socket_pressured(udp) {
+            let zc_pressured = loopback_udp::zc_active()
+                && loopback_udp::lookup_queue(handle)
+                    .is_some_and(|queue| queue.is_pressured());
+            if !udp_socket_pressured(udp) && !zc_pressured {
                 all_pressured = false;
                 break;
             }
@@ -252,10 +384,12 @@ pub(crate) fn recompute_udp_rx_pressure(wake_waiters: bool) {
     }
     let (cleared, any_pressured) = {
         let sockets = SOCKET_SET.inner.lock();
-        let any_pressured = sockets.iter().any(|(_, socket)| match socket {
-            smoltcp::socket::Socket::Udp(udp) => udp_socket_pressured(udp),
-            _ => false,
-        });
+        let any_zc = loopback_udp::any_pressured();
+        let any_pressured = any_zc
+            || sockets.iter().any(|(_, socket)| match socket {
+                smoltcp::socket::Socket::Udp(udp) => udp_socket_pressured(udp),
+                _ => false,
+            });
         let cleared = if any_pressured {
             false
         } else {

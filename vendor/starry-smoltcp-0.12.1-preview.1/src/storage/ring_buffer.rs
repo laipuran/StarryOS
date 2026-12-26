@@ -81,6 +81,26 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.length
     }
 
+    /// Move the queued data to offset 0 when it is contiguous and starts at
+    /// an address that is not aligned to `align`. Returns whether a move was
+    /// performed. Wrapped queues are left untouched.
+    pub fn align_read(&mut self, align: usize) -> bool
+    where
+        T: Copy,
+    {
+        let capacity = self.capacity();
+        if self.length == 0
+            || (self.read_at & (align - 1)) == 0
+            || self.read_at + self.length > capacity
+        {
+            return false;
+        }
+        self.storage
+            .copy_within(self.read_at..self.read_at + self.length, 0);
+        self.read_at = 0;
+        true
+    }
+
     /// Return the number of elements that can be added to the ring buffer.
     pub fn window(&self) -> usize {
         self.capacity() - self.len()

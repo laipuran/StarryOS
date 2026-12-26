@@ -595,6 +595,48 @@ impl<'a> Socket<'a> {
         self.rx_buffer.payload_bytes_count()
     }
 
+    /// Return the configured connected peer endpoint, if any.
+    #[inline]
+    pub fn remote_endpoint(&self) -> Option<IpEndpoint> {
+        self.remote_endpoint
+    }
+
+    /// Enqueue a datagram delivered directly over the IPv4 loopback path.
+    ///
+    /// The caller performs binding and destination matching. This enforces the
+    /// same connected-peer filter and receive metadata as interface ingress,
+    /// and drops the datagram if the receive queue is full.
+    pub fn enqueue_loopback(
+        &mut self,
+        remote_endpoint: IpEndpoint,
+        local_address: IpAddress,
+        payload: &[u8],
+    ) {
+        if self.remote_endpoint.as_ref().is_some_and(|expected| {
+            (!expected.addr.is_unspecified() && expected.addr != remote_endpoint.addr)
+                || (expected.port != 0 && expected.port != remote_endpoint.port)
+        }) {
+            return;
+        }
+
+        let metadata = UdpMetadata {
+            endpoint: remote_endpoint,
+            local_address: Some(local_address),
+            meta: PacketMeta::default(),
+        };
+        match self.rx_buffer.enqueue(payload.len(), metadata) {
+            Ok(buf) => buf.copy_from_slice(payload),
+            Err(_) => net_trace!(
+                "udp:{}:{}: buffer full, dropped incoming packet",
+                self.endpoint,
+                remote_endpoint
+            ),
+        }
+
+        #[cfg(feature = "async")]
+        self.rx_waker.wake();
+    }
+
     pub(crate) fn accepts(&self, cx: &mut Context, ip_repr: &IpRepr, repr: &UdpRepr) -> bool {
         if self.endpoint.port != repr.dst_port {
             return false;

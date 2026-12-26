@@ -225,6 +225,18 @@ impl GeneralOptions {
         Ok(result)
     }
 
+    /// Like [`send_poller_with`], but allows the caller to perform its own
+    /// post-send loopback work (for example direct UDP loopback delivery).
+    pub fn send_poller_without_post_poll<P: Pollable, F: FnMut() -> AxResult<T>, T>(
+        &self,
+        pollable: &P,
+        force_nonblocking: bool,
+        f: F,
+    ) -> AxResult<T> {
+        let timeout = self.send_timeout();
+        self.wait_io(pollable, IoEvents::OUT, timeout, force_nonblocking, f)
+    }
+
     pub fn recv_poller<P: Pollable, F: FnMut() -> AxResult<T>, T>(
         &self,
         pollable: &P,

@@ -20,6 +20,16 @@ mod shared;
 pub use self::shared::SharedPages;
 use super::AddrSpace;
 
+pub(crate) fn zc_pin_frames(frames: &[PhysAddr]) -> bool {
+    cow::zc_pin_frames(frames)
+}
+
+pub(crate) fn zc_release_frames(frames: &[PhysAddr]) {
+    for chunk in frames.chunks(64) {
+        cow::zc_release_frames(chunk);
+    }
+}
+
 fn divide_page(size: usize, page_size: PageSize) -> usize {
     assert!(page_size.is_aligned(size), "unaligned");
     size >> (page_size as usize).trailing_zeros()

@@ -1,5 +1,6 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{
+    cell::Cell,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     task::{Context, Waker},
@@ -20,7 +21,9 @@ use spin::RwLock;
 
 use crate::{
     RecvFlags, RecvOptions, SOCKET_SET, SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketOps,
+    ZcSeg,
     check_local_ip,
+    loopback_udp::{self, UdpZcQueue, ZC_UDP_PAGES},
     consts::{MAX_SOCK_BUF, UDP_RX_BUF_LEN, UDP_RX_METADATA, UDP_TX_BUF_LEN, UDP_TX_METADATA},
     general::GeneralOptions,
     get_service,
@@ -57,6 +60,7 @@ pub struct UdpSocket {
     /// Multi-waiter poll set; smoltcp's single rx/tx waker points here.
     waiters: Arc<PollSet>,
     smol_waker: Waker,
+    zc_queue: Arc<UdpZcQueue>,
 }
 
 impl UdpSocket {
@@ -72,6 +76,7 @@ impl UdpSocket {
         let general = GeneralOptions::new();
         // A receive may start before bind, so it must wake on any interface.
         general.set_device_mask(u32::MAX);
+        let zc_queue = loopback_udp::register_queue(handle);
 
         Self {
             handle,
@@ -83,6 +88,7 @@ impl UdpSocket {
             poll_rx_shutdown: PollSet::new(),
             waiters,
             smol_waker,
+            zc_queue,
         }
     }
 
@@ -95,6 +101,192 @@ impl UdpSocket {
             Some(addr) => addr.ok_or(AxError::NotConnected),
             None => Err(AxError::NotConnected),
         }
+    }
+
+    #[inline]
+    pub fn zc_send_supported(&self) -> bool {
+        self.peer_addr
+            .try_read()
+            .is_some_and(|g| {
+                g.as_ref().is_some_and(|(ep, _)| {
+                    matches!(ep.addr, IpAddress::Ipv4(addr) if addr.is_loopback() && !addr.is_broadcast())
+                })
+            })
+    }
+
+    #[inline]
+    pub fn zc_recv_supported(&self) -> bool {
+        self.local_addr.try_read().is_some_and(|g| g.is_some())
+    }
+
+    fn try_send_zc_once(
+        &self,
+        segs: &[ZcSeg],
+        remote_addr: IpEndpoint,
+        source_addr: IpAddress,
+        total: usize,
+    ) -> AxResult<bool> {
+        if crate::udp_rx_pressure() && crate::loopback_udp_destination_congested(remote_addr) {
+            return Err(AxError::WouldBlock);
+        }
+        match loopback_udp::deliver_loopback_udp4_zc(
+            self.handle,
+            source_addr,
+            remote_addr,
+            segs,
+            total,
+        )? {
+            loopback_udp::LoopbackZcDelivery::Delivered => Ok(true),
+            loopback_udp::LoopbackZcDelivery::Dropped => {
+                crate::release_zc_pages(segs);
+                Ok(true)
+            }
+            loopback_udp::LoopbackZcDelivery::Fallback => Ok(false),
+        }
+    }
+
+    pub fn send_zc(&self, segs: &[ZcSeg], flags: SendFlags) -> AxResult<bool> {
+        let (remote_addr, source_addr) = match self.remote_endpoint() {
+            Ok(v) => v,
+            Err(_) => return Ok(false),
+        };
+        if !matches!(
+            remote_addr.addr,
+            IpAddress::Ipv4(addr) if addr.is_loopback() && !addr.is_broadcast()
+        ) {
+            return Ok(false);
+        }
+        let Some(local) = *self.local_addr.read() else {
+            return Ok(false);
+        };
+        if local.port == 0 {
+            return Ok(false);
+        }
+        if remote_addr.port == 0 || remote_addr.addr.is_unspecified() {
+            return Err(AxError::InvalidInput);
+        }
+        let total: usize = segs.iter().map(|seg| seg.len as usize).sum();
+        if segs.is_empty()
+            || segs.len() > ZC_UDP_PAGES
+            || total == 0
+            || total > u16::MAX as usize - 28
+            || segs
+                .iter()
+                .any(|seg| seg.off != 0 || seg.len as usize != 4096)
+        {
+            return Ok(false);
+        }
+        if self.general.dont_route() && get_service().route_uses_gateway(&remote_addr.addr) {
+            return Err(AxError::from(LinuxError::ENETUNREACH));
+        }
+        let force_nonblock = flags.contains(SendFlags::DONTWAIT);
+        match self.try_send_zc_once(segs, remote_addr, source_addr, total) {
+            Ok(result) => return Ok(result),
+            Err(err) if err == AxError::WouldBlock && !force_nonblock => {}
+            Err(err) => return Err(err),
+        }
+        self.general.send_poller_without_post_poll(self, force_nonblock, || {
+            self.try_send_zc_once(segs, remote_addr, source_addr, total)
+        })
+    }
+
+    pub fn wait_zc_ready(&self) -> AxResult<bool> {
+        let shutdown_generation = self.rx_shutdown_generation.load(Ordering::Acquire);
+        let queue = self.zc_queue.clone();
+        self.general.recv_poller_with(self, false, || {
+            let bound = self.local_addr.read().is_some();
+            if self.rx_shutdown.load(Ordering::Acquire)
+                || self.rx_shutdown_generation.load(Ordering::Acquire) != shutdown_generation
+            {
+                return Ok(false);
+            }
+            if !bound {
+                return Ok(false);
+            }
+            if queue.front_zc_ready() {
+                return Ok(true);
+            }
+            if queue.has_packets() {
+                return Ok(false);
+            }
+            self.with_smol_socket(|socket| {
+                if !socket.is_open() || socket.can_recv() {
+                    Ok(false)
+                } else {
+                    Err(AxError::WouldBlock)
+                }
+            })
+        })
+    }
+
+    pub fn try_pop_zc_ready(&self, out: &mut [ZcSeg]) -> Option<usize> {
+        let n = self.zc_queue.try_pop_zc_ready(out)?;
+        if crate::udp_rx_pressure() && self.zc_queue.pressure_released() {
+            crate::recompute_udp_rx_pressure(true);
+        }
+        Some(n)
+    }
+
+    fn try_recv_zc_queue(
+        &self,
+        dst: &mut impl Write,
+        remote_addr: &mut Option<&mut SocketAddrEx>,
+        from_set: &mut Option<&mut bool>,
+        flags: RecvFlags,
+        check_pressure_release: &mut bool,
+    ) -> Option<AxResult<usize>> {
+        if !self.zc_queue.has_packets() {
+            return None;
+        }
+        let peek = flags.contains(RecvFlags::PEEK);
+        if peek {
+            return self.zc_queue.with_front(|pkt| -> AxResult<usize> {
+                if let Some(remote) = remote_addr.as_mut() {
+                    **remote = SocketAddrEx::Ip(pkt.src.into());
+                }
+                if let Some(from_set) = from_set.as_mut() {
+                    **from_set = true;
+                }
+                let src_len = pkt.payload.len();
+                let read = pkt.payload.write_to(dst)?;
+                if crate::udp_rx_pressure() && self.zc_queue.pressure_released() {
+                    *check_pressure_release = true;
+                }
+                if read < src_len {
+                    warn!("UDP message truncated: {} -> {} bytes", src_len, read);
+                }
+                Ok(if flags.contains(RecvFlags::TRUNCATE) {
+                    src_len
+                } else {
+                    read
+                })
+            });
+        }
+        let pkt = self.zc_queue.pop_front()?;
+        if let Some(remote) = remote_addr.as_mut() {
+            **remote = SocketAddrEx::Ip(pkt.src.into());
+        }
+        if let Some(from_set) = from_set.as_mut() {
+            **from_set = true;
+        }
+        let src_len = pkt.payload.len();
+        let write_result = pkt.payload.write_to(dst);
+        drop(pkt);
+        if crate::udp_rx_pressure() && self.zc_queue.pressure_released() {
+            *check_pressure_release = true;
+        }
+        let read = match write_result {
+            Ok(read) => read,
+            Err(err) => return Some(Err(err)),
+        };
+        if read < src_len {
+            warn!("UDP message truncated: {} -> {} bytes", src_len, read);
+        }
+        Some(Ok(if flags.contains(RecvFlags::TRUNCATE) {
+            src_len
+        } else {
+            read
+        }))
     }
 }
 
@@ -332,41 +524,68 @@ impl SocketOps for UdpSocket {
             return Err(AxError::from(LinuxError::ENETUNREACH));
         }
         let force_nonblock = options.flags.contains(SendFlags::DONTWAIT);
-        self.general.send_poller_with(self, force_nonblock, || {
-            if crate::udp_rx_pressure()
-                && crate::loopback_udp_destination_congested(remote_addr)
-            {
-                return Err(AxError::WouldBlock);
-            }
-            self.with_smol_socket(|socket| {
-                if !socket.is_open() {
-                    // not connected
-                    Err(ax_err_type!(NotConnected))
-                } else if !socket.can_send() {
-                    Err(AxError::WouldBlock)
-                } else {
-                    socket
-                        .send_with(
-                            len,
-                            UdpMetadata {
-                                endpoint: remote_addr,
-                                local_address: Some(source_addr),
-                                meta: PacketMeta::default(),
-                            },
-                            |buf| {
-                                buf.copy_from_slice(data);
-                                len
-                            },
-                        )
-                        .map_err(|e| match e {
-                            smol::SendError::BufferFull => AxError::WouldBlock,
-                            smol::SendError::Unaddressable => {
-                                ax_err_type!(ConnectionRefused, "unaddressable")
-                            }
-                        })
+        let is_ipv4_loopback = matches!(
+            remote_addr.addr,
+            IpAddress::Ipv4(addr) if addr.is_loopback() && !addr.is_broadcast()
+        );
+        let delivered_directly = Cell::new(false);
+        let result = self.general.send_poller_without_post_poll(
+            self,
+            force_nonblock,
+            || {
+                if crate::udp_rx_pressure()
+                    && crate::loopback_udp_destination_congested(remote_addr)
+                {
+                    return Err(AxError::WouldBlock);
                 }
-            })
-        })
+                if is_ipv4_loopback
+                    && matches!(
+                        crate::deliver_loopback_udp4(
+                            self.handle,
+                            source_addr,
+                            remote_addr,
+                            data
+                        )?,
+                        crate::LoopbackDelivery::Delivered
+                    )
+                {
+                    delivered_directly.set(true);
+                    return Ok(len);
+                }
+                self.with_smol_socket(|socket| {
+                    if !socket.is_open() {
+                        // not connected
+                        Err(ax_err_type!(NotConnected))
+                    } else if !socket.can_send() {
+                        Err(AxError::WouldBlock)
+                    } else {
+                        socket
+                            .send_with(
+                                len,
+                                UdpMetadata {
+                                    endpoint: remote_addr,
+                                    local_address: Some(source_addr),
+                                    meta: PacketMeta::default(),
+                                },
+                                |buf| {
+                                    buf.copy_from_slice(data);
+                                    len
+                                },
+                            )
+                            .map_err(|e| match e {
+                                smol::SendError::BufferFull => AxError::WouldBlock,
+                                smol::SendError::Unaddressable => {
+                                    ax_err_type!(ConnectionRefused, "unaddressable")
+                                }
+                            })
+                    }
+                })
+            },
+        )?;
+        if !delivered_directly.get() {
+            poll_interfaces();
+        }
+        Ok(result)
     }
 
     fn recv(&self, mut dst: impl Write, options: RecvOptions) -> AxResult<usize> {
@@ -387,6 +606,15 @@ impl SocketOps for UdpSocket {
             } else if !bound {
                 Err(AxError::WouldBlock)
             } else {
+                if let Some(result) = self.try_recv_zc_queue(
+                    &mut dst,
+                    &mut remote_addr,
+                    &mut from_set,
+                    flags,
+                    &mut check_pressure_release,
+                ) {
+                    return result;
+                }
                 self.with_smol_socket(|socket| {
                     if !socket.is_open() {
                         // bound sockets can be closed by shutdown.
@@ -408,9 +636,11 @@ impl SocketOps for UdpSocket {
                                 let src_len = src.len();
                                 let write_result = dst.write(src);
                                 // The src borrow ends here; check pressure even
-                                // when copying to user space failed.
+                                // when copying to user space failed. Use the
+                                // low watermark so a burst drains in batches
+                                // before waking blocked senders.
                                 if crate::udp_rx_pressure()
-                                    && !crate::udp_socket_pressured(socket)
+                                    && crate::udp_socket_pressure_released(socket)
                                 {
                                     check_pressure_release = true;
                                 }
@@ -486,7 +716,9 @@ impl SocketOps for UdpSocket {
 
 impl Pollable for UdpSocket {
     fn poll(&self) -> IoEvents {
-        poll_interfaces();
+        if axtask::future::take_deferred_wake() {
+            poll_interfaces();
+        }
         let bound = self.local_addr.read().is_some();
         if !bound {
             return if self.rx_shutdown.load(Ordering::Acquire) {
@@ -498,8 +730,9 @@ impl Pollable for UdpSocket {
         let rx_shutdown = self.rx_shutdown.load(Ordering::Acquire);
 
         let mut events = IoEvents::empty();
+        let zc_readable = self.zc_queue.has_packets();
         self.with_smol_socket(|socket| {
-            events.set(IoEvents::IN, rx_shutdown || socket.can_recv());
+            events.set(IoEvents::IN, rx_shutdown || zc_readable || socket.can_recv());
             events.set(IoEvents::OUT, socket.can_send());
         });
         events
@@ -517,6 +750,9 @@ impl Pollable for UdpSocket {
                 }
             });
             self.waiters.register(context.waker());
+            if events.contains(IoEvents::IN) {
+                self.zc_queue.waiters.register(context.waker());
+            }
             self.general.register_device_waker(context.waker());
             if events.contains(IoEvents::OUT) {
                 crate::register_udp_pressure_waker(context.waker());
@@ -530,6 +766,9 @@ impl Pollable for UdpSocket {
     fn unregister(&self, waker: &Waker, events: IoEvents) {
         if events.intersects(IoEvents::IN | IoEvents::OUT) {
             self.waiters.unregister(waker);
+            if events.contains(IoEvents::IN) {
+                self.zc_queue.waiters.unregister(waker);
+            }
             self.general.unregister_device_waker(waker);
             if events.contains(IoEvents::OUT) {
                 crate::unregister_udp_pressure_waker(waker);
@@ -544,6 +783,7 @@ impl Pollable for UdpSocket {
 impl Drop for UdpSocket {
     fn drop(&mut self) {
         self.shutdown(Shutdown::Both).ok();
+        loopback_udp::unregister_queue(self.handle);
         crate::remove_socket(self.handle);
         crate::recompute_udp_rx_pressure(true);
     }

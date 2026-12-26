@@ -9,6 +9,7 @@ use axerrno::{AxError, AxResult, LinuxError, ax_bail, ax_err_type};
 use axio::prelude::*;
 use axpoll::{IoEvents, PollSet, Pollable};
 use axsync::Mutex;
+use spin::RwLock;
 use smoltcp::{
     iface::SocketHandle,
     socket::tcp as smol,
@@ -22,6 +23,7 @@ use crate::{
     consts::{MAX_SOCK_BUF, TCP_RX_BUF_LEN, TCP_TX_BUF_LEN},
     general::GeneralOptions,
     get_service,
+    loopback_tcp::{self, LoopbackAttach},
     options::{Configurable, GetSocketOption, SetSocketOption},
     poll_interfaces,
     service::MulticastSocketKind,
@@ -48,6 +50,9 @@ pub struct TcpSocket {
     /// rx/tx waker registration points to this set via a fixed Waker.
     waiters: Arc<PollSet>,
     smol_waker: Waker,
+    /// Direct loopback stream transport, installed once both local endpoints
+    /// are ESTABLISHED. Non-loopback sockets leave this `None`.
+    loopback: RwLock<Option<Arc<LoopbackAttach>>>,
 }
 
 unsafe impl Sync for TcpSocket {}
@@ -70,6 +75,7 @@ impl TcpSocket {
             poll_rx_closed: PollSet::new(),
             waiters,
             smol_waker,
+            loopback: RwLock::new(None),
         }
     }
 
@@ -87,6 +93,7 @@ impl TcpSocket {
             poll_rx_closed: PollSet::new(),
             waiters,
             smol_waker,
+            loopback: RwLock::new(None),
         };
         result.with_smol_socket(|socket| {
             socket.register_recv_waker(&result.smol_waker);
@@ -96,7 +103,78 @@ impl TcpSocket {
         result
             .general
             .set_device_mask(get_service().device_mask_for(&endpoint));
+        result.try_attach_loopback();
         result
+    }
+
+    #[inline]
+    fn loopback_attach(&self) -> Option<Arc<LoopbackAttach>> {
+        self.loopback.read().clone()
+    }
+
+    fn try_attach_loopback(&self) {
+        if self.loopback.read().is_some() {
+            return;
+        }
+        if let Some(attach) = loopback_tcp::attach(self.handle) {
+            *self.loopback.write() = Some(attach);
+        }
+    }
+
+    /// Whether a page-pinned zero-copy send can be used on this socket.
+    #[inline]
+    pub fn zc_send_supported(&self) -> bool {
+        self.loopback_attach().is_some()
+    }
+
+    /// Whether a page-pinned zero-copy receive can be used on this socket.
+    #[inline]
+    pub fn zc_recv_supported(&self) -> bool {
+        self.loopback_attach().is_some()
+    }
+
+    /// Try to queue already pinned full pages on the loopback transport.
+    /// `Ok(false)` requests the ordinary copied path.
+    pub fn send_zc(&self, segs: &[crate::ZcSeg], flags: SendFlags) -> AxResult<bool> {
+        let Some(attach) = self.loopback_attach() else {
+            return Ok(false);
+        };
+        if self.state() != State::Connected {
+            return Err(AxError::NotConnected);
+        }
+        let force_nonblock = flags.contains(SendFlags::DONTWAIT);
+        match attach.enqueue_zc(segs) {
+            Ok(queued) => return Ok(queued),
+            Err(err) if err == AxError::WouldBlock && !force_nonblock => {}
+            Err(err) => return Err(err),
+        }
+        self.general.send_poller_without_post_poll(self, force_nonblock, || {
+            attach.enqueue_zc(segs)
+        })
+    }
+
+    /// Wait until the receive ring can supply full zero-copy pages or another
+    /// path (inline bytes, EOF, partial front) must handle this read.
+    pub fn wait_zc_ready(&self) -> AxResult<bool> {
+        if self.rx_closed.load(Ordering::Acquire) {
+            return Err(AxError::NotConnected);
+        }
+        let Some(attach) = self.loopback_attach() else {
+            return Ok(false);
+        };
+        self.general.recv_poller_with(self, false, || {
+            if self.rx_closed.load(Ordering::Acquire) {
+                return Err(AxError::NotConnected);
+            }
+            attach.zc_ready()
+        })
+    }
+
+    /// Pop ready full pages from the receive ring without releasing their
+    /// pinned references. Returns `None` if the ring is not ready.
+    #[inline]
+    pub fn try_pop_zc_ready(&self, out: &mut [crate::ZcSeg]) -> Option<usize> {
+        self.loopback_attach()?.try_pop_zc_ready(out)
     }
 }
 
@@ -174,6 +252,15 @@ impl TcpSocket {
     }
 
     fn poll_stream(&self) -> IoEvents {
+        if let Some(attach) = self.loopback_attach() {
+            let state_closed = self.state() == State::Closed;
+            let (readable, writable, _peer_closed) =
+                attach.poll_state(self.rx_closed.load(Ordering::Acquire), state_closed);
+            let mut events = IoEvents::empty();
+            events.set(IoEvents::IN, readable);
+            events.set(IoEvents::OUT, writable);
+            return events;
+        }
         let mut events = IoEvents::empty();
         self.with_smol_socket(|socket| {
             events.set(
@@ -228,8 +315,15 @@ impl Configurable for TcpSocket {
                 **enabled = self.multicast_all.load(Ordering::Relaxed);
             }
             O::MaxSegment(max_segment) => {
-                // TODO(mivik): get actual MSS
-                **max_segment = 1460;
+                // Report the loopback MTU-derived MSS used by Linux on lo;
+                // iperf3 derives its default UDP datagram size from this.
+                **max_segment = self.with_smol_socket(|socket| {
+                    socket
+                        .remote_endpoint()
+                        .is_some_and(|ep| ep.addr.is_loopback())
+                        .then_some(32768)
+                        .unwrap_or(1460)
+                });
             }
             O::TcpInfo(_) => {
                 // TODO(mivik): implement TCP_INFO
@@ -408,7 +502,7 @@ impl SocketOps for TcpSocket {
             })?;
 
         // Here our state must be `CONNECTING`, and only one thread can run here.
-        self.general.send_poller(self, || {
+        let result = self.general.send_poller(self, || {
             let events = self.poll_connect();
             if !events.contains(IoEvents::OUT) {
                 Err(AxError::WouldBlock)
@@ -417,7 +511,11 @@ impl SocketOps for TcpSocket {
             } else {
                 Err(ax_err_type!(ConnectionRefused, "connection refused"))
             }
-        })
+        });
+        if result.is_ok() {
+            self.try_attach_loopback();
+        }
+        result
     }
 
     fn listen(&self) -> AxResult {
@@ -453,8 +551,16 @@ impl SocketOps for TcpSocket {
         })
     }
 
-    fn send(&self, mut src: impl Read, options: SendOptions) -> AxResult<usize> {
+    fn send(&self, mut src: impl Read + IoBuf, options: SendOptions) -> AxResult<usize> {
         let force_nonblock = options.flags.contains(SendFlags::DONTWAIT);
+        if let Some(attach) = self.loopback_attach() {
+            if self.state() != State::Connected {
+                return Err(AxError::NotConnected);
+            }
+            return self.general.send_poller_without_post_poll(self, force_nonblock, || {
+                attach.send(&mut src)
+            });
+        }
         // SAFETY: `self.handle` should be initialized in a connected socket.
         self.general.send_poller_with(self, force_nonblock, || {
             self.with_smol_socket(|socket| {
@@ -481,8 +587,17 @@ impl SocketOps for TcpSocket {
         if self.rx_closed.load(Ordering::Acquire) {
             return Err(AxError::NotConnected);
         }
-        let connected = self.state() == State::Connected;
         let force_nonblock = options.flags.contains(RecvFlags::DONTWAIT);
+        if let Some(attach) = self.loopback_attach() {
+            let peek = options.flags.contains(RecvFlags::PEEK);
+            return self.general.recv_poller_with(self, force_nonblock, || {
+                if self.rx_closed.load(Ordering::Acquire) {
+                    return Err(AxError::NotConnected);
+                }
+                attach.recv(peek, &mut dst)
+            });
+        }
+        let connected = self.state() == State::Connected;
         self.general.recv_poller_with(self, force_nonblock, || {
             self.with_smol_socket(|socket| {
                 let recv_queue = socket.recv_queue();
@@ -540,6 +655,21 @@ impl SocketOps for TcpSocket {
 
     fn shutdown(&self, how: Shutdown) -> AxResult {
         // TODO(mivik): shutdown
+        if let Some(attach) = self.loopback_attach() {
+            if how.has_read() {
+                self.rx_closed.store(true, Ordering::Release);
+                attach.shutdown_read();
+                self.poll_rx_closed.wake();
+            }
+            if let Ok(guard) = self.state.lock(State::Connected) {
+                guard.transit(State::Closed, || {
+                    if how.has_write() {
+                        attach.shutdown_write();
+                    }
+                    Ok(())
+                })?;
+            }
+        } else {
         if how.has_read() {
             self.rx_closed.store(true, Ordering::Release);
             self.poll_rx_closed.wake();
@@ -558,6 +688,7 @@ impl SocketOps for TcpSocket {
                 Ok(())
             })?;
         }
+        }
 
         // listener
         if let Ok(guard) = self.state.lock(State::Listening) {
@@ -575,7 +706,9 @@ impl SocketOps for TcpSocket {
 
 impl Pollable for TcpSocket {
     fn poll(&self) -> IoEvents {
-        poll_interfaces();
+        if axtask::future::take_deferred_wake() {
+            poll_interfaces();
+        }
         let mut events = match self.state() {
             State::Connecting => self.poll_connect(),
             State::Connected | State::Idle | State::Closed => self.poll_stream(),
@@ -587,6 +720,14 @@ impl Pollable for TcpSocket {
     }
 
     fn register(&self, context: &mut Context<'_>, events: IoEvents) {
+        if let Some(attach) = self.loopback_attach() {
+            attach.register(context.waker(), events);
+            self.waiters.register(context.waker());
+            if events.contains(IoEvents::RDHUP) {
+                self.poll_rx_closed.register(context.waker());
+            }
+            return;
+        }
         if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
             let state = self.state();
             self.with_smol_socket(|socket| {
@@ -611,6 +752,14 @@ impl Pollable for TcpSocket {
     }
 
     fn unregister(&self, waker: &Waker, events: IoEvents) {
+        if let Some(attach) = self.loopback_attach() {
+            attach.unregister(waker, events);
+            self.waiters.unregister(waker);
+            if events.contains(IoEvents::RDHUP) {
+                self.poll_rx_closed.unregister(waker);
+            }
+            return;
+        }
         if events.intersects(IoEvents::IN | IoEvents::OUT | IoEvents::RDHUP) {
             self.waiters.unregister(waker);
             if events.contains(IoEvents::IN) {
@@ -631,6 +780,10 @@ impl Drop for TcpSocket {
     fn drop(&mut self) {
         if let Err(err) = self.shutdown(Shutdown::Both) {
             warn!("TCP socket {}: shutdown failed: {}", self.handle, err);
+        }
+        if let Some(attach) = self.loopback_attach() {
+            attach.close();
+            loopback_tcp::detach(self.handle);
         }
         crate::remove_socket(self.handle);
 

@@ -442,6 +442,48 @@ impl BackendOps for CowBackend {
     }
 }
 
+/// Pin a batch of already-COW-tracked 4 KiB frames under one table lock.
+/// Roll back increments if any frame is not tracked.
+pub(super) fn zc_pin_frames(frames: &[PhysAddr]) -> bool {
+    let mut table = FRAME_TABLE.lock();
+    for (i, &paddr) in frames.iter().enumerate() {
+        if table.inc_frame(paddr).is_err() {
+            for &prev in &frames[..i] {
+                let _ = table.release_frame(prev);
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// Drop pinned references to a batch of 4 KiB frames. Freed frames are
+/// returned to the allocator after releasing the frame table lock.
+pub(super) fn zc_release_frames(frames: &[PhysAddr]) {
+    let mut freed = [PhysAddr::from_usize(0); 64];
+    let mut freed_n = 0usize;
+    {
+        let mut table = FRAME_TABLE.lock();
+        for &paddr in frames {
+            match table.release_frame(paddr) {
+                Ok(true) => {
+                    if freed_n < freed.len() {
+                        freed[freed_n] = paddr;
+                        freed_n += 1;
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    warn!("Failed to release zero-copy frame {paddr:?}: {err:?}");
+                }
+            }
+        }
+    }
+    for &paddr in &freed[..freed_n] {
+        dealloc_frame(paddr, PageSize::Size4K);
+    }
+}
+
 impl Backend {
     pub fn new_cow(
         start: VirtAddr,
