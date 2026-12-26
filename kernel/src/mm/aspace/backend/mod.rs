@@ -124,6 +124,24 @@ pub enum Backend {
     File(file::FileBackend),
 }
 
+/// Adaptive fault-window state for consecutive private anonymous writes.
+#[derive(Clone, Copy)]
+pub(crate) struct AnonFaultWindow {
+    pub(super) next: Option<VirtAddr>,
+    pub(super) run: u32,
+    pub(super) window: usize,
+}
+
+impl AnonFaultWindow {
+    pub(crate) const fn new() -> Self {
+        Self {
+            next: None,
+            run: 0,
+            window: 1,
+        }
+    }
+}
+
 impl Backend {
     /// Checks whether the backend allows changing the mapping to `flags`.
     pub(crate) fn check_protect(&self, flags: MappingFlags) -> AxResult<()> {
@@ -142,10 +160,14 @@ impl Backend {
         flags: MappingFlags,
         access_flags: MappingFlags,
         area_range: VirtAddrRange,
+        window: &mut AnonFaultWindow,
         pt: &mut PageTableCursor,
     ) -> AxResult<(usize, Option<PopulateCallback>)> {
         match self {
             Self::File(file) => file.populate_fault(vaddr, flags, access_flags, area_range, pt),
+            Self::Cow(cow) if cow.anonymous_size().is_some() => {
+                cow.populate_fault(vaddr, flags, access_flags, area_range, window, pt)
+            }
             _ => {
                 let page_size = BackendOps::page_size(self);
                 BackendOps::populate(

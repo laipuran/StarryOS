@@ -28,6 +28,8 @@ pub struct AddrSpace {
     pt: PageTable,
     /// Next upper bound for sequential top-down anonymous mappings.
     mmap_top_hint: Option<VirtAddr>,
+    /// Adaptive fault window for consecutive anonymous first writes.
+    anon_fault_window: AnonFaultWindow,
 }
 
 /// Copies the kernel half into a newly created address space that has never
@@ -93,6 +95,7 @@ impl AddrSpace {
             areas: MemorySet::new(),
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
             mmap_top_hint: None,
+            anon_fault_window: AnonFaultWindow::new(),
         })
     }
 
@@ -414,6 +417,7 @@ impl AddrSpace {
                     flags,
                     access_flags,
                     area.va_range(),
+                    &mut self.anon_fault_window,
                     &mut self.pt.cursor(),
                 );
                 return match populate_result {
