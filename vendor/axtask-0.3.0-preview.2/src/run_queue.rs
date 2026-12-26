@@ -1,6 +1,6 @@
 #[cfg(feature = "smp")]
 use alloc::sync::Weak;
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::{collections::{BTreeMap, VecDeque}, sync::Arc};
 use core::{
     future::poll_fn,
     mem::MaybeUninit,
@@ -187,6 +187,9 @@ pub(crate) struct AxRunQueue {
     /// Since irq and preempt are preserved by the kernel guard hold by `AxRunQueueRef`,
     /// we just use a simple raw spin lock here.
     scheduler: SpinRaw<Scheduler>,
+    /// Ready real-time tasks, keyed by (-priority, enqueue_seq, task_id).
+    rt_ready: BTreeMap<(i32, u64, u64), AxTaskRef>,
+    rt_seq: u64,
 }
 
 /// A reference to the run queue with specific guard.
@@ -238,7 +241,15 @@ impl<G: BaseGuard> AxRunQueueRef<'_, G> {
             self.inner.cpu_id
         );
         assert!(task.is_ready());
-        self.inner.scheduler.lock().add_task(task);
+        if task.rt_priority() > 0 {
+            self.inner.rt_seq = self.inner.rt_seq.wrapping_add(1);
+            let seq = self.inner.rt_seq;
+            self.inner
+                .rt_ready
+                .insert((-task.rt_priority(), seq, task.id().as_u64()), task);
+        } else {
+            self.inner.scheduler.lock().add_task(task);
+        }
     }
 
     /// Unblock one task by inserting it into the run queue.
@@ -287,7 +298,21 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
     #[cfg(feature = "irq")]
     pub fn scheduler_timer_tick(&mut self) {
         let curr = &self.current_task;
-        if !curr.is_idle() && self.inner.scheduler.lock().task_tick(curr) {
+        if curr.is_idle() {
+            return;
+        }
+        let curr_rt = curr.rt_priority();
+        let need_resched = if curr_rt > 0 {
+            self.inner
+                .rt_ready
+                .first_key_value()
+                .is_some_and(|((neg_prio, _, _), _)| -*neg_prio > curr_rt)
+        } else if !self.inner.rt_ready.is_empty() {
+            true
+        } else {
+            self.inner.scheduler.lock().task_tick(curr)
+        };
+        if need_resched {
             #[cfg(feature = "preempt")]
             curr.set_preempt_pending(true);
         }
@@ -433,10 +458,19 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
     }
 
     pub fn set_current_priority(&mut self, prio: isize) -> bool {
-        self.inner
-            .scheduler
-            .lock()
-            .set_priority(&self.current_task, prio)
+        if (-199..=-101).contains(&prio) {
+            self.current_task
+                .set_rt_priority((-prio - 100) as i32);
+            true
+        } else if (-20..=19).contains(&prio) {
+            self.current_task.set_rt_priority(0);
+            self.inner
+                .scheduler
+                .lock()
+                .set_priority(&self.current_task, prio)
+        } else {
+            false
+        }
     }
 }
 
@@ -458,6 +492,8 @@ impl AxRunQueue {
         Self {
             cpu_id,
             scheduler: SpinRaw::new(scheduler),
+            rt_ready: BTreeMap::new(),
+            rt_seq: 0,
         }
     }
 
@@ -496,13 +532,31 @@ impl AxRunQueue {
                     core::hint::spin_loop();
                 }
             }
-            // TODO: priority
             #[cfg(feature = "smp")]
             task.set_cpu_id(self.cpu_id as _);
-            self.scheduler.lock().put_prev_task(task, preempt);
+            self.put_ready(task, preempt);
             true
         } else {
             false
+        }
+    }
+
+    fn put_ready(&mut self, task: AxTaskRef, preempt: bool) {
+        if task.rt_priority() > 0 {
+            self.rt_seq = self.rt_seq.wrapping_add(1);
+            let seq = self.rt_seq;
+            self.rt_ready
+                .insert((-task.rt_priority(), seq, task.id().as_u64()), task);
+        } else {
+            self.scheduler.lock().put_prev_task(task, preempt);
+        }
+    }
+
+    fn pick_ready(&mut self) -> Option<AxTaskRef> {
+        if let Some((_, task)) = self.rt_ready.pop_first() {
+            Some(task)
+        } else {
+            self.scheduler.lock().pick_next_task()
         }
     }
 
@@ -510,9 +564,7 @@ impl AxRunQueue {
     /// Pick the next task to run and switch to it.
     fn resched(&mut self) {
         let next = self
-            .scheduler
-            .lock()
-            .pick_next_task()
+            .pick_ready()
             .unwrap_or_else(|| unsafe {
                 // Safety: IRQs must be disabled at this time.
                 IDLE_TASK.current_ref_raw().get_unchecked().clone()
@@ -660,9 +712,7 @@ fn poll_gc(cx: &mut Context<'_>) -> Poll<()> {
 pub(crate) fn migrate_entry(migrated_task: AxTaskRef) {
     select_run_queue::<kernel_guard::NoPreemptIrqSave>(&migrated_task)
         .inner
-        .scheduler
-        .lock()
-        .put_prev_task(migrated_task, false)
+        .put_ready(migrated_task, false)
 }
 
 /// Clear the `on_cpu` field of previous task running on this CPU.

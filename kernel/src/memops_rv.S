@@ -322,3 +322,58 @@ __wrap_memcpy:
     ret
 .size __wrap_memcpy, .-__wrap_memcpy
 
+
+.p2align 2
+.section .text.mem_is_zero,"ax"
+.global mem_is_zero
+.type mem_is_zero, @function
+mem_is_zero:
+    li t0, 0
+    li t1, 64
+.Lz_rv_block:
+    bltu a1, t1, .Lz_rv_words
+    ld t2, 0(a0)
+    ld t3, 8(a0)
+    or t2, t2, t3
+    or t0, t0, t2
+    ld t4, 16(a0)
+    ld t5, 24(a0)
+    or t4, t4, t5
+    or t0, t0, t4
+    ld t6, 32(a0)
+    ld a2, 40(a0)
+    or t6, t6, a2
+    or t0, t0, t6
+    ld a3, 48(a0)
+    ld a4, 56(a0)
+    or a3, a3, a4
+    or t0, t0, a3
+    addi a0, a0, 64
+    addi a1, a1, -64
+    bnez t0, .Lz_rv_false
+    j .Lz_rv_block
+.Lz_rv_words:
+    li t1, 8
+.Lz_rv_word:
+    bltu a1, t1, .Lz_rv_tail
+    ld t2, 0(a0)
+    or t0, t0, t2
+    bnez t0, .Lz_rv_false
+    addi a0, a0, 8
+    addi a1, a1, -8
+    j .Lz_rv_word
+.Lz_rv_tail:
+    beqz a1, .Lz_rv_done
+    lbu t2, 0(a0)
+    or t0, t0, t2
+    bnez t0, .Lz_rv_false
+    addi a0, a0, 1
+    addi a1, a1, -1
+    j .Lz_rv_tail
+.Lz_rv_false:
+    li a0, 0
+    ret
+.Lz_rv_done:
+    li a0, 1
+    ret
+.size mem_is_zero, .-mem_is_zero

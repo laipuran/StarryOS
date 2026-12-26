@@ -80,6 +80,8 @@ int ext4_trans_block_get(struct ext4_blockdev *bdev,
 		   struct ext4_block *b,
 		   uint64_t lba)
 {
+	if (bdev->fs)
+		return ext4_fs_hot_block_get(bdev->fs, b, lba);
 	int r = ext4_block_get(bdev, b, lba);
 	if (r != EOK)
 		return r;

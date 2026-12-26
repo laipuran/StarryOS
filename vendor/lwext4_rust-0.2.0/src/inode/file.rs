@@ -49,18 +49,31 @@ impl<Hal: SystemHal> InodeRef<Hal> {
         }
     }
 
-    fn read_bytes(&mut self, offset: u64, buf: &mut [u8]) -> Ext4Result<()> {
-        unsafe {
-            let bdev = (*self.inner.fs).bdev;
-            ext4_block_readbytes(bdev, offset, buf.as_mut_ptr() as _, buf.len() as _)
-                .context("ext4_block_readbytes")
-        }
-    }
     fn write_bytes(&mut self, offset: u64, buf: &[u8]) -> Ext4Result<()> {
         unsafe {
             let bdev = (*self.inner.fs).bdev;
             ext4_block_writebytes(bdev, offset, buf.as_ptr() as _, buf.len() as _)
                 .context("ext4_block_writebytes")
+        }
+    }
+    fn read_data_bytes(&mut self, offset: u64, buf: &mut [u8]) -> Ext4Result<()> {
+        unsafe {
+            let bdev = (*self.inner.fs).bdev;
+            ext4_block_read_data_bytes(bdev, offset, buf.as_mut_ptr() as _, buf.len() as _)
+                .context("ext4_block_read_data_bytes")
+        }
+    }
+    fn write_data_bytes(&mut self, offset: u64, buf: &[u8], cache: bool) -> Ext4Result<()> {
+        unsafe {
+            let bdev = (*self.inner.fs).bdev;
+            ext4_block_write_data_bytes(
+                bdev,
+                offset,
+                buf.as_ptr() as _,
+                buf.len() as _,
+                cache,
+            )
+            .context("ext4_block_write_data_bytes")
         }
     }
 
@@ -95,7 +108,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
                 let buf = take_mut(&mut buf, block_size as usize - offset as usize);
                 let fblock = self.get_inode_fblock(block_start)?;
                 if fblock != 0 {
-                    self.read_bytes(fblock * block_size as u64 + offset, buf)?;
+                    self.read_data_bytes(fblock * block_size as u64 + offset, buf)?;
                 } else {
                     buf.fill(0);
                 }
@@ -114,8 +127,8 @@ impl<Hal: SystemHal> InodeRef<Hal> {
                     return Ok(());
                 }
                 let buf = take_mut(buf, count as usize * block_size as usize);
-                ext4_blocks_get_direct(bdev, buf.as_mut_ptr() as _, start, count)
-                    .context("ext4_blocks_get_direct")
+                ext4_blocks_get_data(bdev, buf.as_mut_ptr() as _, start, count)
+                    .context("ext4_blocks_get_data")
             };
             for block in block_start..block_end {
                 let fblock = self.get_inode_fblock(block)?;
@@ -139,7 +152,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
             if !buf.is_empty() {
                 let fblock = self.get_inode_fblock(block_end)?;
                 if fblock != 0 {
-                    self.read_bytes(fblock * block_size as u64, buf)?;
+                    self.read_data_bytes(fblock * block_size as u64, buf)?;
                 } else {
                     buf.fill(0);
                 }
@@ -166,6 +179,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
                 return Ok(0);
             }
             let to_be_written = buf.len();
+            let cache_data = to_be_written <= (block_size as usize).saturating_mul(4);
 
             // TODO: symlink?
 
@@ -187,7 +201,7 @@ impl<Hal: SystemHal> InodeRef<Hal> {
             if offset > 0 {
                 let buf = take(&mut buf, block_size as usize - offset as usize);
                 let fblock = get_fblock(self, block_start)?;
-                self.write_bytes(fblock * block_size as u64 + offset, buf)?;
+                self.write_data_bytes(fblock * block_size as u64 + offset, buf, cache_data)?;
                 block_start += 1;
             }
 
@@ -199,8 +213,8 @@ impl<Hal: SystemHal> InodeRef<Hal> {
                     return Ok(());
                 }
                 let buf = take(buf, count as usize * block_size as usize);
-                ext4_blocks_set_direct(bdev, buf.as_ptr() as _, start, count)
-                    .context("ext4_blocks_set_direct")
+                ext4_blocks_set_data(bdev, buf.as_ptr() as _, start, count, cache_data)
+                    .context("ext4_blocks_set_data")
             };
             for block in block_start..block_end {
                 let fblock = get_fblock(self, block)?;
@@ -219,12 +233,28 @@ impl<Hal: SystemHal> InodeRef<Hal> {
                 if block_end >= block_count {
                     // Newly appended block: zero-fill the tail instead of
                     // reading an unused block from the device first.
-                    let mut block = alloc::vec![0u8; block_size as usize];
-                    block[..buf.len()].copy_from_slice(buf);
-                    ext4_blocks_set_direct(bdev, block.as_ptr() as _, fblock, 1)
-                        .context("ext4_blocks_set_direct")?;
+                    if cache_data {
+                        ext4_blocks_set_data_tail(
+                            bdev,
+                            buf.as_ptr() as _,
+                            buf.len() as u32,
+                            fblock,
+                        )
+                        .context("ext4_blocks_set_data_tail")?;
+                    } else {
+                        let mut block = alloc::vec![0u8; block_size as usize];
+                        block[..buf.len()].copy_from_slice(buf);
+                        ext4_blocks_set_data(
+                            bdev,
+                            block.as_ptr() as _,
+                            fblock,
+                            1,
+                            false,
+                        )
+                        .context("ext4_blocks_set_data")?;
+                    }
                 } else {
-                    self.write_bytes(fblock * block_size as u64, buf)?;
+                    self.write_data_bytes(fblock * block_size as u64, buf, cache_data)?;
                 }
             }
 
@@ -288,7 +318,11 @@ impl<Hal: SystemHal> InodeRef<Hal> {
             for block in old_blocks..new_blocks {
                 let (fblock, new_block) = self.append_inode_fblock()?;
                 assert_eq!(block, new_block);
-                self.write_bytes(fblock * block_size as u64, &EMPTY[..block_size as usize])?;
+                self.write_data_bytes(
+                    fblock * block_size as u64,
+                    &EMPTY[..block_size as usize],
+                    false,
+                )?;
             }
 
             // Newly allocated blocks are already zeroed. Only an existing
@@ -298,7 +332,11 @@ impl<Hal: SystemHal> InodeRef<Hal> {
                 let fblock = self.init_inode_fblock(old_blocks - 1)?;
                 assert!(fblock != 0, "fblock should not be zero");
                 let length = (len - cur_len).min(block_size as u64 - tail);
-                self.write_bytes(fblock * block_size as u64 + tail, &EMPTY[..length as usize])?;
+                self.write_data_bytes(
+                    fblock * block_size as u64 + tail,
+                    &EMPTY[..length as usize],
+                    true,
+                )?;
             }
 
             unsafe {

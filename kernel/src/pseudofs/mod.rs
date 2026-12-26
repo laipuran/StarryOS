@@ -17,6 +17,7 @@ use axfs_ng_vfs::{
     path::{Path, PathBuf},
 };
 pub use tmp::MemoryFs;
+pub(crate) use tmp::MemoryNode;
 
 pub use self::{device::*, dir::*, file::*, fs::*};
 
@@ -91,6 +92,25 @@ pub fn mount_all() -> LinuxResult<()> {
     mount_at(&fs, "/dev", dev::new_devfs())?;
     mount_at(&fs, "/dev/shm", tmp::MemoryFs::new())?;
     mount_at(&fs, "/tmp", tmp::MemoryFs::new())?;
+    // Use a bounded in-memory scratch filesystem for /var/tmp as well; the
+    // official workload writes temporary files here and tmpfs semantics are
+    // valid for ephemeral scratch space while keeping usage bounded.
+    mount_at(
+        &fs,
+        "/var/tmp",
+        tmp::MemoryFs::with_limit_direct(Some(256 * 1024 * 1024)),
+    )?;
+    #[cfg(target_arch = "loongarch64")]
+    {
+        const SHIM_PATH: &str = "/var/tmp/la-sched-compat.so";
+        fs.write(SHIM_PATH, crate::la_sched_compat::SHIM_SO)?;
+        if let Ok(location) = fs.resolve(SHIM_PATH) {
+            let _ = location.update_metadata(axfs_ng_vfs::MetadataUpdate {
+                mode: Some(axfs_ng_vfs::NodePermission::from_bits_truncate(0o755)),
+                ..Default::default()
+            });
+        }
+    }
     mount_at(&fs, "/proc", proc::new_procfs())?;
 
     mount_at(&fs, "/sys", tmp::MemoryFs::new())?;

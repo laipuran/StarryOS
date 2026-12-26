@@ -181,13 +181,14 @@ impl DirNode {
     }
 
     fn lookup_locked(&self, name: &str, children: &mut DirChildren) -> VfsResult<DirEntry> {
+        if !self.ops.is_cacheable() {
+            return self.ops.lookup(name);
+        }
         if let Some(entry) = children.get(name) {
             return Ok(entry.clone());
         }
         let node = self.ops.lookup(name)?;
-        if self.ops.is_cacheable() {
-            children.insert(name.to_owned(), node.clone());
-        }
+        children.insert(name.to_owned(), node.clone());
         Ok(node)
     }
 
@@ -231,25 +232,71 @@ impl DirNode {
         verify_entry_name(name)?;
 
         self.ops.link(name, node).inspect(|entry| {
-            self.cache.lock().insert(name.to_owned(), entry.clone());
+            if self.ops.is_cacheable() {
+                self.cache.lock().insert(name.to_owned(), entry.clone());
+            }
         })
+    }
+
+    /// Unlinks a directory entry by name after running a check on the
+    /// resolved cached entry while the directory cache stays locked.
+    pub(crate) fn unlink_with_check(
+        &self,
+        name: &str,
+        is_dir: bool,
+        check: impl FnOnce(&DirEntry) -> VfsResult<()>,
+    ) -> VfsResult<()> {
+        verify_entry_name(name)?;
+
+        let mut children = self.cache.lock();
+        let cacheable = self.ops.is_cacheable();
+        let cached = if cacheable {
+            children.remove(name)
+        } else {
+            None
+        };
+        let entry = match cached {
+            Some(entry) => entry,
+            None => self.ops.lookup(name)?,
+        };
+        let valid_type = match (entry.is_dir(), is_dir) {
+            (true, false) => Err(VfsError::IsADirectory),
+            (false, true) => Err(VfsError::NotADirectory),
+            _ => check(&entry),
+        };
+        if let Err(err) = valid_type {
+            if cacheable {
+                children.insert(name.to_owned(), entry);
+            }
+            return Err(err);
+        }
+
+        let topology = is_dir || entry.node_type() == NodeType::Symlink;
+        if topology {
+            crate::bump_namespace_generation();
+        }
+        match self.ops.unlink(name) {
+            Ok(()) => {
+                if let Ok(dir) = entry.as_dir() {
+                    dir.forget();
+                }
+                if topology {
+                    crate::bump_namespace_generation();
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if cacheable {
+                    children.insert(name.to_owned(), entry);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Unlinks a directory entry by name.
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        verify_entry_name(name)?;
-
-        let mut children = self.cache.lock();
-        let entry = self.lookup_locked(name, &mut children)?;
-        match (entry.is_dir(), is_dir) {
-            (true, false) => return Err(VfsError::IsADirectory),
-            (false, true) => return Err(VfsError::NotADirectory),
-            _ => {}
-        }
-
-        self.ops.unlink(name).inspect(|_| {
-            Self::forget_entry(&mut children, name);
-        })
+        self.unlink_with_check(name, is_dir, |_| Ok(()))
     }
 
     /// Returns whether the directory contains children.
@@ -274,7 +321,9 @@ impl DirNode {
         children: &mut DirChildren,
     ) -> VfsResult<DirEntry> {
         let entry = self.ops.create(name, node_type, permission)?;
-        children.insert(name.to_owned(), entry.clone());
+        if self.ops.is_cacheable() {
+            children.insert(name.to_owned(), entry.clone());
+        }
         Ok(entry)
     }
 
@@ -300,7 +349,9 @@ impl DirNode {
         let entry = self
             .ops
             .create_with_rdev(name, node_type, permission, rdev)?;
-        children.insert(name.to_owned(), entry.clone());
+        if self.ops.is_cacheable() {
+            children.insert(name.to_owned(), entry.clone());
+        }
         Ok(entry)
     }
 
@@ -359,7 +410,10 @@ impl DirNode {
         drop(src_children);
         drop(dst_children);
 
-        self.ops.rename(src_name, dst_dir, dst_name).inspect(|_| {
+        crate::bump_namespace_generation();
+        let result = self.ops.rename(src_name, dst_dir, dst_name);
+        crate::bump_namespace_generation();
+        result.inspect(|_| {
             let (mut src_children, mut dst_children) = self.lock_both_cache(dst_dir);
             Self::forget_entry(&mut src_children, src_name);
             Self::forget_entry(
@@ -388,11 +442,14 @@ impl DirNode {
         }
         let entry =
             self.create_locked(name, options.node_type, options.permission, &mut children)?;
-        if options.user.is_some() {
-            entry.update_metadata(MetadataUpdate {
-                owner: options.user,
-                ..Default::default()
-            })?;
+        if let Some((uid, gid)) = options.user {
+            let metadata = entry.metadata()?;
+            if metadata.uid != uid || metadata.gid != gid {
+                entry.update_metadata(MetadataUpdate {
+                    owner: options.user,
+                    ..Default::default()
+                })?;
+            }
         }
         Ok(entry)
     }

@@ -129,6 +129,163 @@ int ext4_fs_init(struct ext4_fs *fs, struct ext4_blockdev *bdev,
 	return r;
 }
 
+#define EXT4_FS_HOT_PINS (sizeof(((struct ext4_fs *)0)->hot_blocks) / \
+			  sizeof(((struct ext4_fs *)0)->hot_blocks[0]))
+
+static inline uint32_t ext4_fs_hot_slot(uint64_t lba)
+{
+	return (uint32_t)((lba * 0x9e3779b97f4a7c15ULL) >> 58);
+}
+
+int ext4_fs_hot_block_get(struct ext4_fs *fs, struct ext4_block *b, uint64_t lba)
+{
+	uint32_t slot = ext4_fs_hot_slot(lba);
+	struct ext4_block *hot = &fs->hot_blocks[slot];
+	if (hot->lb_id == lba && hot->buf &&
+	    ext4_bcache_test_flag(hot->buf, BC_UPTODATE)) {
+		b->lb_id = lba;
+		b->buf = hot->buf;
+		b->data = hot->data;
+		ext4_bcache_inc_ref(hot->buf);
+		return EOK;
+	}
+	if (hot->lb_id && hot->buf) {
+		ext4_block_set(fs->bdev, hot);
+		hot->lb_id = 0;
+		hot->buf = NULL;
+		hot->data = NULL;
+	}
+
+	int r = ext4_block_get(fs->bdev, b, lba);
+	if (r != EOK)
+		return r;
+	ext4_bcache_inc_ref(b->buf);
+	hot->lb_id = b->lb_id;
+	hot->buf = b->buf;
+	hot->data = b->data;
+	return EOK;
+}
+
+int ext4_fs_flush_hot_blocks(struct ext4_fs *fs)
+{
+	for (uint32_t i = 0; i < EXT4_FS_HOT_PINS; ++i) {
+		struct ext4_block *hot = &fs->hot_blocks[i];
+		if (hot->buf && ext4_bcache_test_flag(hot->buf, BC_DIRTY)) {
+			int r = ext4_block_flush_buf(fs->bdev, hot->buf);
+			if (r != EOK)
+				return r;
+		}
+	}
+	return EOK;
+}
+
+int ext4_fs_release_hot_blocks(struct ext4_fs *fs)
+{
+	int r = ext4_fs_flush_hot_blocks(fs);
+	for (uint32_t i = 0; i < EXT4_FS_HOT_PINS; ++i) {
+		struct ext4_block *hot = &fs->hot_blocks[i];
+		if (hot->lb_id && hot->buf) {
+			int sr = ext4_block_set(fs->bdev, hot);
+			if (r == EOK)
+				r = sr;
+			hot->lb_id = 0;
+			hot->buf = NULL;
+			hot->data = NULL;
+		}
+	}
+	return r;
+}
+
+int ext4_fs_free_inode_fast(struct ext4_inode_ref *inode_ref)
+{
+	struct ext4_fs *fs = inode_ref->fs;
+	struct ext4_sblock *sb = &fs->sb;
+	struct ext4_inode *inode = inode_ref->inode;
+	if (!ext4_inode_is_type(sb, inode, EXT4_INODE_MODE_FILE) ||
+	    !(ext4_sb_feature_incom(sb, EXT4_FINCOM_EXTENTS) &&
+	      ext4_inode_has_flag(inode, EXT4_INODE_FLAG_EXTENTS)))
+		return ENOTSUP;
+	if (!ext4_inode_can_truncate(sb, inode) ||
+	    ext4_inode_get_file_acl(inode, sb) != 0)
+		return ENOTSUP;
+
+	ext4_fsblk_t first;
+	uint32_t count;
+	if (ext4_extent_get_single_inline(inode_ref, &first, &count) != EOK)
+		return ENOTSUP;
+	if (!count || count > 8)
+		return ENOTSUP;
+
+	uint32_t blocks_per_group = ext4_get32(sb, blocks_per_group);
+	uint32_t inodes_per_group = ext4_get32(sb, inodes_per_group);
+	uint32_t bgid = (inode_ref->index - 1) / inodes_per_group;
+	uint32_t idx_in_bg = (inode_ref->index - 1) % inodes_per_group;
+	if (ext4_balloc_get_bgid_of_block(sb, first) != bgid ||
+	    ext4_balloc_get_bgid_of_block(sb, first + count - 1) != bgid)
+		return ENOTSUP;
+	uint32_t first_bg_block = ext4_balloc_get_block_of_bgid(sb, bgid);
+	uint32_t idx_first = first - first_bg_block;
+	if (idx_first + count > blocks_per_group || idx_in_bg >= inodes_per_group)
+		return ENOTSUP;
+
+	struct ext4_block_group_ref bg_ref;
+	int rc = ext4_fs_get_block_group_ref(fs, bgid, &bg_ref);
+	if (rc != EOK)
+		return rc;
+	struct ext4_bgroup *bg = bg_ref.block_group;
+	struct ext4_block bb, ib;
+	rc = ext4_fs_hot_block_get(fs, &bb, ext4_bg_get_block_bitmap(bg, sb));
+	if (rc != EOK) {
+		ext4_fs_put_block_group_ref(&bg_ref);
+		return rc;
+	}
+	rc = ext4_fs_hot_block_get(fs, &ib, ext4_bg_get_inode_bitmap(bg, sb));
+	if (rc != EOK) {
+		ext4_block_set(fs->bdev, &bb);
+		ext4_fs_put_block_group_ref(&bg_ref);
+		return rc;
+	}
+
+	ext4_bmap_bits_free(bb.data, idx_first, count);
+	ext4_bmap_bit_clr(ib.data, idx_in_bg);
+	ext4_balloc_set_bitmap_csum(sb, bg, bb.data, bb.buf, bgid);
+	ext4_ialloc_set_bitmap_csum(sb, bg, ib.data, ib.buf, bgid);
+	ext4_trans_set_block_dirty(bb.buf);
+	ext4_trans_set_block_dirty(ib.buf);
+	ext4_bcache_set_flag(bb.buf, BC_CSUM_VALID);
+	ext4_bcache_set_flag(ib.buf, BC_CSUM_VALID);
+	ext4_block_set(fs->bdev, &bb);
+	ext4_block_set(fs->bdev, &ib);
+
+	uint32_t block_size = ext4_sb_get_block_size(sb);
+	uint64_t sb_free_blocks = ext4_sb_get_free_blocks_cnt(sb) + count;
+	ext4_sb_set_free_blocks_cnt(sb, sb_free_blocks);
+	uint64_t ino_blocks = ext4_inode_get_blocks_count(sb, inode);
+	ino_blocks -= (uint64_t)count * (block_size / EXT4_INODE_BLOCK_SIZE);
+	ext4_inode_set_blocks_count(sb, inode, ino_blocks);
+	ext4_inode_set_size(inode, 0);
+	ext4_extent_clear_inline(inode_ref);
+	inode_ref->dirty = true;
+
+	ext4_bg_set_free_blocks_count(bg, sb,
+		ext4_bg_get_free_blocks_count(bg, sb) + count);
+	ext4_bg_set_free_inodes_count(bg, sb,
+		ext4_bg_get_free_inodes_count(bg, sb) + 1);
+	ext4_set32(sb, free_inodes_count, ext4_get32(sb, free_inodes_count) + 1);
+	bg_ref.dirty = true;
+	rc = ext4_fs_put_block_group_ref(&bg_ref);
+	if (rc != EOK)
+		return rc;
+
+	for (uint32_t i = 0; i < count; ++i) {
+		rc = ext4_trans_try_revoke_block(fs->bdev, first + i);
+		if (rc != EOK)
+			return rc;
+	}
+	ext4_bcache_invalidate_lba(fs->bdev->bc, first, count);
+	return EOK;
+}
+
 int ext4_fs_fini(struct ext4_fs *fs)
 {
 	ext4_assert(fs);
@@ -607,7 +764,7 @@ int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 
 	uint32_t offset = (bgid % dsc_cnt) * ext4_sb_get_desc_size(&fs->sb);
 
-	int rc = ext4_trans_block_get(fs->bdev, &ref->block, block_id);
+	int rc = ext4_fs_hot_block_get(fs, &ref->block, block_id);
 	if (rc != EOK)
 		return rc;
 
@@ -865,7 +1022,7 @@ __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 	ext4_fsblk_t block_id =
 	    inode_table_start + (byte_offset_in_group / block_size);
 
-	int rc = ext4_trans_block_get(fs->bdev, &ref->block, block_id);
+	int rc = ext4_fs_hot_block_get(fs, &ref->block, block_id);
 	if (rc != EOK) {
 		return rc;
 	}

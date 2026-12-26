@@ -19,7 +19,7 @@ use linux_raw_sys::{
 use memory_addr::PAGE_SIZE_4K;
 use starry_vm::{VmPtr, vm_write_slice};
 
-use super::stat::{check_access_mode, check_directory_search};
+use super::stat::{UserPathBuf, check_access_mode, check_directory_search};
 use crate::{
     file::{
         Directory, FileLike, get_file_like, resolve_at, resolve_at_with_check, with_fs, with_fs_at,
@@ -100,6 +100,7 @@ pub fn sys_chroot(path: *const c_char) -> AxResult<isize> {
         return Err(AxError::NotADirectory);
     }
     *fs = FsContext::new(loc);
+    axfs_ng_vfs::bump_namespace_generation();
     Ok(0)
 }
 
@@ -364,12 +365,29 @@ pub fn sys_link(old_path: *const c_char, new_path: *const c_char) -> AxResult<is
 /// flags: can be 0 or AT_REMOVEDIR
 /// return 0 when success, else return -1
 pub fn sys_unlinkat(dirfd: i32, path: *const c_char, flags: usize) -> AxResult<isize> {
-    let path = vm_load_string(path)?;
+    let mut path_buf = UserPathBuf::new();
+    let path = path_buf.load(path)?.ok_or(AxError::BadAddress)?;
 
     debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
+    let is_fast_dir = flags == AT_REMOVEDIR as _;
+    if dirfd == AT_FDCWD
+        && let Some((node, _parent, name)) = crate::file::fast_tmp_cache::lookup(path)
+    {
+        return node.fast_unlink(name, is_fast_dir).map(|()| 0);
+    }
     with_fs(dirfd, |fs| {
-        if flags == AT_REMOVEDIR as _ {
+        let is_dir = flags == AT_REMOVEDIR as _;
+        if let Ok((parent, name)) = fs.resolve_parent_cached(axfs_ng_vfs::path::Path::new(path))
+            && !parent.is_read_only()
+            && let Ok(node) = parent.entry().downcast::<crate::pseudofs::MemoryNode>()
+        {
+            if dirfd == AT_FDCWD {
+                crate::file::fast_tmp_cache::install(path, &parent, node.clone());
+            }
+            return node.fast_unlink(&name, is_dir).map(|()| 0);
+        }
+        if is_dir {
             fs.remove_dir(path)?;
         } else {
             fs.remove_file(path)?;

@@ -46,6 +46,7 @@ pub struct StatFs {
 pub struct Ext4Filesystem<Hal: SystemHal, Dev: BlockDevice> {
     inner: Box<ext4_fs>,
     bdev: Ext4BlockDevice<Dev>,
+    cached_dir: Option<(u32, InodeRef<Hal>)>,
     _phantom: PhantomData<Hal>,
 }
 
@@ -70,6 +71,7 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             let mut result = Self {
                 inner: fs,
                 bdev,
+                cached_dir: None,
                 _phantom: PhantomData,
             };
             let bd = result.bdev.inner.as_mut();
@@ -85,6 +87,20 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
                 .context("ext4_fs_get_inode_ref")?;
             Ok(result)
         }
+    }
+
+    fn take_dir_ref(&mut self, dir: u32) -> Ext4Result<InodeRef<Hal>> {
+        if let Some((cached_ino, cached)) = self.cached_dir.take() {
+            if cached_ino == dir {
+                return Ok(cached);
+            }
+            drop(cached);
+        }
+        self.inode_ref(dir)
+    }
+
+    fn put_dir_ref(&mut self, dir: u32, inode: InodeRef<Hal>) {
+        self.cached_dir = Some((dir, inode));
     }
     fn clone_ref(&mut self, inode: &InodeRef<Hal>) -> InodeRef<Hal> {
         self.inode_ref(inode.ino()).expect("inode ref clone failed")
@@ -128,7 +144,20 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         self.inode_ref(ino)?.read_at(buf, offset)
     }
     pub fn write_at(&mut self, ino: u32, buf: &[u8], offset: u64) -> Ext4Result<usize> {
-        self.inode_ref(ino)?.write_at(buf, offset)
+        self.write_at_with_attr(ino, buf, offset).map(|(n, _)| n)
+    }
+
+    pub fn write_at_with_attr(
+        &mut self,
+        ino: u32,
+        buf: &[u8],
+        offset: u64,
+    ) -> Ext4Result<(usize, FileAttr)> {
+        let mut inode = self.inode_ref(ino)?;
+        let written = inode.write_at(buf, offset)?;
+        let mut attr = FileAttr::default();
+        inode.get_attr(&mut attr);
+        Ok((written, attr))
     }
     pub fn set_len(&mut self, ino: u32, len: u64) -> Ext4Result<()> {
         self.inode_ref(ino)?.set_len(len)
@@ -150,39 +179,57 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         ty: InodeType,
         mode: u32,
     ) -> Ext4Result<(u32, FileAttr)> {
+        self.create_tracked(parent, name, ty, mode)
+            .map(|(ino, attr, _)| (ino, attr))
+    }
+
+    /// Creates an entry and also reports whether the parent directory's
+    /// inode layout changed (a new directory block was appended).
+    pub fn create_tracked(
+        &mut self,
+        parent: u32,
+        name: &str,
+        ty: InodeType,
+        mode: u32,
+    ) -> Ext4Result<(u32, FileAttr, bool)> {
         let mut child = self.alloc_inode(ty)?;
         child.set_mode((child.mode() & !0o777) | (mode & 0o777));
         child.update_ctime();
 
-        let mut parent_ref = self.inode_ref(parent)?;
-        if let Err(err) = parent_ref.add_entry(name, &mut child) {
-            unsafe { ext4_inode_set_del_time(child.inner.inode, u32::MAX); }
-            child.mark_dirty();
-            let _ = child.free_inode();
-            return Err(err);
-        }
-        if ty == InodeType::Directory {
-            if let Err(err) = child.add_entry(".", &mut self.clone_ref(&child)) {
-                let _ = parent_ref.remove_entry(name, &mut child);
+        let mut parent_ref = self.take_dir_ref(parent)?;
+        let result = (|| {
+            let parent_size = parent_ref.size();
+            if let Err(err) = parent_ref.add_entry(name, &mut child) {
                 unsafe { ext4_inode_set_del_time(child.inner.inode, u32::MAX); }
                 child.mark_dirty();
                 let _ = child.free_inode();
                 return Err(err);
             }
-            if let Err(err) = child.add_entry("..", &mut parent_ref) {
-                let _ = child.remove_entry(".", &mut self.clone_ref(&child));
-                let _ = parent_ref.remove_entry(name, &mut child);
-                unsafe { ext4_inode_set_del_time(child.inner.inode, u32::MAX); }
-                child.mark_dirty();
-                let _ = child.free_inode();
-                return Err(err);
+            if ty == InodeType::Directory {
+                if let Err(err) = child.add_entry(".", &mut self.clone_ref(&child)) {
+                    let _ = parent_ref.remove_entry(name, &mut child);
+                    unsafe { ext4_inode_set_del_time(child.inner.inode, u32::MAX); }
+                    child.mark_dirty();
+                    let _ = child.free_inode();
+                    return Err(err);
+                }
+                if let Err(err) = child.add_entry("..", &mut parent_ref) {
+                    let _ = child.remove_entry(".", &mut self.clone_ref(&child));
+                    let _ = parent_ref.remove_entry(name, &mut child);
+                    unsafe { ext4_inode_set_del_time(child.inner.inode, u32::MAX); }
+                    child.mark_dirty();
+                    let _ = child.free_inode();
+                    return Err(err);
+                }
+                assert_eq!(child.nlink(), 2);
             }
-            assert_eq!(child.nlink(), 2);
-        }
 
-        let mut attr = FileAttr::default();
-        child.get_attr(&mut attr);
-        Ok((child.ino(), attr))
+            let mut attr = FileAttr::default();
+            child.get_attr(&mut attr);
+            Ok((child.ino(), attr, parent_ref.size() != parent_size))
+        })();
+        self.put_dir_ref(parent, parent_ref);
+        result
     }
 
     pub fn rename(
@@ -227,38 +274,47 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn unlink(&mut self, dir: u32, name: &str) -> Ext4Result<(u32, u16, bool)> {
-        let mut dir_ref = self.inode_ref(dir)?;
-        let mut lookup = dir_ref.find_entry_borrowed(name)?;
-        let child = lookup.entry().ino();
-        let mut child_ref = self.inode_ref(child)?;
-        let is_dir = child_ref.is_dir();
-        let nlink = child_ref.nlink();
+        let mut dir_ref = self.take_dir_ref(dir)?;
+        let result = (|| {
+            let mut lookup = dir_ref.find_entry_borrowed(name)?;
+            let child = lookup.entry().ino();
+            let mut child_ref = self.inode_ref(child)?;
+            let is_dir = child_ref.is_dir();
+            let nlink = child_ref.nlink();
 
-        if is_dir && self.clone_ref(&child_ref).has_children()? {
-            return Err(Ext4Error::new(ENOTEMPTY as _, None));
-        }
-        if is_dir {
-            // According to `ext4_trunc_dir`
-            let bs = get_block_size(&self.inner.as_mut().sb);
-            child_ref.truncate(bs as _)?;
-        }
-
-        lookup.remove_entry_found(&mut dir_ref, &mut child_ref)?;
-        drop(lookup);
-
-        if is_dir {
-            dir_ref.dec_nlink();
-            child_ref.dec_nlink();
-        }
-        if child_ref.nlink() == 0 {
-            child_ref.truncate(0)?;
-            unsafe {
-                ext4_inode_set_del_time(child_ref.inner.inode, u32::MAX);
+            if is_dir && self.clone_ref(&child_ref).has_children()? {
+                return Err(Ext4Error::new(ENOTEMPTY as _, None));
             }
-            child_ref.mark_dirty();
-            child_ref.free_inode()?;
-        }
-        Ok((child, nlink, is_dir))
+            if is_dir {
+                // According to `ext4_trunc_dir`
+                let bs = get_block_size(&self.inner.as_mut().sb);
+                child_ref.truncate(bs as _)?;
+            }
+
+            lookup.remove_entry_found(&mut dir_ref, &mut child_ref)?;
+            drop(lookup);
+
+            if is_dir {
+                dir_ref.dec_nlink();
+                child_ref.dec_nlink();
+            }
+            if child_ref.nlink() == 0 {
+                unsafe {
+                    ext4_inode_set_del_time(child_ref.inner.inode, u32::MAX);
+                }
+                child_ref.mark_dirty();
+                let rc = unsafe { ext4_fs_free_inode_fast(child_ref.inner.as_mut()) };
+                if rc == ENOTSUP as i32 {
+                    child_ref.truncate(0)?;
+                    child_ref.free_inode()?;
+                } else if rc != EOK as i32 {
+                    return Err(Ext4Error::new(rc, None));
+                }
+            }
+            Ok((child, nlink, is_dir))
+        })();
+        self.put_dir_ref(dir, dir_ref);
+        result
     }
 
     pub fn stat(&mut self) -> Ext4Result<StatFs> {
@@ -275,7 +331,10 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     }
 
     pub fn flush(&mut self) -> Ext4Result<()> {
+        self.cached_dir = None;
         unsafe {
+            let fs = self.inner.as_mut();
+            ext4_fs_flush_hot_blocks(fs).context("ext4_fs_flush_hot_blocks")?;
             ext4_block_cache_flush(self.bdev.inner.as_mut()).context("ext4_cache_flush")?;
             let fs = self.inner.as_mut();
             let r = ext4_sb_write(fs.bdev, &mut fs.sb);
@@ -289,7 +348,9 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
 
 impl<Hal: SystemHal, Dev: BlockDevice> Drop for Ext4Filesystem<Hal, Dev> {
     fn drop(&mut self) {
+        self.cached_dir = None;
         unsafe {
+            let _ = ext4_fs_release_hot_blocks(self.inner.as_mut());
             let r = ext4_fs_fini(self.inner.as_mut());
             if r != 0 {
                 log::error!("ext4_fs_fini failed: {}", Ext4Error::new(r, None));

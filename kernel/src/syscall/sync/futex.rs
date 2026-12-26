@@ -87,10 +87,10 @@ pub fn sys_futex(
             Ok(0)
         }
         FUTEX_WAKE | FUTEX_WAKE_BITSET => {
-            let count = futex_table
-                .get(&key)
-                .map_or(0, |futex| futex.wake(value as usize, bitset));
-            axtask::yield_now();
+            let count = match futex_table.get(&key) {
+                Some(futex) => futex.wake(value as usize, bitset),
+                None => 0,
+            };
             Ok(count as _)
         }
         FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {

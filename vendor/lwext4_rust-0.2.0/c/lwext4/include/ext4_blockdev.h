@@ -242,6 +242,54 @@ int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
 int ext4_block_readbytes(struct ext4_blockdev *bdev, uint64_t off, void *buf,
 			 uint32_t len);
 
+/**@brief   Read data blocks, serving cached data when available.
+ * @param   bdev block device descriptor
+ * @param   buf output buffer
+ * @param   lba logical block address
+ * @param   cnt block count
+ * @return  standard error code*/
+int ext4_blocks_get_data(struct ext4_blockdev *bdev, void *buf, uint64_t lba,
+			 uint32_t cnt);
+
+/**@brief   Write data blocks, optionally keeping them dirty in the bcache.
+ * @param   bdev block device descriptor
+ * @param   buf input buffer
+ * @param   lba logical block address
+ * @param   cnt block count
+ * @param   cache whether to retain the written blocks in the bcache
+ * @return  standard error code*/
+int ext4_blocks_set_data(struct ext4_blockdev *bdev, const void *buf,
+			 uint64_t lba, uint32_t cnt, bool cache);
+
+/**@brief   Write a partial data block, zero-filling the unwritten tail and
+ *           keeping the block dirty in the bcache.
+ * @param   bdev block device descriptor
+ * @param   buf input buffer for the leading bytes
+ * @param   len number of valid bytes in buf (<= block size)
+ * @param   lba logical block address
+ * @return  standard error code*/
+int ext4_blocks_set_data_tail(struct ext4_blockdev *bdev, const void *buf,
+			      uint32_t len, uint64_t lba);
+
+/**@brief   Read a byte range, serving cached blocks when available.
+ * @param   bdev block device descriptor
+ * @param   off byte offset
+ * @param   buf output buffer
+ * @param   len byte length
+ * @return  standard error code*/
+int ext4_block_read_data_bytes(struct ext4_blockdev *bdev, uint64_t off,
+			       void *buf, uint32_t len);
+
+/**@brief   Write a byte range, merging with cached partial blocks.
+ * @param   bdev block device descriptor
+ * @param   off byte offset
+ * @param   buf input buffer
+ * @param   len byte length
+ * @param   cache whether full blocks may stay dirty in the bcache
+ * @return  standard error code*/
+int ext4_block_write_data_bytes(struct ext4_blockdev *bdev, uint64_t off,
+				const void *buf, uint32_t len, bool cache);
+
 /**@brief   Flush all dirty buffers to disk
  * @param   bdev block device descriptor
  * @return  standard error code*/

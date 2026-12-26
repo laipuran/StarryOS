@@ -213,6 +213,68 @@ impl Ext4Filesystem {
         self.dir_negative.lock().entries.remove(&parent);
     }
 
+    /// Installs a fresh inode cache state for a newly created inode while
+    /// retiring any prior state and negative lookup entries for it.
+    pub(crate) fn create_inode_cache_state(
+        &self,
+        parent: u32,
+        ino: u32,
+        metadata: Metadata,
+        cached_len: Option<u64>,
+    ) -> Arc<InodeCacheState> {
+        let old_key = {
+            {
+                let mut negative = self.dir_negative.lock();
+                negative.entries.remove(&parent);
+                if ino != parent {
+                    negative.entries.remove(&ino);
+                }
+            }
+            let mut table = self.inode_cache.lock();
+            let old_key = table.entries.remove(&ino).map(|slot| {
+                if let Some(state) = slot.state.upgrade() {
+                    state.invalidate();
+                    state.mark_retired_generation();
+                }
+                InodeCacheKey {
+                    fs: self.id,
+                    ino,
+                    generation: slot.generation,
+                }
+            });
+            let generation = table.next_generation;
+            table.next_generation += 1;
+            let length = Arc::new(FileLengthCache::new());
+            if let Some(len) = cached_len {
+                length.set_len(len);
+            }
+            let state = Arc::new(InodeCacheState {
+                key: InodeCacheKey {
+                    fs: self.id,
+                    ino,
+                    generation,
+                },
+                user_data: NodeUserData::new(TypeMap::new()),
+                version: AtomicU64::new(0),
+                length,
+                metadata: Mutex::new(Some(metadata)),
+            });
+            table.entries.insert(
+                ino,
+                InodeCacheSlot {
+                    generation,
+                    state: Arc::downgrade(&state),
+                },
+            );
+            (state, old_key)
+        };
+        let (state, old_key) = old_key;
+        if let Some(key) = old_key {
+            crate::highlevel::invalidate_reopen_cache_key(key);
+        }
+        state
+    }
+
     pub(crate) fn inode_cache_state(&self, ino: u32) -> Arc<InodeCacheState> {
         let mut table = self.inode_cache.lock();
         let generation = if let Some(slot) = table.entries.get(&ino) {
@@ -289,6 +351,44 @@ impl Ext4Filesystem {
                 fs: self.id,
                 ino,
                 generation: slot.generation,
+            })
+        };
+        if let Some(key) = key {
+            crate::highlevel::invalidate_reopen_cache_key(key);
+        }
+    }
+
+    /// Invalidates directory caches after unlinking `child` from `parent`.
+    pub(crate) fn finish_unlink(&self, parent: u32, child: u32, is_dir: bool, nlink: u16) {
+        let retire = is_dir || nlink <= 1;
+        {
+            let mut negative = self.dir_negative.lock();
+            negative.entries.remove(&parent);
+            if retire {
+                negative.entries.remove(&child);
+            }
+        }
+        if retire {
+            self.reset_inode_cache_locked_removed(child);
+        } else {
+            self.invalidate_inode_cache(child);
+            self.invalidate_metadata_for_inode(child);
+        }
+    }
+
+    fn reset_inode_cache_locked_removed(&self, ino: u32) {
+        let key = {
+            let mut table = self.inode_cache.lock();
+            table.entries.remove(&ino).map(|slot| {
+                if let Some(state) = slot.state.upgrade() {
+                    state.invalidate();
+                    state.mark_retired_generation();
+                }
+                InodeCacheKey {
+                    fs: self.id,
+                    ino,
+                    generation: slot.generation,
+                }
             })
         };
         if let Some(key) = key {

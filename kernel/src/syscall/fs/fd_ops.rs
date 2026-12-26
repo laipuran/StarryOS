@@ -6,7 +6,9 @@ use core::{
 
 use axerrno::{AxError, AxResult, LinuxError};
 use axfs::{FS_CONTEXT, FileBackend, FileFlags, OpenOptions, OpenResult};
-use axfs_ng_vfs::{DirEntry, FileNode, Location, NodePermission, NodeType, Reference};
+use axfs_ng_vfs::{
+    DirEntry, FileNode, Location, MetadataUpdate, NodePermission, NodeType, Reference,
+};
 use axtask::current;
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
@@ -86,10 +88,10 @@ fn check_open_permissions(
 }
 
 fn check_create_file_parent(parent: &Location, uid: u32, gid: u32) -> AxResult {
-    let metadata = parent.metadata()?;
     if uid == 0 {
         return Ok(());
     }
+    let metadata = parent.metadata()?;
 
     let required = if uid == metadata.uid {
         [NodePermission::OWNER_WRITE, NodePermission::OWNER_EXEC]
@@ -108,7 +110,11 @@ fn add_to_fd(result: OpenResult, flags: u32, truncate: bool) -> AxResult<i32> {
     let f: Arc<dyn FileLike> = match result {
         OpenResult::File(mut file) => {
             // /dev/xx handling
-            if let Ok(device) = file.location().entry().downcast::<Device>() {
+            if matches!(
+                file.location().node_type(),
+                NodeType::CharacterDevice | NodeType::BlockDevice
+            ) && let Ok(device) = file.location().entry().downcast::<Device>()
+            {
                 let inner = device.inner().as_any();
                 if let Some(ptmx) = inner.downcast_ref::<tty::Ptmx>() {
                     // Opening /dev/ptmx creates a new pseudo-terminal
@@ -232,8 +238,91 @@ pub fn sys_openat(
             }
             return options.open_loc(loc);
         }
-        let existing = if flags as u32 & O_CREAT != 0 {
-            match fs.resolve(path) {
+        // Root bypasses file permission checks, and opening a new or existing
+        // entry with O_CREAT can be done directly through the parent dentry
+        // cache or create operation instead of resolving the final name first.
+        let fast_create_flags = flags as u32
+            & (O_CREAT | O_PATH | O_NOFOLLOW | O_TMPFILE | O_ACCMODE)
+            == O_CREAT | O_WRONLY;
+        let fast_create_flags_rw = flags as u32
+            & (O_CREAT | O_PATH | O_NOFOLLOW | O_TMPFILE | O_ACCMODE)
+            == O_CREAT | O_RDWR;
+        if uid == 0 && (fast_create_flags || fast_create_flags_rw) {
+            let (parent, name) = fs.resolve_parent_cached(axfs_ng_vfs::path::Path::new(path))?;
+            if name != "." && name != ".." {
+                let metadata = parent.metadata()?;
+                let gid = if metadata.mode.contains(NodePermission::SET_GID) {
+                    metadata.gid
+                } else {
+                    gid
+                };
+                let permission = NodePermission::from_bits_truncate(mode as _);
+                let create_new = flags as u32 & O_EXCL != 0;
+                let (mut loc, created) =
+                    match parent.create(&name, NodeType::RegularFile, permission) {
+                        Ok(loc) => {
+                            if gid != 0 {
+                                loc.update_metadata(MetadataUpdate {
+                                    owner: Some((uid, gid)),
+                                    ..Default::default()
+                                })?;
+                            }
+                            (loc, true)
+                        }
+                        Err(error) => {
+                            let existing = parent
+                                .lookup_cached_no_follow(&name)
+                                .map_or_else(|| parent.lookup_no_follow(&name), Ok);
+                            match existing {
+                                Ok(entry) => {
+                                    if create_new {
+                                        return Err(AxError::AlreadyExists);
+                                    }
+                                    (entry, false)
+                                }
+                                Err(_) => return Err(error),
+                            }
+                        }
+                    };
+                if loc.node_type() == NodeType::Symlink {
+                    loc = fs
+                        .with_current_dir(parent.clone())?
+                        .try_resolve_symlink(loc, &mut 0)?;
+                }
+                let access_mode = flags as u32 & O_ACCMODE;
+                if loc.is_read_only()
+                    && (access_mode != O_RDONLY || flags as u32 & O_TRUNC != 0)
+                    && !matches!(
+                        loc.node_type(),
+                        NodeType::Fifo
+                            | NodeType::CharacterDevice
+                            | NodeType::BlockDevice
+                            | NodeType::Socket
+                    )
+                {
+                    return Err(AxError::ReadOnlyFilesystem);
+                }
+                let mut options = flags_to_options(flags, mode, (uid, gid));
+                if flags as u32 & O_TRUNC != 0
+                    && loc.node_type() == NodeType::RegularFile
+                    && loc.len().unwrap_or(1) != 0
+                {
+                    // Truncate after acquiring the open file description lease,
+                    // as in the regular slow path.
+                    options.truncate(false);
+                    truncate = true;
+                }
+                let _ = created;
+                return options.open_loc(loc);
+            }
+        }
+        let parent_and_name = if flags as u32 & O_CREAT != 0 {
+            Some(fs.resolve_parent(axfs_ng_vfs::path::Path::new(path))?)
+        } else {
+            None
+        };
+        let existing = if let Some((parent, name)) = &parent_and_name {
+            match fs.resolve_child(parent, name) {
                 Ok(existing) => Some(existing),
                 Err(AxError::NotFound) => None,
                 Err(error) => return Err(error),
@@ -241,11 +330,10 @@ pub fn sys_openat(
         } else {
             None
         };
-        let gid = if flags as u32 & O_CREAT != 0 {
-            let (parent, _) = fs.resolve_parent(axfs_ng_vfs::path::Path::new(path))?;
+        let gid = if let Some((parent, _)) = &parent_and_name {
             let metadata = parent.metadata()?;
             if existing.is_none() {
-                check_create_file_parent(&parent, uid, gid)?;
+                check_create_file_parent(parent, uid, gid)?;
             }
             if metadata.mode.contains(NodePermission::SET_GID) {
                 metadata.gid
@@ -269,7 +357,10 @@ pub fn sys_openat(
             return Err(AxError::FilesystemLoop);
         }
         if flags as u32 & O_PATH == 0
-            && let Some(loc) = existing.or_else(|| fs.resolve(path).ok())
+            && let Some(loc) = existing.or_else(|| match &parent_and_name {
+                Some((parent, name)) => fs.resolve_child(parent, name).ok(),
+                None => fs.resolve(path).ok(),
+            })
         {
             let access_mode = flags as u32 & O_ACCMODE;
             if loc.is_read_only()
@@ -298,6 +389,10 @@ pub fn sys_openat(
                 options.truncate(false);
             }
         }
+        let open_with = |opts: &OpenOptions| match &parent_and_name {
+            Some((parent, name)) => opts.open_in(fs, parent, name),
+            None => opts.open(fs, path),
+        };
         if flags as u32 & O_CREAT != 0
             && flags as u32 & O_ACCMODE == O_RDONLY
             && effective_flags as u32 & O_CREAT != 0
@@ -305,13 +400,16 @@ pub fn sys_openat(
             // axfs-ng disallows read-only creation. Create with write access,
             // then reopen read-only so the returned descriptor has Linux
             // O_RDONLY semantics.
-            flags_to_options(effective_flags | O_WRONLY as c_int, mode, (uid, gid))
-                .open(fs, path)?;
+            open_with(&flags_to_options(
+                effective_flags | O_WRONLY as c_int,
+                mode,
+                (uid, gid),
+            ))?;
             let read_flags =
                 effective_flags & !(O_CREAT as c_int | O_EXCL as c_int | O_TRUNC as c_int);
-            flags_to_options(read_flags, mode, (uid, gid)).open(fs, path)
+            open_with(&flags_to_options(read_flags, mode, (uid, gid)))
         } else {
-            options.open(fs, path)
+            open_with(&options)
         }
     })
     .and_then(|it| add_to_fd(it, flags as _, truncate))

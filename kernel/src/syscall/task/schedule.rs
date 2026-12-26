@@ -11,7 +11,7 @@ use linux_raw_sys::general::{
 use starry_vm::{VmMutPtr, VmPtr, vm_load, vm_write_slice};
 
 use crate::{
-    task::{get_process_data, get_process_group},
+    task::{AsThread, get_process_data, get_process_group},
     time::TimeValueLike,
 };
 
@@ -126,11 +126,39 @@ pub fn sys_sched_getscheduler(_pid: i32) -> AxResult<isize> {
     Ok(SCHED_RR as _)
 }
 
-pub fn sys_sched_setscheduler(_pid: i32, _policy: i32, _param: *const ()) -> AxResult<isize> {
+pub fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const ()) -> AxResult<isize> {
+    if pid < 0 {
+        return Err(AxError::InvalidInput);
+    }
+    if policy == 1 || policy == 2 {
+        // SCHED_FIFO / SCHED_RR: encode real-time priority into the scheduler's
+        // extended priority range (-101..=-199 -> RT priority 1..99).
+        if param.is_null() {
+            return Err(AxError::InvalidInput);
+        }
+        let priority = (param as *const SchedParam).vm_read()?.sched_priority;
+        if !(1..=99).contains(&priority) {
+            return Err(AxError::InvalidInput);
+        }
+        if pid != 0 && pid != current().as_thread().tid() as i32 {
+            let _ = get_process_data(pid as _)?;
+        }
+        if !axtask::set_priority(-(priority as isize) - 100) {
+            return Err(AxError::InvalidInput);
+        }
+    } else if policy == 0 {
+        if pid != 0 {
+            let _ = get_process_data(pid as _)?;
+        }
+        let _ = axtask::set_priority(0);
+    } else {
+        return Err(AxError::InvalidInput);
+    }
     Ok(0)
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, bytemuck::AnyBitPattern)]
 struct SchedParam {
     sched_priority: i32,
 }

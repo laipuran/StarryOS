@@ -163,7 +163,7 @@ fn with_current<R>(f: impl FnOnce(&mut TimerRuntime) -> R) -> R {
 pub(crate) fn poll_idle_timers() -> bool {
     // Avoid a QEMU vCPU halt/wake near a queued deadline; idle normally
     // when the next timer is farther away or there are none.
-    const POLL_WINDOW: Duration = Duration::from_millis(2);
+    const POLL_WINDOW: Duration = Duration::from_millis(50);
     let _g = kernel_guard::NoPreemptIrqSave::new();
     // SAFETY: the guard prevents IRQs and migration during the queue access.
     let runtime = unsafe { TIMER_RUNTIME.current_ref_mut_raw() };
