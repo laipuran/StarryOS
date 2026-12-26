@@ -98,6 +98,62 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         )
     }
 
+    fn leaf_table(&self, vaddr: usize) -> PagingResult<&[PTE]> {
+        let p3 = if M::LEVELS == 3 {
+            self.table_of(self.root_paddr())
+        } else if M::LEVELS == 4 {
+            let p4 = self.table_of(self.root_paddr());
+            let p4e = &p4[p4_index(vaddr)];
+            self.next_table(p4e)?
+        } else {
+            unreachable!()
+        };
+        let p3e = &p3[p3_index(vaddr)];
+        if p3e.is_huge() {
+            return Err(PagingError::MappedToHugePage);
+        }
+        let p2 = self.next_table(p3e)?;
+        let p2e = &p2[p2_index(vaddr)];
+        if p2e.is_huge() {
+            return Err(PagingError::MappedToHugePage);
+        }
+        self.next_table(p2e)
+    }
+
+    fn leaf_table_ptr(&self, vaddr: usize) -> PagingResult<*mut PTE> {
+        Ok(self.leaf_table(vaddr)?.as_ptr() as *mut PTE)
+    }
+
+    /// Walk a contiguous 4 KiB-aligned virtual range using one leaf-table
+    /// lookup per 2 MiB chunk instead of one full table walk per page.
+    pub fn query_range_4k<F>(
+        &self,
+        start: M::VirtAddr,
+        pages: usize,
+        mut f: F,
+    ) -> PagingResult<()>
+    where
+        F: FnMut(usize, PhysAddr, MappingFlags),
+    {
+        let mut va: usize = start.into();
+        let mut done = 0usize;
+        while done < pages {
+            let p1 = self.leaf_table(va)?;
+            let idx = p1_index(va);
+            let take = (ENTRY_COUNT - idx).min(pages - done);
+            for i in 0..take {
+                let entry = &p1[idx + i];
+                if !entry.is_present() {
+                    return Err(PagingError::NotMapped);
+                }
+                f(done + i, entry.paddr(), entry.flags());
+            }
+            done += take;
+            va += take * PAGE_SIZE_4K;
+        }
+        Ok(())
+    }
+
     /// Returns the first non-unused leaf mapping intersecting `[start, end)`.
     ///
     /// Empty page-table subtrees are skipped. If `start` lies inside a leaf
@@ -497,6 +553,74 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         entry.set_flags(flags, size.is_huge());
         self.push(vaddr);
         Ok(size)
+    }
+
+    /// Remove WRITE from every present 4 KiB leaf entry in the range and
+    /// record TLB flushes only for entries that changed.
+    pub fn clear_write_range_4k(
+        &mut self,
+        start: M::VirtAddr,
+        pages: usize,
+    ) -> PagingResult<()> {
+        let mut va: usize = start.into();
+        let mut done = 0usize;
+        while done < pages {
+            let p1 = self.inner.leaf_table_ptr(va)?;
+            let idx = p1_index(va);
+            let take = (ENTRY_COUNT - idx).min(pages - done);
+            for i in 0..take {
+                let entry = unsafe { &mut *p1.add(idx + i) };
+                if !entry.is_present() {
+                    return Err(PagingError::NotMapped);
+                }
+                let flags = entry.flags();
+                if flags.contains(MappingFlags::WRITE) {
+                    entry.set_flags(flags - MappingFlags::WRITE, false);
+                    let vaddr = va + i * PAGE_SIZE_4K;
+                    self.push(vaddr.into());
+                }
+            }
+            done += take;
+            va += take * PAGE_SIZE_4K;
+        }
+        Ok(())
+    }
+
+    /// Visit every present 4 KiB leaf entry in the range. The callback returns
+    /// `Some((new_paddr, new_flags))` to update a PTE and record a TLB flush.
+    pub fn remap_range_4k<F>(
+        &mut self,
+        start: M::VirtAddr,
+        pages: usize,
+        mut f: F,
+    ) -> PagingResult<()>
+    where
+        F: FnMut(usize, PhysAddr, MappingFlags) -> Option<(PhysAddr, MappingFlags)>,
+    {
+        let mut va: usize = start.into();
+        let mut done = 0usize;
+        while done < pages {
+            let p1 = self.inner.leaf_table_ptr(va)?;
+            let idx = p1_index(va);
+            let take = (ENTRY_COUNT - idx).min(pages - done);
+            for i in 0..take {
+                let entry = unsafe { &mut *p1.add(idx + i) };
+                if !entry.is_present() {
+                    return Err(PagingError::NotMapped);
+                }
+                let old_pa = entry.paddr();
+                let old_flags = entry.flags();
+                if let Some((new_pa, new_flags)) = f(done + i, old_pa, old_flags) {
+                    entry.set_paddr(new_pa);
+                    entry.set_flags(new_flags, false);
+                    let vaddr = va + i * PAGE_SIZE_4K;
+                    self.push(vaddr.into());
+                }
+            }
+            done += take;
+            va += take * PAGE_SIZE_4K;
+        }
+        Ok(())
     }
 
     /// Unmaps the mapping starting at `vaddr`.

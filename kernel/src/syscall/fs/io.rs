@@ -199,7 +199,14 @@ pub fn sys_read(thr: &Thread, fd: i32, buf: *mut u8, len: usize) -> AxResult<isi
         |obj| {
             let n = match obj {
                 FdObjectRef::File(file) => file.read_vm(VmBytesMut::new(buf, len))?,
-                FdObjectRef::Other(file) => file.read(&mut VmBytesMut::new(buf, len))?,
+                FdObjectRef::Other(file) => {
+                    if let Some(socket) = file.downcast_ref::<crate::file::Socket>()
+                        && let Some(result) = socket.try_read_user_zc(buf, len)
+                    {
+                        return result.map(|n| n as _);
+                    }
+                    file.read(&mut VmBytesMut::new(buf, len))?
+                }
             };
             Ok(n as _)
         },
@@ -220,9 +227,15 @@ pub fn sys_readv(thr: &Thread, fd: i32, iov: *const IoVec, iovcnt: usize) -> AxR
             let dst = VmBytesMut::new(one.iov_base, one.iov_len as usize);
             return with_fd_object(thr, fd, |obj| match obj {
                 FdObjectRef::File(file) => file.read_vm(dst).map(|n| n as _),
-                FdObjectRef::Other(file) => file
-                    .read(&mut VmBytesMut::new(dst.ptr, dst.len))
-                    .map(|n| n as _),
+                FdObjectRef::Other(file) => {
+                    if let Some(socket) = file.downcast_ref::<crate::file::Socket>()
+                        && let Some(result) = socket.try_read_user_zc(dst.ptr, dst.len)
+                    {
+                        return result.map(|n| n as _);
+                    }
+                    file.read(&mut VmBytesMut::new(dst.ptr, dst.len))
+                        .map(|n| n as _)
+                }
             });
         }
     }
@@ -247,7 +260,14 @@ pub fn sys_write(thr: &Thread, fd: i32, buf: *mut u8, len: usize) -> AxResult<is
         |obj| {
             let n = match obj {
                 FdObjectRef::File(file) => file.write_vm(VmBytes::new(buf, len))?,
-                FdObjectRef::Other(file) => file.write(&mut VmBytes::new(buf, len))?,
+                FdObjectRef::Other(file) => {
+                    if let Some(socket) = file.downcast_ref::<crate::file::Socket>()
+                        && let Some(result) = socket.try_write_user_zc(buf, len)
+                    {
+                        return result.map(|n| n as _);
+                    }
+                    file.write(&mut VmBytes::new(buf, len))?
+                }
             };
             Ok(n as _)
         },
@@ -268,9 +288,15 @@ pub fn sys_writev(thr: &Thread, fd: i32, iov: *const IoVec, iovcnt: usize) -> Ax
             let src = VmBytes::new(one.iov_base, one.iov_len as usize);
             return with_fd_object(thr, fd, |obj| match obj {
                 FdObjectRef::File(file) => file.write_vm(src).map(|n| n as _),
-                FdObjectRef::Other(file) => file
-                    .write(&mut VmBytes::new(src.ptr, src.len))
-                    .map(|n| n as _),
+                FdObjectRef::Other(file) => {
+                    if let Some(socket) = file.downcast_ref::<crate::file::Socket>()
+                        && let Some(result) = socket.try_write_user_zc(src.ptr, src.len)
+                    {
+                        return result.map(|n| n as _);
+                    }
+                    file.write(&mut VmBytes::new(src.ptr, src.len))
+                        .map(|n| n as _)
+                }
             });
         }
     }

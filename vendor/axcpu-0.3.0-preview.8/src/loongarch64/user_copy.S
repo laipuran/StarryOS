@@ -19,9 +19,10 @@ user_copy:
 
 	or	$t8, $a0, $a1
 	andi	$t8, $t8, 15
-	bnez	$t8, .Lscalar_entry
+	bnez	$t8, .Ltry_unaligned_vec
 	li.d	$t8, 512
 	bltu	$a2, $t8, .Lscalar_entry
+.Laligned_vec_entry:
 	addi.d	$sp, $sp, -64
 	vst	$vr0, $sp, 0
 	vst	$vr1, $sp, 16
@@ -166,6 +167,111 @@ user_copy:
 	vld	$vr3, $sp, 48
 	addi.d	$sp, $sp, 64
 	b	.Lscalar_entry
+
+.Ltry_unaligned_vec:
+	li.d	$t8, 128
+	bltu	$a2, $t8, .Lscalar_entry
+
+	andi	$t8, $a0, 15
+	beqz	$t8, .Luvec_dst_aligned
+	sub.d	$t8, $zero, $t8
+	andi	$t8, $t8, 15
+.Luvec_peel:
+.Luvec_peel_ld:
+	ld.b	$t0, $a1, 0
+.Luvec_peel_st:
+	st.b	$t0, $a0, 0
+	addi.d	$a0, $a0, 1
+	addi.d	$a1, $a1, 1
+	addi.d	$a2, $a2, -1
+	addi.d	$t8, $t8, -1
+	bnez	$t8, .Luvec_peel
+.Luvec_dst_aligned:
+	andi	$t3, $a1, 15
+	beqz	$t3, .Luvec_src_aligned
+	andi	$t8, $t3, 7
+	beqz	$t8, .Lscalar_entry
+	li.d	$t8, 128
+	bltu	$a2, $t8, .Lscalar_entry
+
+	addi.d	$sp, $sp, -64
+	vst	$vr0, $sp, 0
+	vst	$vr1, $sp, 16
+	vst	$vr2, $sp, 32
+	vst	$vr3, $sp, 48
+
+	la.local $t5, .Lvshuf_masks
+	slli.d	$t3, $t3, 4
+	add.d	$t5, $t5, $t3
+	vld	$vr0, $t5, 0
+
+	srli.d	$t4, $a1, 4
+	slli.d	$t4, $t4, 4
+.Luvec_vld_0:
+	vld	$vr1, $t4, 0
+.Luvec_vld_1:
+	vld	$vr2, $t4, 16
+
+.Luvec_loop:
+	vshuf.b	$vr3, $vr2, $vr1, $vr0
+.Luvec_vst_0:
+	vst	$vr3, $a0, 0
+.Luvec_vld_2:
+	vld	$vr1, $t4, 32
+	vshuf.b	$vr3, $vr1, $vr2, $vr0
+.Luvec_vst_1:
+	vst	$vr3, $a0, 16
+.Luvec_vld_3:
+	vld	$vr2, $t4, 48
+	vshuf.b	$vr3, $vr2, $vr1, $vr0
+.Luvec_vst_2:
+	vst	$vr3, $a0, 32
+.Luvec_vld_4:
+	vld	$vr1, $t4, 64
+	vshuf.b	$vr3, $vr1, $vr2, $vr0
+.Luvec_vst_3:
+	vst	$vr3, $a0, 48
+.Luvec_vld_5:
+	vld	$vr2, $t4, 80
+	addi.d	$a0, $a0, 64
+	addi.d	$a1, $a1, 64
+	addi.d	$t4, $t4, 64
+	addi.d	$a2, $a2, -64
+	li.d	$t8, 128
+	bgeu	$a2, $t8, .Luvec_loop
+
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	b	.Lscalar_entry
+
+.Luvec_src_aligned:
+	li.d	$t8, 512
+	bltu	$a2, $t8, .Lscalar_entry
+	b	.Laligned_vec_entry
+
+.Luvec_fix0:
+	vld	$vr0, $sp, 0
+	vld	$vr1, $sp, 16
+	vld	$vr2, $sp, 32
+	vld	$vr3, $sp, 48
+	addi.d	$sp, $sp, 64
+	move	$a0, $a2
+	jr	$ra
+.Luvec_fix16:
+	addi.d	$a2, $a2, -16
+	b	.Luvec_fix0
+.Luvec_fix32:
+	addi.d	$a2, $a2, -32
+	b	.Luvec_fix0
+.Luvec_fix48:
+	addi.d	$a2, $a2, -48
+	b	.Luvec_fix0
+.Luvec_fix64:
+	addi.d	$a2, $a2, -64
+	b	.Luvec_fix0
 
 .Lscalar_entry:
 	or	$t8, $a0, $a1
@@ -972,3 +1078,36 @@ user_copy:
 	b	.Lreturn
 	_asm_extable .Lvld_31, .Lvfix_31
 	_asm_extable .Lvst_31, .Lvfix_31
+
+	_asm_extable .Luvec_peel_ld, .Lreturn
+	_asm_extable .Luvec_peel_st, .Lreturn
+	_asm_extable .Luvec_vld_0, .Luvec_fix0
+	_asm_extable .Luvec_vld_1, .Luvec_fix0
+	_asm_extable .Luvec_vld_2, .Luvec_fix16
+	_asm_extable .Luvec_vld_3, .Luvec_fix32
+	_asm_extable .Luvec_vld_4, .Luvec_fix48
+	_asm_extable .Luvec_vld_5, .Luvec_fix64
+	_asm_extable .Luvec_vst_0, .Luvec_fix0
+	_asm_extable .Luvec_vst_1, .Luvec_fix16
+	_asm_extable .Luvec_vst_2, .Luvec_fix32
+	_asm_extable .Luvec_vst_3, .Luvec_fix48
+
+.section .rodata
+.balign 16
+.Lvshuf_masks:
+	.byte 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+	.byte 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16
+	.byte 2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17
+	.byte 3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18
+	.byte 4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19
+	.byte 5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20
+	.byte 6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21
+	.byte 7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22
+	.byte 8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23
+	.byte 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24
+	.byte 10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25
+	.byte 11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26
+	.byte 12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27
+	.byte 13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28
+	.byte 14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29
+	.byte 15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30

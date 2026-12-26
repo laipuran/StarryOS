@@ -470,6 +470,7 @@ pub struct Socket<'a> {
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
+    rx_align_done: bool,
     tx_buffer: SocketBuffer<'a>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
@@ -577,6 +578,7 @@ impl<'a> Socket<'a> {
             tx_buffer,
             rx_buffer,
             rx_fin_received: false,
+            rx_align_done: false,
             timeout: None,
             keep_alive: None,
             hop_limit: None,
@@ -932,6 +934,7 @@ impl<'a> Socket<'a> {
         self.tx_buffer.clear();
         self.rx_buffer.clear();
         self.rx_fin_received = false;
+        self.rx_align_done = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
         self.local_seq_no = TcpSeqNumber::default();
@@ -1343,6 +1346,12 @@ impl<'a> Socket<'a> {
         F: FnOnce(&'b mut SocketBuffer<'a>) -> (usize, R),
     {
         self.recv_error_check()?;
+
+        if self.rx_buffer.len() == 0 {
+            self.rx_align_done = false;
+        } else if !self.rx_align_done && self.rx_buffer.align_read(16) {
+            self.rx_align_done = true;
+        }
 
         let _old_length = self.rx_buffer.len();
         let (size, result) = f(&mut self.rx_buffer);
@@ -2273,9 +2282,9 @@ impl<'a> Socket<'a> {
         let remote_addr = self.tuple.unwrap().remote.addr;
         let mut local_mss = cx.ip_mtu_for(&remote_addr) - ip_header_len - TCP_HEADER_LEN;
         if remote_addr.is_loopback() {
-            // Keep payload sizes 8-byte aligned so loopback copies stay on
-            // the aligned word-copy fast path.
-            local_mss &= !7;
+            // Keep payload sizes 16-byte aligned so loopback copies stay on
+            // the aligned vector-copy fast path.
+            local_mss &= !15;
         }
 
         // The effective max segment size, taking into account our and remote's limits.
@@ -2574,9 +2583,10 @@ impl<'a> Socket<'a> {
                 let mut mtu_mss =
                     cx.ip_mtu_for(&tuple.remote.addr) - ip_repr.header_len() - TCP_HEADER_LEN;
                 if tuple.remote.addr.is_loopback() {
-                    mtu_mss &= !7;
+                    mtu_mss &= !15;
                 }
                 let size = win_limit.min(self.remote_mss).min(mtu_mss);
+                let size = if size >= 16 { size & !15 } else { size };
 
                 let offset = self.remote_last_seq - self.local_seq_no;
                 repr.payload = self.tx_buffer.get_allocated(offset, size);
@@ -2641,7 +2651,7 @@ impl<'a> Socket<'a> {
             let mut max_segment_size =
                 cx.ip_mtu_for(&ip_repr.dst_addr()) - ip_repr.header_len() - TCP_HEADER_LEN;
             if ip_repr.dst_addr().is_loopback() {
-                max_segment_size &= !7;
+                max_segment_size &= !15;
             }
             repr.max_seg_size = Some(max_segment_size as u16);
         }

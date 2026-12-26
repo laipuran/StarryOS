@@ -197,15 +197,54 @@ user_copy:
     /* Load the first word to combine with second word */
     fixup   LDR a5, a1, 0
 
-3:
-    /* Main shifting copy
-     *
-     * a0 - start of aligned dst
-     * a1 - start of aligned src
-     * t1 - end of aligned dst
-     */
-
-    /* At least one iteration will be executed */
+    /* Unrolled 64-byte shifting copy. Entry guarantees at least 64 bytes. */
+.Lshift_block:
+    fixup_err LDR a6, a1, 1, .Lerr_copy_user
+    srl a4, a5, t3
+    sll a2, a6, t4
+    or a4, a4, a2
+    fixup_err STR a4, a0, 0, .Lerr_copy_user
+    fixup_err LDR a5, a1, 2, .Lerr_shift_8
+    srl a4, a6, t3
+    sll a2, a5, t4
+    or a4, a4, a2
+    fixup_err STR a4, a0, 1, .Lerr_shift_8
+    fixup_err LDR a6, a1, 3, .Lerr_shift_16
+    srl a4, a5, t3
+    sll a2, a6, t4
+    or a4, a4, a2
+    fixup_err STR a4, a0, 2, .Lerr_shift_16
+    fixup_err LDR a5, a1, 4, .Lerr_shift_24
+    srl a4, a6, t3
+    sll a2, a5, t4
+    or a4, a4, a2
+    fixup_err STR a4, a0, 3, .Lerr_shift_24
+    fixup_err LDR a6, a1, 5, .Lerr_shift_32
+    srl a4, a5, t3
+    sll a2, a6, t4
+    or a4, a4, a2
+    fixup_err STR a4, a0, 4, .Lerr_shift_32
+    fixup_err LDR a5, a1, 6, .Lerr_shift_40
+    srl a4, a6, t3
+    sll a2, a5, t4
+    or a4, a4, a2
+    fixup_err STR a4, a0, 5, .Lerr_shift_40
+    fixup_err LDR a6, a1, 7, .Lerr_shift_48
+    srl a4, a5, t3
+    sll a2, a6, t4
+    or a4, a4, a2
+    fixup_err STR a4, a0, 6, .Lerr_shift_48
+    fixup_err LDR a5, a1, 8, .Lerr_shift_56
+    srl a4, a6, t3
+    sll a2, a5, t4
+    or a4, a4, a2
+    fixup_err STR a4, a0, 7, .Lerr_shift_56
+    addi    a0, a0, 8*XLENB
+    addi    a1, a1, 8*XLENB
+    addi    a7, a0, 8*XLENB
+    bleu    a7, t1, .Lshift_block
+    bgeu    a0, t1, .Lshift_done
+.Lshift_word_loop:
     srl a4, a5, t3
     fixup   LDR a5, a1, 1
     addi    a1, a1, XLENB
@@ -213,7 +252,8 @@ user_copy:
     or  a2, a2, a4
     fixup   STR a2, a0, 0
     addi    a0, a0, XLENB
-    bltu    a0, t1, 3b
+    bltu    a0, t1, .Lshift_word_loop
+.Lshift_done:
 
     /* Revert src to original unaligned value  */
     add a1, a1, a3
@@ -237,6 +277,27 @@ user_copy:
 .Lout_copy_user:
     li  a0, 0
     ret
+.Lerr_shift_8:
+    addi a0, a0, 1*XLENB
+    j .Lerr_copy_user
+.Lerr_shift_16:
+    addi a0, a0, 2*XLENB
+    j .Lerr_copy_user
+.Lerr_shift_24:
+    addi a0, a0, 3*XLENB
+    j .Lerr_copy_user
+.Lerr_shift_32:
+    addi a0, a0, 4*XLENB
+    j .Lerr_copy_user
+.Lerr_shift_40:
+    addi a0, a0, 5*XLENB
+    j .Lerr_copy_user
+.Lerr_shift_48:
+    addi a0, a0, 6*XLENB
+    j .Lerr_copy_user
+.Lerr_shift_56:
+    addi a0, a0, 7*XLENB
+    j .Lerr_copy_user
 .Lerr_copy_user:
     sub a0, t5, a0
     ret

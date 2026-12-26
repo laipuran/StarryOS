@@ -51,6 +51,7 @@ pub fn handle_syscall(uctx: &mut UserContext, thr: &Thread) {
         const SYS_RECVMSG: usize = Sysno::recvmsg as usize;
         const SYS_GETSOCKOPT: usize = Sysno::getsockopt as usize;
         const SYS_SETSOCKOPT: usize = Sysno::setsockopt as usize;
+        const SYS_CLOCK_GETTIME: usize = Sysno::clock_gettime as usize;
 
         let sysno = uctx.sysno();
         #[cfg(debug_assertions)]
@@ -147,6 +148,7 @@ pub fn handle_syscall(uctx: &mut UserContext, thr: &Thread) {
                 uctx.arg3().into(),
                 uctx.arg4() as _,
             ),
+            SYS_CLOCK_GETTIME => sys_clock_gettime(uctx.arg0() as _, uctx.arg1() as _),
             _ => return handle_ext_syscall(uctx, thr),
         };
         #[cfg(debug_assertions)]
