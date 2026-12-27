@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from flatten_objects 0.2.4 (crates.io).
 //! [`FlattenObjects`] is a container that stores numbered objects.
 //!
 //! Objects can be added to the [`FlattenObjects`], a unique ID will be assigned

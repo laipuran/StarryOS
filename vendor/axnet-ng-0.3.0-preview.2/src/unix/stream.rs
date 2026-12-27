@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axnet-ng 0.3.0-preview.2 (crates.io).
 use alloc::{boxed::Box, sync::Arc};
 use core::{
     sync::atomic::{AtomicBool, Ordering},

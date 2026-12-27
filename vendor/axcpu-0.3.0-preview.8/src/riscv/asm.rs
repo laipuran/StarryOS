@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axcpu 0.3.0-preview.8 (crates.io).
 //! Wrapper functions for assembly instructions.
 
 use memory_addr::{PhysAddr, VirtAddr};

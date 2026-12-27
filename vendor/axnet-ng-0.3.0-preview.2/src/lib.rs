@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axnet-ng 0.3.0-preview.2 (crates.io).
 //! [ArceOS](https://github.com/rcore-os/arceos) network module.
 //!
 //! It provides unified networking primitives for TCP/UDP communication

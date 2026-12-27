@@ -15,7 +15,7 @@
 | `just fmt` | 格式化根工作区和独立的 `runner/`。 |
 | `just clean` | 清理构建产物，不删除测试盘。 |
 | `just vendor` | 按锁文件更新本地依赖源码；需要联网。 |
-| `just vendor refresh axtask` | 离线更新指定本地路径依赖的校验清单，可传多个 crate 名。 |
+| `just vendor refresh axtask` | 离线更新指定本地路径依赖的校验清单，可传多个 crate 名。另支持明确指定已有补丁的注册表包 `axallocator` 0.2.0、`axpoll` 0.1.2 和 `bitmap-allocator` 0.2.1，保留原包校验值。 |
 | `just vendor check` | 比较实际文件和清单；在宿主机有 Git 元数据时同时检查被忽略的文件。 |
 | `just images [rv\|la\|all]` | 下载并校验公开测试盘；默认下载两架构。 |
 | `just run rv` | 构建并启动 RV 内核镜像，进入 BusyBox 交互 shell。 |

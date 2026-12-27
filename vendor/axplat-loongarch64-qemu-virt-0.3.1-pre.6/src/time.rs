@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axplat-loongarch64-qemu-virt 0.3.1-pre.6 (crates.io).
 use axplat::time::TimeIf;
 use lazyinit::LazyInit;
 use loongArch64::time::Time;

@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axnet-ng 0.3.0-preview.2 (crates.io).
 macro_rules! env_or_default {
     ($key:literal) => {
         match option_env!($key) {

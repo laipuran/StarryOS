@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axfatfs 0.1.0-pre.0 (crates.io).
 #[cfg(all(not(feature = "std"), feature = "alloc", feature = "lfn"))]
 use alloc::vec::Vec;
 use core::num;

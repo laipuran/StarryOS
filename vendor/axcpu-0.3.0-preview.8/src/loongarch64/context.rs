@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axcpu 0.3.0-preview.8 (crates.io).
 use core::arch::naked_asm;
 #[cfg(feature = "fp-simd")]
 use core::mem::offset_of;

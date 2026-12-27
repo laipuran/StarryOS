@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from Starry-OS/StarryOS at 2e075acc (Apache-2.0; see LICENSE and NOTICE).
 /// The size of the kernel stack.
 pub const KERNEL_STACK_SIZE: usize = 0x4_0000;
 

@@ -1,3 +1,4 @@
+/* Modified by Team 又是内核 (2026) from lwext4 in lwext4_rust 0.2.0 (crates.io). */
 /*
  * Copyright (c) 2014 Grzegorz Kostka (kostka.grzegorz@gmail.com)
  * All rights reserved.

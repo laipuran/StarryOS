@@ -5,7 +5,12 @@
 比赛构建使用固定的 `nightly-2025-05-20`，构建入口会为该版本仍需门控的 API 按 crate 开启特性。自定义环境可运行 `just setup` 安装该工具链及 `rustfmt`、`clippy`；开发容器已准备这些组件。
 
 ```sh
+just doctor
 just build
+just images rv
+just test rv ltp:musl:open10
 ```
 
-构建在仓库根目录生成 RISC-V 的 `kernel-rv` 和 LoongArch 的 `kernel-la`。比赛入口仍是 `make all`；`just build` 只是日常开发的快捷入口。使用 `just run rv|la` 可按赛题启动参数进入 BusyBox 交互 shell；使用 `just test rv|la [过滤器 ...]` 运行全量或定向测试。Cargo 从仓库内读取依赖源码；参见[开发工作流](../development/workflow.md)和[离线构建与依赖维护](../development/README.md)。
+在开发容器的仓库根目录执行以上命令。`just build` 构建 RISC-V 的 `kernel-rv` 和 LoongArch 的 `kernel-la`，比赛入口为 `make all`。Cargo 使用[离线依赖](../development/README.md)。`just images rv` 另需网络，下载并校验 RISC-V 公开盘；已有镜像时先核对来源。最后一步在快照中运行 musl 的 `open10`，检查串口里的用例名和实际断言。
+
+换用 LoongArch 时，把后两条命令中的 `rv` 换为 `la`。进入交互式 BusyBox 使用 `just run rv` 或 `just run la`。需要保存结构化回归证据时，回到宿主机，按 [xtest 使用指南](../testing/xtest-guide.md)准备独立的 stable Rust 环境。

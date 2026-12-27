@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from lwext4_rust 0.2.0 (crates.io).
 use core::{marker::PhantomData, mem, time::Duration};
 
 use alloc::boxed::Box;

@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axtask 0.3.0-preview.2 (crates.io).
 //! [ArceOS](https://github.com/arceos-org/arceos) task management module.
 //!
 //! This module provides primitives for task management, including task

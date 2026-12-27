@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axsync 0.3.0-preview.2 (crates.io).
 //! A blocking mutex implementation.
 
 use core::sync::atomic::{AtomicUsize, Ordering};

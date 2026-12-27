@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from Starry-OS/StarryOS at 2e075acc (Apache-2.0; see LICENSE and NOTICE).
 use axerrno::{AxError, AxResult};
 use bitflags::bitflags;
 use starry_signal::SignalInfo;

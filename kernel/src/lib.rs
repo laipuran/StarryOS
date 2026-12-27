@@ -1,3 +1,5 @@
+// Modified by Team 又是内核 (2026) from Starry-OS/StarryOS at 2e075acc (Apache-2.0; see LICENSE and NOTICE).
+// See docs_cn/design.md for the ArceOS, Starry-OS and lwext4 components used by this kernel.
 //! The core functionality of a monolithic kernel, including loading user
 //! programs and managing processes.
 

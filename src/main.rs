@@ -1,3 +1,5 @@
+// Modified by Team 又是内核 (2026) from Starry-OS/StarryOS at 2e075acc (Apache-2.0; see LICENSE and NOTICE).
+// ArceOS and other dependencies: see Cargo.lock and docs_cn/design.md for sources and local changes.
 #![no_std]
 #![no_main]
 #![doc = include_str!("../README.md")]

@@ -1,3 +1,5 @@
+// Starry-OS/StarryOS at 2e075acc; attribution moved to the header by Team 又是内核 (2026).
+// Types from https://github.com/Tangzh33/asterinas
 use core::{any::Any, slice};
 
 #[allow(unused_imports)]
@@ -9,8 +11,6 @@ use memory_addr::{PhysAddrRange, VirtAddr};
 use starry_vm::VmMutPtr;
 
 use crate::pseudofs::{DeviceMmap, DeviceOps};
-
-// Types from https://github.com/Tangzh33/asterinas
 
 #[repr(C)]
 #[derive(Default, Debug, Clone, Copy)]

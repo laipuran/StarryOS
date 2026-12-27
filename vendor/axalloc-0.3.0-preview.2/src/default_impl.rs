@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from axalloc 0.3.0-preview.2 (crates.io).
 //! Default memory allocator implementation using axallocator crate.
 //!
 //! This is the standard ArceOS memory allocator implementation that uses

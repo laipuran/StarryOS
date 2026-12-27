@@ -1,3 +1,4 @@
+// Modified by Team 又是内核 (2026) from kernel-elf-parser 0.3.4 (crates.io).
 #![cfg_attr(not(test), no_std)]
 #![doc = include_str!("../README.md")]
 
