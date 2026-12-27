@@ -1,4 +1,7 @@
 //! Basic virtual filesystem support
+//!
+//! LA interpreter: third_party/musl-1.2.5.tar.gz (MIT; see COPYRIGHT).
+//! musl-sched.patch enables four Linux scheduler syscall wrappers.
 
 pub mod dev;
 mod device;
@@ -102,14 +105,22 @@ pub fn mount_all() -> LinuxResult<()> {
     )?;
     #[cfg(target_arch = "loongarch64")]
     {
-        const SHIM_PATH: &str = "/var/tmp/la-sched-compat.so";
-        fs.write(SHIM_PATH, crate::la_sched_compat::SHIM_SO)?;
-        if let Ok(location) = fs.resolve(SHIM_PATH) {
-            let _ = location.update_metadata(axfs_ng_vfs::MetadataUpdate {
-                mode: Some(axfs_ng_vfs::NodePermission::from_bits_truncate(0o755)),
-                ..Default::default()
-            });
-        }
+        // Keep the LP64D interpreter independent of the active /lib tree.
+        const MUSL: &str = "/lib64/ld-musl-loongarch-lp64d.so.1";
+        mount_at(&fs, "/lib64", tmp::MemoryFs::new())?;
+        fs.write(
+            MUSL,
+            include_bytes!(concat!(env!("OUT_DIR"), "/ld-musl-loongarch-lp64d.so.1")),
+        )?;
+        let loader = fs.resolve(MUSL)?;
+        loader.update_metadata(axfs_ng_vfs::MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o755)),
+            ..Default::default()
+        })?;
+        fs.symlink(
+            "ld-musl-loongarch-lp64d.so.1",
+            "/lib64/ld-musl-loongarch64.so.1",
+        )?;
     }
     mount_at(&fs, "/proc", proc::new_procfs())?;
 

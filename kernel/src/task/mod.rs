@@ -419,7 +419,7 @@ pub struct CredentialIds {
 }
 
 impl CredentialIds {
-    const ROOT: Self = Self {
+    pub(crate) const ROOT: Self = Self {
         real_uid: 0,
         effective_uid: 0,
         saved_uid: 0,

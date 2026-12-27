@@ -1,7 +1,31 @@
 #!/bin/sh
+# LA interpreter: third_party/musl-1.2.5.tar.gz (MIT; see COPYRIGHT).
+# musl-sched.patch enables four Linux scheduler syscall wrappers.
 
 export HOME=/root
 test_arch=$(/musl/busybox uname -m)
+
+link_if_missing() {
+	if [ ! -e "$2" ] && [ ! -L "$2" ]; then
+		/musl/busybox ln -s "$1" "$2"
+	fi
+}
+
+if [ "$test_arch" = loongarch64 ]; then
+	# /lib64 holds the native musl interpreter. Mirror other library names
+	# through /lib once: a switch then only needs to change the /lib link.
+	for lib_dir in /musl/lib /glibc/lib; do
+		[ -d "$lib_dir" ] || continue
+		for lib in "$lib_dir"/*; do
+			[ -e "$lib" ] || [ -L "$lib" ] || continue
+			link_if_missing "/lib/${lib##*/}" "/lib64/${lib##*/}"
+		done
+		for loader in ld-musl-loongarch-lp64d.so.1 ld-musl-loongarch64.so.1; do
+			link_if_missing "/lib64/$loader" "$lib_dir/$loader"
+		done
+	done
+	link_if_missing /lib /usr/lib64
+fi
 
 prepare_libc() {
 	prepared_libc="$1"
@@ -17,16 +41,9 @@ prepare_libc() {
 	if [ -f "$prepared_libc/basic/run-all.sh" ]; then
 		"$libc_busybox" chmod u+x "$prepared_libc/basic/run-all.sh"
 	fi
-	if [ "$prepared_libc" = /musl ]; then
-		case "$test_arch" in
-			riscv64) musl_loaders='ld-musl-riscv64.so.1 ld-musl-riscv64-sf.so.1' ;;
-			loongarch64) musl_loaders='ld-musl-loongarch-lp64d.so.1 ld-musl-loongarch64.so.1' ;;
-			*) musl_loaders= ;;
-		esac
-		for musl_loader in $musl_loaders; do
-			if [ ! -e "$prepared_libc/lib/$musl_loader" ]; then
-				"$libc_busybox" ln -s libc.so "$prepared_libc/lib/$musl_loader"
-			fi
+	if [ "$prepared_libc" = /musl ] && [ "$test_arch" = riscv64 ]; then
+		for musl_loader in ld-musl-riscv64.so.1 ld-musl-riscv64-sf.so.1; do
+			link_if_missing libc.so "$prepared_libc/lib/$musl_loader"
 		done
 	fi
 }
@@ -79,15 +96,6 @@ activate_libc() {
 	"$libc_busybox" ln -sf "$libc_busybox" /busybox
 	"$libc_busybox" ln -sf "$libc_busybox" /usr/bin/env
 	"$libc_busybox" ln -sfn "$activated_libc/lib" /lib
-	# LA binaries use /lib64 for PT_INTERP; glibc searches /usr/lib64.
-	# Point both at /lib so a libc switch updates both paths.
-	if [ "$test_arch" = loongarch64 ]; then
-		for lib_dir in /lib64 /usr/lib64; do
-			if [ ! -e "$lib_dir" ] && [ ! -L "$lib_dir" ]; then
-				"$libc_busybox" ln -s /lib "$lib_dir"
-			fi
-		done
-	fi
 	if [ -x "$activated_libc/lmbench_all" ]; then
 		compat_dirs_ready=1
 		for compat_dir in /code /code/lmbench_src /code/lmbench_src/bin /code/lmbench_src/bin/build; do
