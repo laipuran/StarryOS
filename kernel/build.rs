@@ -1,5 +1,5 @@
 // LA musl 1.2.5: ../third_party/musl-1.2.5.tar.gz (MIT; see COPYRIGHT).
-// musl-sched.patch enables four Linux scheduler syscall wrappers.
+// musl-sched.patch from Buildroot 0437884e enables four Linux scheduler syscall wrappers.
 use std::{env, process::Command};
 
 fn main() {

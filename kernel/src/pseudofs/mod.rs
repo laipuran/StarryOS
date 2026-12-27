@@ -2,7 +2,7 @@
 //! Basic virtual filesystem support
 //!
 //! LA interpreter: third_party/musl-1.2.5.tar.gz (MIT; see COPYRIGHT).
-//! musl-sched.patch enables four Linux scheduler syscall wrappers.
+//! musl-sched.patch from Buildroot 0437884e enables four Linux scheduler syscall wrappers.
 
 pub mod dev;
 mod device;

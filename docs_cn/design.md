@@ -2,13 +2,13 @@
 
 武汉大学 · 又是内核队 · 2026 年操作系统设计赛中西部与华南区域赛 · OS 内核实现赛道
 
-这份报告以 `5cf6a37e` 为源码基线。我们要让同一套内核实现服务于 RISC-V 64 和 LoongArch64 上的 musl、glibc 程序。两套 libc 调用同一个内核接口，但系统调用的组合、阻塞时机和内存访问模式可能不同。因而检查一个改动时，既要看应用能否跑完，也要看内核是否仍满足应用依赖的语义。
+我们要让同一套内核实现服务于 RISC-V 64 和 LoongArch64 上的 musl、glibc 程序。两套 libc 调用同一个内核接口，但系统调用的组合、阻塞时机和内存访问模式可能不同。因而检查一个改动时，既要看应用能否跑完，也要看内核是否仍满足应用依赖的语义。
 
-[内核架构](architecture/README.md)按子系统说明截至 `ce74ce74` 的实现和源码位置。以下评测数据另列提测基线。
+本报告和[内核架构](architecture/README.md)以[竞赛版 `169c770c`](https://gitlab.eduxiji.net/T2026104869912836/starryos/-/tree/169c770c717e90d03cd06744e6de53fc66a2d745)为源码基线。下文的官方评测早于这一版本，不能用来判断后续改动的性能收益。
 
 ## 系统架构
 
-竞赛版基于 [StarryOS `2e075acc`](https://github.com/Starry-OS/StarryOS/tree/2e075accf4fb0aefdd1d252ebd9ccf29727d9923)，沿用其基于 ArceOS 的宏内核架构、进程模型和 Linux 系统调用兼容层。[相对上游的差异](https://github.com/laipuran/StarryOS/compare/2e075acc...5cf6a37e)包括双架构构建、内核与底层组件修改，以及用户态测试执行器。下文区分已有机制与竞赛分支上的改动。
+竞赛版基于 [StarryOS `2e075acc`](https://github.com/Starry-OS/StarryOS/tree/2e075accf4fb0aefdd1d252ebd9ccf29727d9923)，沿用其基于 ArceOS 的宏内核架构、进程模型和 Linux 系统调用兼容层。[相对上游的差异](https://github.com/laipuran/StarryOS/compare/2e075acc...169c770c)包括双架构构建、内核与底层组件修改，以及用户态测试执行器。下文区分已有机制与竞赛分支上的改动。
 
 [双架构启动](architecture/boot.md)共用用户态初始化流程。平台差异主要体现在设备总线、地址翻译和用户内存访问。内核提供进程、地址空间及文件对象；客体执行器在用户态管理测试进程，宿主工具独立收集测试结果。
 
@@ -21,6 +21,22 @@
 ### 内存复制
 
 `fork` 后共享私有页可以减少复制，但随后频繁写入会引入缺页和页表更新开销。[地址空间克隆](architecture/memory.md)在每次创建子地址空间时限制提前复制的总字节数，让多个映射共享预算，控制子进程立即执行 `exec` 时的额外开销。
+
+### 堆增长与首次写入
+
+程序反复用 `brk` 扩堆时，每次都新建映射会把连续的堆切成许多小段。我们只向前合并紧邻、权限和页大小都相同的私有匿名堆映射，保留独立的后继映射。合并的是虚拟地址区间，不必同时分配物理页。
+
+物理页何时分配取决于写入模式。[匿名页缺页处理](architecture/memory.md#堆增长与首次写入)先按需分配单页，确认连续写入后才扩大分配窗口。这能减少顺序写入时的缺页次数，同时限制访问模式突然转为稀疏时多占的内存。
+
+### 临时文件与共享映射
+
+短命文件常在写入后立即删除。竞赛版将 `/var/tmp` 挂载为[有容量限制的内存文件系统](architecture/filesystems.md#临时文件与共享映射)，以重启后不保留文件为代价，避免把临时数据写入磁盘。普通读写直接访问文件持有的页帧；程序要求共享映射时，再把已有数据交给页缓存，让映射和后续读写使用同一份内容。
+
+### LoongArch 的 musl 调度接口
+
+musl 1.2.5 的四个调度接口直接返回 `ENOSYS`，应用还没进入内核就失败了。我们从源码构建带 Linux 调度补丁的 LP64D 解释器，按 [ELF 指定的解释器路径](architecture/boot.md#loongarch-动态解释器)装载，避免向所有进程强制预加载兼容库。glibc 程序继续使用自己的解释器，静态链接程序不受这项改动影响。
+
+接口能进入内核，不代表已完整实现 Linux 的调度语义。例如，[调度实现](../kernel/src/syscall/task/schedule.rs)中的 `sched_getscheduler` 仍固定返回 `SCHED_RR`，不能据此判断某个线程实际采用的调度策略。
 
 ### 调度延迟
 
@@ -47,16 +63,21 @@ LoongArch 在切换地址空间时刷新用户 TLB。基于 ASID 的优化在压
 
 StarryOS 自身源码沿用 [Apache-2.0](../LICENSE)，原始贡献者及版权声明见 [NOTICE](../NOTICE)。竞赛分支沿用并修改了上游内核、启动脚本和构建流程。第三方组件分别适用其包清单、许可文件和文件头中的条款。内核、用户态执行器和宿主机验证工具分别由 [Cargo.lock](../Cargo.lock)、[runner/Cargo.lock](../runner/Cargo.lock) 和 [tools/xtest/Cargo.lock](../tools/xtest/Cargo.lock) 记录依赖。
 
-下表按用途列出截至 `ce74ce74` 相对[首次离线导入 `00b008ab`](https://github.com/laipuran/StarryOS/tree/00b008abbc0c98a8f96f672664d4b66e3c58a9a9/vendor)修改了源码的 21 个包。链接指向仓库内对应版本的包清单，便于核对作者、来源和许可。其余离线包可在 [vendor](../vendor/) 按包名和版本查找，其中也包含构建工具、标准库和其他目标平台的依赖。
+下表按用途列出源码基线相对[首次离线导入 `00b008ab`](https://github.com/laipuran/StarryOS/tree/00b008abbc0c98a8f96f672664d4b66e3c58a9a9/vendor)修改了源码的 22 个 Rust 包。链接指向仓库内对应版本的包清单，便于核对作者、来源和许可。其余离线包可在 [vendor](../vendor/) 按包名和版本查找，其中也包含构建工具、标准库和其他目标平台的依赖。
 
 | 使用位置 | 涉及的上游组件 |
 | --- | --- |
 | 内存分配和对象槽位 | [axalloc](../vendor/axalloc-0.3.0-preview.2/Cargo.toml)、[axallocator](../vendor/axallocator-0.2.0/Cargo.toml)、[bitmap-allocator](../vendor/bitmap-allocator-0.2.1/Cargo.toml)、[flatten_objects](../vendor/flatten_objects-0.2.4/Cargo.toml) |
+| 虚拟地址区间查找与堆扩展 | [memory_set](../vendor/memory_set-0.4.1/Cargo.toml) |
 | 启动、架构和页表 | [axruntime](../vendor/axruntime-0.3.0-preview.2/Cargo.toml)、[axcpu](../vendor/axcpu-0.3.0-preview.8/Cargo.toml)、[axplat-loongarch64-qemu-virt](../vendor/axplat-loongarch64-qemu-virt-0.3.1-pre.6/Cargo.toml)、[page_table_entry](../vendor/page_table_entry-0.6.1/Cargo.toml)、[page_table_multiarch](../vendor/page_table_multiarch-0.6.1/Cargo.toml) |
 | 文件系统和挂载 | [axfs-ng](../vendor/axfs-ng-0.3.0-preview.2/Cargo.toml)、[axfs-ng-vfs](../vendor/axfs-ng-vfs-0.1.1/Cargo.toml)、[axfatfs](../vendor/axfatfs-0.1.0-pre.0/Cargo.toml)、[lwext4_rust](../vendor/lwext4_rust-0.2.0/Cargo.toml) |
 | 任务、同步和事件通知 | [axtask](../vendor/axtask-0.3.0-preview.2/Cargo.toml)、[axsync](../vendor/axsync-0.3.0-preview.2/Cargo.toml)、[axpoll](../vendor/axpoll-0.1.2/Cargo.toml) |
 | ELF 装载、进程和信号 | [kernel-elf-parser](../vendor/kernel-elf-parser-0.3.4/Cargo.toml)、[starry-process](../vendor/starry-process-0.2.0/Cargo.toml)、[starry-signal](../vendor/starry-signal-0.3.0/Cargo.toml) |
 | 套接字和协议栈 | [axnet-ng](../vendor/axnet-ng-0.3.0-preview.2/Cargo.toml)、[starry-smoltcp](../vendor/starry-smoltcp-0.12.1-preview.1/Cargo.toml) |
+
+`memory_set` 0.4.1 来自 [ArceOS 的 axmm_crates](https://github.com/arceos-org/axmm_crates)，包清单提供 GPL-3.0-or-later、Apache-2.0 或 MulanPSL-2.0 三种许可选项。我们增加了自高地址向下查找空闲区间的算法，以及扩堆时判断、合并相邻映射的接口。
+
+LoongArch 的动态解释器另用 [musl 1.2.5 源码](https://musl.libc.org/releases/musl-1.2.5.tar.gz)构建（MIT，完整许可和例外见[源码包](../third_party/musl-1.2.5.tar.gz)内的 `COPYRIGHT`）。[调度补丁](../third_party/musl-sched.patch)由 Stefan Nickl 编写，取自 [Buildroot `0437884e`](https://github.com/buildroot/buildroot/commit/0437884e2dd1d321f366c14999ca49c1b74b7286)。[构建脚本](../scripts/build-musl.sh)校验这两份输入，并在生成的解释器中保留版权说明。四个接口的改动见[离线依赖](development/README.md#离线依赖)。
 
 `lwext4_rust` 的包清单声明 GPL-2.0，附有 [GPLv2 文本](../vendor/lwext4_rust-0.2.0/LICENSE.GPLv2)。其封装的 [lwext4](https://github.com/gkostka/lwext4) C 源码另有[许可说明](../vendor/lwext4_rust-0.2.0/c/lwext4/LICENSE)及逐文件版权声明。`axcpu` 的 [RISC-V 用户内存复制例程](../vendor/axcpu-0.3.0-preview.8/src/riscv/user_copy.S)沿用上游对 Linux v6.16 `arch/riscv/lib/uaccess.S` 的参考说明。
 

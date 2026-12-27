@@ -4,6 +4,8 @@
 
 [设计与分析报告](docs_cn/design.md) · [快速入门](docs_cn/getting-started/README.md) · [官方评测记录](docs_cn/testing/contest-results.md) · [文档目录](docs_cn/README.md) · [English](README.en.md)
 
+[作品演示视频（百度网盘）](https://pan.baidu.com/s/1gyRybmSGFEwi21qVWFgqkg?pwd=f8fq) · 提取码：`f8fq`
+
 我们在 [StarryOS](https://github.com/Starry-OS/StarryOS) 的 Rust 宏内核上开发，用同一份源码支持 RISC-V 64 和 LoongArch64，在两个架构上分别运行 musl 和 glibc 用户程序。
 
 ## 项目组成
