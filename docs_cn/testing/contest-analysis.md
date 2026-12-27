@@ -98,7 +98,7 @@ RV 串口止于第 121 项 `fallocate05`，未见 glibc LTP 启动。LA 串口�
 
 两套 `libcbench` 中，名称以 `b_pthread_` 开头的子项在 RV 合计 726 秒，占自报耗时的 61.5%，LA 合计 5.7 秒。RV 的耗时主要集中在 `create_serial1` 和 `createjoin_serial1/2`。仅凭平台日志无法区分内核、用户库和宿主机负载各自的影响。
 
-`libctest` 的 `[timed out]` 在 RV musl/glibc 分别出现 6/51 次，LA 分别为 0/2 次。日志没有逐项耗时。[Runner 的 30 秒限制](README.md#ltp-验证入口)适用于 LTP，不能据此换算 `libctest` 的超时成本。
+`libctest` 的 `[timed out]` 在 RV musl/glibc 分别出现 6/51 次，LA 分别为 0/2 次。日志没有逐项耗时。[Runner 的 30 秒限制](../tools/ltp-runner.md#实现与验证)适用于 LTP，不能据此换算 `libctest` 的超时成本。
 
 ## 得分收益分析
 
