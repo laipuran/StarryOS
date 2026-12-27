@@ -13,7 +13,7 @@ use axhal::{
 use axsync::Mutex;
 use axtask::current;
 use kernel_elf_parser::{
-    AuxEntry, ELFHeaders, ELFHeadersBuilder, ELFParser, app_stack_region_with_execfn,
+    AuxEntry, AuxType, ELFHeaders, ELFHeadersBuilder, ELFParser, app_stack_region_with_execfn,
 };
 use linux_raw_sys::general::{RLIMIT_STACK, X_OK};
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
@@ -24,7 +24,7 @@ use crate::{
     config::{USER_SPACE_BASE, USER_SPACE_SIZE, USER_STACK_SIZE},
     mm::aspace::{AddrSpace, Backend},
     syscall::check_access_mode,
-    task::AsThread,
+    task::{AsThread, CredentialIds},
 };
 
 /// Linux limits a single argv/envp string to 32 pages, including its NUL.
@@ -302,18 +302,9 @@ impl ElfLoader {
             ldso.as_ref()
                 .map_or_else(|| elf.entry(), |ldso| ldso.entry()),
         );
-        let mut auxv = elf
+        let auxv = elf
             .aux_vector(PAGE_SIZE_4K, ldso.map(|elf| elf.base()))
             .collect::<Vec<_>>();
-        // glibc and musl treat missing credential auxv tags as secure mode,
-        // which disables LD_PRELOAD/LD_LIBRARY_PATH and some origin handling.
-        auxv.extend([
-            AuxEntry::new(kernel_elf_parser::AuxType::UID, 0),
-            AuxEntry::new(kernel_elf_parser::AuxType::EUID, 0),
-            AuxEntry::new(kernel_elf_parser::AuxType::GID, 0),
-            AuxEntry::new(kernel_elf_parser::AuxType::EGID, 0),
-            AuxEntry::new(kernel_elf_parser::AuxType::SECURE, 0),
-        ]);
 
         Ok(Ok((entry, auxv)))
     }
@@ -410,7 +401,7 @@ fn load_user_app_with_execfn(
         return load_user_app_with_execfn(uspace, None, &new_args, envs, execfn, check_exec);
     }
 
-    let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, path)? } {
+    let (entry, mut auxv) = match { ELF_LOADER.lock().load(uspace, path)? } {
         Ok((entry, auxv)) => (entry, auxv),
         Err(data) => {
             if data.starts_with(b"#!") {
@@ -432,6 +423,20 @@ fn load_user_app_with_execfn(
             return Err(AxError::InvalidExecutable);
         }
     };
+
+    // Let the dynamic linker decide whether it may honor LD_* variables.
+    // Only init is loaded before a process exists; exec keeps the caller's IDs.
+    let ids = current()
+        .try_as_thread()
+        .map_or(CredentialIds::ROOT, |t| t.proc_data.credentials());
+    let secure = ids.real_uid != ids.effective_uid || ids.real_gid != ids.effective_gid;
+    auxv.extend([
+        AuxEntry::new(AuxType::UID, ids.real_uid as usize),
+        AuxEntry::new(AuxType::EUID, ids.effective_uid as usize),
+        AuxEntry::new(AuxType::GID, ids.real_gid as usize),
+        AuxEntry::new(AuxType::EGID, ids.effective_gid as usize),
+        AuxEntry::new(AuxType::SECURE, usize::from(secure)),
+    ]);
 
     let ustack_top = VirtAddr::from_usize(crate::config::USER_STACK_TOP);
     let ustack_size = crate::config::USER_STACK_SIZE;

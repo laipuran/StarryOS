@@ -14,8 +14,6 @@ extern crate axruntime;
 extern crate axlog;
 
 pub mod entry;
-#[cfg(target_arch = "loongarch64")]
-pub mod la_sched_compat;
 
 mod config;
 mod file;
