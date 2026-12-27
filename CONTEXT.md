@@ -26,7 +26,7 @@
 | 到期与清组 | 到期（timeout）指 Runner 观察到单项时限已到；清组（cleanup）指确认该项进程组及同一会话内的剩余进程已结束。到期与自然退出可能同时发生，实际退出状态和清组结果分别记录。 |
 | 跳过与严格通过 | 仅有 `TCONF` 表示跳过（`skipped`），`TPASS` 与 `TCONF` 并存表示部分跳过（`partial_skip`）。LTP 严格通过（strict pass）要求断言归属可信、至少一条 `TPASS`，无 `TFAIL`、`TBROK`、`TCONF`、`TWARN`，唯一退出状态为 0、无到期且清组有据；已知预期断言数时还须相符。 |
 
-例如，`FAIL LTP CASE waitpid01 : 0` 记录的是组长退出状态 0。若原始输出只有两条 `TCONF`，该项记为跳过。详见 [xtest 判定规则](docs_cn/testing/xtest.md)。
+`FAIL LTP CASE <名称> : 0` 只表示组长退出状态为 0。只有 `TCONF` 断言的用例记为跳过。详见 [xtest 判定规则](docs_cn/tools/xtest/design.md#结果判定)。
 
 ## 回归与清单
 
@@ -41,7 +41,7 @@
 | 清单候选 | 尚未收录、四组合盘上均存在，且在同一有效源码树和可比条件下均有 Runner 严格通过证据的样例。同条件下有相反证据时需先复核。 |
 | 串行对照与清单准入 | 在 RV、LA 上依次比较基线清单和目标清单。准入要求新增项四组合严格通过，既有项无退化、覆盖丢失或断言减少，后续组按序完成，耗时满足已确认预算和安全余量。 |
 
-参见[测试入口与证据](docs_cn/testing/README.md)、[Runner 执行契约](docs_cn/testing/ltp-runner-design.md)和[本地集成结果](docs_cn/testing/local-test-results.md)。
+参见[测试入口与证据](docs_cn/testing/README.md)、[Runner 执行契约](docs_cn/tools/ltp-runner.md)和[本地集成结果](docs_cn/testing/local-test-results.md)。
 
 ## 派工与验收
 

@@ -13,4 +13,4 @@ just test rv ltp:musl:open10
 
 在开发容器的仓库根目录执行以上命令。`just build` 构建 RISC-V 的 `kernel-rv` 和 LoongArch 的 `kernel-la`，比赛入口为 `make all`。Cargo 使用[离线依赖](../development/README.md)。`just images rv` 另需网络，下载并校验 RISC-V 公开盘；已有镜像时先核对来源。最后一步在快照中运行 musl 的 `open10`，检查串口里的用例名和实际断言。
 
-换用 LoongArch 时，把后两条命令中的 `rv` 换为 `la`。进入交互式 BusyBox 使用 `just run rv` 或 `just run la`。需要保存结构化回归证据时，回到宿主机，按 [xtest 使用指南](../testing/xtest-guide.md)准备独立的 stable Rust 环境。
+换用 LoongArch 时，把后两条命令中的 `rv` 换为 `la`。进入交互式 BusyBox 使用 `just run rv` 或 `just run la`。需要保存结构化回归证据时，回到宿主机，按 [xtest 使用指南](../tools/xtest/README.md)准备独立的 stable Rust 环境。

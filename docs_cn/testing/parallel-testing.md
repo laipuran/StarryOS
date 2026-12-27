@@ -13,7 +13,7 @@ flowchart TD
     F --> G["resume：写入新目录"]
 ```
 
-先按[测试盘与执行入口](README.md#测试盘与执行入口)准备镜像。下文 `just test` 在开发容器内执行；`xtest` 和 `just test-shards` 在[宿主机](xtest-guide.md)执行。
+先按[测试盘与执行入口](execution.md#测试盘与执行入口)准备镜像。下文 `just test` 在开发容器内执行；`xtest` 和 `just test-shards` 在[宿主机](../tools/xtest/README.md)执行。
 
 ## 定向与分片回归
 

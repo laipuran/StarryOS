@@ -2,13 +2,13 @@
 
 ## 动机与范围
 
-公开测试盘的 `ltp_testcode.sh` 无超时地前台运行目录中的每个普通文件。本地 RV 默认流程在等待 `cgroup_fj_proc` 时未能进入第二个 libc。独立执行器对每次调用设置时限，使单个进程不能无限占用整个测试窗口，同时保留测试程序本身、实际输出和退出状态。
+公开测试盘的 `ltp_testcode.sh` 无超时地前台运行目录中的每个普通文件。单个程序长期阻塞就可能耗尽第二套 libc 的测试时间。独立执行器对每次调用设置时限，使单个进程不能无限占用整个测试窗口，同时保留测试程序本身、实际输出和退出状态。
 
 这是对测试盘原脚本运行方式的改变，而非对测试盘内容的修改。赛题允许调整测试点顺序和跳过测试点，但对重实现脚本及单项超时的合规性未明确；本地验证不能证明平台认可或保证得分。
 
 ## 竞赛清单
 
-RV 的 lmbench 曾在 LTP 前中断，长时间运行的 musl 程序也可能耗尽 glibc 的窗口。两个架构都把 lmbench 放在两套 LTP 之后。为让四组在有限时间内执行同一批文件，`make all` 默认启用 `LTP_PROFILE=contest`：
+为减少其他测试组中断对 LTP 覆盖的影响，两个架构都把 lmbench 放在两套 LTP 之后。为让四组在有限时间内执行同一批文件，`make all` 默认启用 `LTP_PROFILE=contest`：
 
 ```sh
 just container make all
@@ -16,9 +16,9 @@ just container bash scripts/run-contest.sh rv starryos_riscv64-qemu-virt.elf tes
 just container bash scripts/run-contest.sh la starryos_loongarch64-qemu-virt.elf testdata/sdcard-la.img y
 ```
 
-竞赛构建使用[两架构、两套 libc 的共同清单](../../runner/contest.txt)，每行一个文件名，按字节序严格递增。初始清单来自 `T-20261217-003`，排除依赖未合入数据报修复的 `sendfile07` 和 `sendfile07_64`。新增项同样要求四组均有 TPASS、无失败、中断、跳过、告警或到期且退出 0。定向结果仅用于选取候选，串行稳定性需重新验证。
+竞赛构建使用[两架构、两套 libc 的共同清单](../../runner/contest.txt)，每行一个文件名，按字节序严格递增。新增项同样要求四组均有 TPASS、无失败、中断、跳过、告警或到期且退出 0。定向结果仅用于选取候选，串行稳定性需重新验证。
 
-Runner 仍按原目录顺序运行清单内的普通文件，报告请求数和实际执行数。清单外或盘上不存在的文件均记为未运行。核对每组的名称、状态、限时和原始断言；清单结果不代表全量回归。平台对组内筛选的规则待确认。全量构建用 `just container make all LTP_PROFILE=full`。
+Runner 对目录项按路径排序，跳过隐藏文件，运行清单内的普通文件，报告请求数和实际执行数。清单外或盘上不存在的文件均记为未运行。核对每组的名称、状态、限时和原始断言；清单结果不代表全量回归。平台对组内筛选的规则待确认。全量构建用 `just container make all LTP_PROFILE=full`。
 
 ## 执行契约
 
