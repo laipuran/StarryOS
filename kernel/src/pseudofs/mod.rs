@@ -1,5 +1,8 @@
 // Modified by Team 又是内核 (2026) from Starry-OS/StarryOS at 2e075acc (Apache-2.0; see LICENSE and NOTICE).
 //! Basic virtual filesystem support
+//!
+//! LA interpreter: third_party/musl-1.2.5.tar.gz (MIT; see COPYRIGHT).
+//! musl-sched.patch enables four Linux scheduler syscall wrappers.
 
 pub mod dev;
 mod device;
@@ -18,6 +21,7 @@ use axfs_ng_vfs::{
     path::{Path, PathBuf},
 };
 pub use tmp::MemoryFs;
+pub(crate) use tmp::MemoryNode;
 
 pub use self::{device::*, dir::*, file::*, fs::*};
 
@@ -92,6 +96,33 @@ pub fn mount_all() -> LinuxResult<()> {
     mount_at(&fs, "/dev", dev::new_devfs())?;
     mount_at(&fs, "/dev/shm", tmp::MemoryFs::new())?;
     mount_at(&fs, "/tmp", tmp::MemoryFs::new())?;
+    // Use a bounded in-memory scratch filesystem for /var/tmp as well; the
+    // official workload writes temporary files here and tmpfs semantics are
+    // valid for ephemeral scratch space while keeping usage bounded.
+    mount_at(
+        &fs,
+        "/var/tmp",
+        tmp::MemoryFs::with_limit_direct(Some(256 * 1024 * 1024)),
+    )?;
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // Keep the LP64D interpreter independent of the active /lib tree.
+        const MUSL: &str = "/lib64/ld-musl-loongarch-lp64d.so.1";
+        mount_at(&fs, "/lib64", tmp::MemoryFs::new())?;
+        fs.write(
+            MUSL,
+            include_bytes!(concat!(env!("OUT_DIR"), "/ld-musl-loongarch-lp64d.so.1")),
+        )?;
+        let loader = fs.resolve(MUSL)?;
+        loader.update_metadata(axfs_ng_vfs::MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o755)),
+            ..Default::default()
+        })?;
+        fs.symlink(
+            "ld-musl-loongarch-lp64d.so.1",
+            "/lib64/ld-musl-loongarch64.so.1",
+        )?;
+    }
     mount_at(&fs, "/proc", proc::new_procfs())?;
 
     mount_at(&fs, "/sys", tmp::MemoryFs::new())?;

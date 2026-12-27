@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::{
     future::poll_fn,
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, Ordering as AtomicOrdering, Ordering},
     task::{Poll, Waker},
 };
 
@@ -80,6 +80,7 @@ static RECORD_LOCKS: SpinNoPreempt<LockTable> = SpinNoPreempt::new(LockTable {
     waiting: Vec::new(),
 });
 static RECORD_CHANGED: PollSet = PollSet::new();
+static RECORD_LOCKS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn lock_range(file: &dyn FileLike, lock: &flock64) -> AxResult<(u64, u64)> {
     let base = match lock.l_whence {
@@ -131,6 +132,9 @@ fn has_path(table: &LockTable, from: Pid, target: Pid, visited: &mut Vec<Pid>) -
 
 fn remove_waiter(table: &mut LockTable, pid: Pid) {
     table.waiting.retain(|waiting| waiting.pid != pid);
+    if table.locks.is_empty() && table.waiting.is_empty() {
+        RECORD_LOCKS_ACTIVE.store(false, AtomicOrdering::Relaxed);
+    }
 }
 
 fn update_owned_locks(table: &mut LockTable, mut request: RecordLock) {
@@ -170,6 +174,9 @@ fn update_owned_locks(table: &mut LockTable, mut request: RecordLock) {
     }
     if request.kind != F_UNLCK as i16 {
         table.locks.push(request);
+        RECORD_LOCKS_ACTIVE.store(true, AtomicOrdering::Relaxed);
+    } else if table.locks.is_empty() && table.waiting.is_empty() {
+        RECORD_LOCKS_ACTIVE.store(false, AtomicOrdering::Relaxed);
     }
 }
 
@@ -194,11 +201,17 @@ fn release_locks(owner: Owner, key: Option<LockKey>) {
     if table.locks.len() != before {
         RECORD_CHANGED.wake();
     }
+    if table.locks.is_empty() && table.waiting.is_empty() {
+        RECORD_LOCKS_ACTIVE.store(false, AtomicOrdering::Relaxed);
+    }
 }
 
 /// Closing any descriptor for the inode releases this process's POSIX locks,
 /// even if a dup or a separate open still refers to the file.
 pub(super) fn release_on_close(file: &dyn FileLike, pid: Pid) {
+    if !RECORD_LOCKS_ACTIVE.load(AtomicOrdering::Relaxed) {
+        return;
+    }
     if let Ok((key, _)) = lock_target(file) {
         release_locks(Owner::Process(pid), Some(key));
     }

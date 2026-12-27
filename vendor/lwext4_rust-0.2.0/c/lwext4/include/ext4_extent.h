@@ -63,6 +63,13 @@ int ext4_extent_get_blocks(struct ext4_inode_ref *inode_ref, ext4_lblk_t iblock,
 int ext4_extent_remove_space(struct ext4_inode_ref *inode_ref, ext4_lblk_t from,
 			     ext4_lblk_t to);
 
+/**@brief Get the physical range of a depth-zero single-extent inode. */
+int ext4_extent_get_single_inline(struct ext4_inode_ref *inode_ref,
+				  ext4_fsblk_t *first, uint32_t *count);
+
+/**@brief Clear a depth-zero inline extent tree after freeing its blocks. */
+void ext4_extent_clear_inline(struct ext4_inode_ref *inode_ref);
+
 
 #ifdef __cplusplus
 }

@@ -27,6 +27,10 @@ pub struct AddrSpace {
     va_range: VirtAddrRange,
     areas: MemorySet<Backend>,
     pt: PageTable,
+    /// Next upper bound for sequential top-down anonymous mappings.
+    mmap_top_hint: Option<VirtAddr>,
+    /// Adaptive fault window for consecutive anonymous first writes.
+    anon_fault_window: AnonFaultWindow,
 }
 
 /// Copies the kernel half into a newly created address space that has never
@@ -91,6 +95,8 @@ impl AddrSpace {
             va_range: VirtAddrRange::from_start_size(base, size),
             areas: MemorySet::new(),
             pt: PageTable::try_new().map_err(|_| AxError::NoMemory)?,
+            mmap_top_hint: None,
+            anon_fault_window: AnonFaultWindow::new(),
         })
     }
 
@@ -119,6 +125,27 @@ impl AddrSpace {
         align: usize,
     ) -> Option<VirtAddr> {
         self.areas.find_free_area(hint, size, limit, align)
+    }
+
+    pub fn find_free_area_topdown(
+        &self,
+        size: usize,
+        limit: VirtAddrRange,
+        align: usize,
+    ) -> Option<VirtAddr> {
+        let upper = self
+            .mmap_top_hint
+            .unwrap_or(limit.end)
+            .min(limit.end)
+            .max(limit.start);
+        let found =
+            self.areas
+                .find_free_area_topdown(size, VirtAddrRange::new(limit.start, upper), align);
+        found.or_else(|| self.areas.find_free_area_topdown(size, limit, align))
+    }
+
+    pub fn set_mmap_top_hint(&mut self, hint: Option<VirtAddr>) {
+        self.mmap_top_hint = hint;
     }
 
     pub fn find_area(&self, vaddr: VirtAddr) -> Option<&MemoryArea<Backend>> {
@@ -170,6 +197,28 @@ impl AddrSpace {
         Ok(())
     }
 
+    /// Maps a contiguous program-break heap extension, extending a compatible
+    /// heap predecessor in place so repeated `brk` growth does not fragment
+    /// the VMA map. Mappings outside the heap and successor mappings are never
+    /// merged.
+    pub fn map_heap_extend(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+        backend: Backend,
+    ) -> AxResult {
+        self.validate_region(start, size)?;
+
+        let area = MemoryArea::new(start, size, flags, backend);
+        self.areas.map_extend_prev(
+            area,
+            &mut self.pt,
+            VirtAddr::from(crate::config::USER_HEAP_BASE),
+        )?;
+        Ok(())
+    }
+
     /// Populates the area with physical frames, returning false if the area
     /// contains unmapped area.
     pub fn populate_area(
@@ -209,6 +258,7 @@ impl AddrSpace {
         self.validate_region(start, size)?;
 
         self.areas.unmap(start, size, &mut self.pt)?;
+        self.mmap_top_hint = None;
         Ok(())
     }
 
@@ -368,6 +418,7 @@ impl AddrSpace {
                     flags,
                     access_flags,
                     area.va_range(),
+                    &mut self.anon_fault_window,
                     &mut self.pt.cursor(),
                 );
                 return match populate_result {

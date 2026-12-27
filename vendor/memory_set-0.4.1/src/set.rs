@@ -102,6 +102,42 @@ impl<B: MappingBackend> MemorySet<B> {
         }
     }
 
+    /// Finds a free area scanning from the top of the limit range downward.
+    pub fn find_free_area_topdown(
+        &self,
+        size: usize,
+        limit: AddrRange<B::Addr>,
+        align: usize,
+    ) -> Option<B::Addr> {
+        if size % align != 0 {
+            return None;
+        }
+        let fit = |lo: B::Addr, hi: B::Addr| -> Option<B::Addr> {
+            let max_start = hi.checked_sub(size)?;
+            let start = max_start.align_down(align);
+            (start >= lo).then_some(start)
+        };
+        let mut gap_end = limit.end;
+        for (_, area) in self.areas.range(..limit.end).rev() {
+            let range = area.va_range();
+            if range.start >= limit.end {
+                continue;
+            }
+            if range.end <= limit.start {
+                break;
+            }
+            let lower = range.end.max(limit.start);
+            if let Some(start) = fit(lower, gap_end) {
+                return Some(start);
+            }
+            if range.start <= limit.start {
+                return None;
+            }
+            gap_end = gap_end.min(range.start);
+        }
+        fit(limit.start, gap_end)
+    }
+
     /// Add a new memory mapping.
     ///
     /// The mapping is represented by a [`MemoryArea`].
@@ -116,6 +152,30 @@ impl<B: MappingBackend> MemorySet<B> {
         page_table: &mut B::PageTable,
         unmap_overlap: bool,
     ) -> MappingResult {
+        self.map_inner(area, page_table, unmap_overlap, None)
+    }
+
+    /// Add a contiguous heap extension, extending only a compatible
+    /// predecessor that starts at or after `prev_min_start`.
+    ///
+    /// The predecessor must touch the new range. Independent mappings after
+    /// the new range are never merged.
+    pub fn map_extend_prev(
+        &mut self,
+        area: MemoryArea<B>,
+        page_table: &mut B::PageTable,
+        prev_min_start: B::Addr,
+    ) -> MappingResult {
+        self.map_inner(area, page_table, false, Some(prev_min_start))
+    }
+
+    fn map_inner(
+        &mut self,
+        area: MemoryArea<B>,
+        page_table: &mut B::PageTable,
+        unmap_overlap: bool,
+        extend_prev_min_start: Option<B::Addr>,
+    ) -> MappingResult {
         if area.va_range().is_empty() {
             return Err(MappingError::InvalidParam);
         }
@@ -129,6 +189,29 @@ impl<B: MappingBackend> MemorySet<B> {
         }
 
         area.map_area(page_table)?;
+
+        if let Some(min_start) = extend_prev_min_start {
+            let start = area.start();
+            let end = area.end();
+            let flags = area.flags();
+            let pred_key = self
+                .areas
+                .range(..start)
+                .next_back()
+                .filter(|(_, prev)| {
+                    prev.start() >= min_start
+                        && prev.end() == start
+                        && prev
+                            .backend()
+                            .can_merge(area.backend(), prev.flags(), flags)
+                })
+                .map(|(&key, _)| key);
+            if let Some(pred_key) = pred_key {
+                self.areas.get_mut(&pred_key).unwrap().set_end(end);
+                return Ok(());
+            }
+        }
+
         assert!(self.areas.insert(area.start(), area).is_none());
         Ok(())
     }

@@ -125,6 +125,24 @@ pub enum Backend {
     File(file::FileBackend),
 }
 
+/// Adaptive fault-window state for consecutive private anonymous writes.
+#[derive(Clone, Copy)]
+pub(crate) struct AnonFaultWindow {
+    pub(super) next: Option<VirtAddr>,
+    pub(super) run: u32,
+    pub(super) window: usize,
+}
+
+impl AnonFaultWindow {
+    pub(crate) const fn new() -> Self {
+        Self {
+            next: None,
+            run: 0,
+            window: 1,
+        }
+    }
+}
+
 impl Backend {
     /// Checks whether the backend allows changing the mapping to `flags`.
     pub(crate) fn check_protect(&self, flags: MappingFlags) -> AxResult<()> {
@@ -143,10 +161,14 @@ impl Backend {
         flags: MappingFlags,
         access_flags: MappingFlags,
         area_range: VirtAddrRange,
+        window: &mut AnonFaultWindow,
         pt: &mut PageTableCursor,
     ) -> AxResult<(usize, Option<PopulateCallback>)> {
         match self {
             Self::File(file) => file.populate_fault(vaddr, flags, access_flags, area_range, pt),
+            Self::Cow(cow) if cow.anonymous_size().is_some() => {
+                cow.populate_fault(vaddr, flags, access_flags, area_range, window, pt)
+            }
             _ => {
                 let page_size = BackendOps::page_size(self);
                 BackendOps::populate(
@@ -200,6 +222,26 @@ impl MappingBackend for Backend {
             warn!("Failed to protect area: {err:?}");
             return false;
         }
+        // A freshly reserved mapping (e.g. a large thread stack before its
+        // first fault) has no populated page-table leaves. The generic
+        // page-by-page protect path would still walk every 4 KiB slot in the
+        // range, so skip it when the range contains no leaf entries at all.
+        // Any non-empty range keeps the generic path untouched.
+        if cursor.next_leaf(start, range.end).is_none() {
+            return true;
+        }
         cursor.protect_region(start, size, new_flags).is_ok()
+    }
+
+    fn can_merge(&self, other: &Self, flags: MappingFlags, other_flags: MappingFlags) -> bool {
+        if flags != other_flags {
+            return false;
+        }
+        match (self, other) {
+            (Self::Cow(a), Self::Cow(b)) => {
+                a.anonymous_size().is_some() && a.anonymous_size() == b.anonymous_size()
+            }
+            _ => false,
+        }
     }
 }

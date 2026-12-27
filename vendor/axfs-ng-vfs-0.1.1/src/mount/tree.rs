@@ -157,13 +157,19 @@ impl Mountpoint {
     }
 
     fn add_child(&self, entry: &DirEntry, mount: Arc<Self>) {
-        self.children.lock().insert(entry.as_ptr(), mount);
+        let prev = self.children.lock().insert(entry.as_ptr(), mount);
+        if prev.is_none() {
+            entry.inc_mount_ref();
+        }
         self.has_children.store(true, Ordering::Release);
     }
 
     fn remove_child(&self, entry: &DirEntry) -> Option<Arc<Self>> {
         let mut children = self.children.lock();
         let removed = children.remove(&entry.as_ptr());
+        if removed.is_some() {
+            entry.dec_mount_ref();
+        }
         if children.is_empty() {
             self.has_children.store(false, Ordering::Release);
         }
@@ -183,7 +189,9 @@ impl Mountpoint {
         let mut index = 0;
         while index < mounts.len() {
             let parent = mounts[index].clone();
-            mounts.extend(parent.children.lock().values().cloned());
+            if parent.has_children.load(Ordering::Acquire) {
+                mounts.extend(parent.children.lock().values().cloned());
+            }
             index += 1;
         }
         mounts
@@ -257,6 +265,9 @@ impl Mountpoint {
 
 impl Location {
     pub(super) fn backing_tree_busy(&self, entry: &DirEntry) -> bool {
+        if !entry.has_mount_ref() {
+            return false;
+        }
         self.mountpoint
             .namespace_root()
             .subtree()
@@ -282,9 +293,10 @@ impl Location {
         source: &str,
         read_only: bool,
     ) -> VfsResult<Arc<Mountpoint>> {
+        crate::bump_namespace_generation();
         self.check_is_dir()?;
         let root = fs.root_dir();
-        self.attach(
+        let result = self.attach(
             root.clone(),
             Arc::new(Superblock {
                 root,
@@ -293,19 +305,24 @@ impl Location {
                 read_only: AtomicBool::new(read_only),
             }),
             None,
-        )
+        );
+        crate::bump_namespace_generation();
+        result
     }
 
     /// Mounts another view of the source, optionally including its submounts.
     pub fn bind(&self, source: &Location, recursive: bool) -> VfsResult<Arc<Mountpoint>> {
+        crate::bump_namespace_generation();
         if self.is_dir() != source.is_dir() {
             return Err(VfsError::NotADirectory);
         }
-        self.attach(
+        let result = self.attach(
             source.entry.clone(),
             source.mountpoint.superblock.clone(),
             Some((source, recursive)),
-        )
+        );
+        crate::bump_namespace_generation();
+        result
     }
 
     fn attach(
@@ -519,6 +536,7 @@ impl Location {
     }
 
     pub fn unmount(&self) -> VfsResult<()> {
+        crate::bump_namespace_generation();
         if !self.is_root_of_mount() {
             return Err(VfsError::InvalidInput);
         }
@@ -558,6 +576,7 @@ impl Location {
     }
 
     pub fn unmount_all(&self) -> VfsResult<()> {
+        crate::bump_namespace_generation();
         if !self.is_root_of_mount() {
             return Err(VfsError::InvalidInput);
         }

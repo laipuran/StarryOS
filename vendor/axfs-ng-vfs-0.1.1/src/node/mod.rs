@@ -14,6 +14,7 @@ use core::{
     any::{Any, TypeId},
     fmt, iter,
     ops::Deref,
+    sync::atomic::{AtomicUsize, Ordering},
     task::Context,
 };
 use smallvec::SmallVec;
@@ -215,6 +216,21 @@ impl TypeMap {
             self.get::<T>().unwrap()
         }
     }
+
+    /// Stores an already-shared value without wrapping it in a second `Arc`
+    /// allocation.
+    pub fn get_or_insert_arc_with<T: Any + Send + Sync>(
+        &mut self,
+        f: impl FnOnce() -> Arc<T>,
+    ) -> Arc<T> {
+        if let Some(value) = self.get::<T>() {
+            return value;
+        }
+        let value = f();
+        let erased: Arc<dyn Any + Send + Sync> = value.clone();
+        self.0.push((TypeId::of::<T>(), erased));
+        value
+    }
 }
 
 struct Inner {
@@ -222,6 +238,7 @@ struct Inner {
     node_type: NodeType,
     reference: Reference,
     user_data: Mutex<TypeMap>,
+    mount_refs: AtomicUsize,
 }
 
 impl fmt::Debug for Inner {
@@ -278,6 +295,7 @@ impl DirEntry {
             node_type,
             reference,
             user_data: Mutex::default(),
+            mount_refs: AtomicUsize::new(0),
         }))
     }
 
@@ -287,6 +305,7 @@ impl DirEntry {
             node_type: NodeType::Directory,
             reference,
             user_data: Mutex::default(),
+            mount_refs: AtomicUsize::new(0),
         }))
     }
 
@@ -336,6 +355,19 @@ impl DirEntry {
 
     pub fn parent(&self) -> Option<Self> {
         self.0.reference.parent.clone()
+    }
+
+    pub(crate) fn inc_mount_ref(&self) {
+        self.0.mount_refs.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn dec_mount_ref(&self) {
+        let prev = self.0.mount_refs.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0);
+    }
+
+    pub(crate) fn has_mount_ref(&self) -> bool {
+        self.0.mount_refs.load(Ordering::Acquire) != 0
     }
 
     pub fn name(&self) -> &str {

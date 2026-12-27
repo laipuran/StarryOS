@@ -27,6 +27,17 @@ pub trait MappingBackend: Clone {
     /// What to do when unmaping a memory region within the area.
     fn unmap(&self, start: Self::Addr, size: usize, page_table: &mut Self::PageTable) -> bool;
 
+    /// Whether `self` (with `flags`) can be extended over a contiguous area
+    /// backed by `other` (with `other_flags`).
+    fn can_merge(
+        &self,
+        _other: &Self,
+        _flags: Self::Flags,
+        _other_flags: Self::Flags,
+    ) -> bool {
+        false
+    }
+
     /// What to do when changing access flags.
     fn protect(
         &self,

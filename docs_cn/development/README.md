@@ -9,6 +9,10 @@
 
 用户态 `runner/` 使用独立锁文件。`scripts/build-runner.sh` 从固定工具链的 `rust-src` 构建 Linux musl 标准库，复用容器内交叉编译器静态链接。`scripts/vendor.sh` 同时读取标准库的 `library/Cargo.lock`；更新工具链时也要同步依赖。制盘使用比赛镜像中的 `sfdisk`、`mkfs.vfat` 和 `mcopy`。
 
+LoongArch 内核使用 [musl 1.2.5 源码](https://musl.libc.org/releases/musl-1.2.5.tar.gz)（`third_party/musl-1.2.5.tar.gz`，MIT，完整许可及例外见包内 `COPYRIGHT`）。[`scripts/build-musl.sh`](../../scripts/build-musl.sh) 校验源码和补丁的 SHA-256，随内核离线交叉编译。取自 [Buildroot](https://github.com/buildroot/buildroot/commit/0437884e2dd1d321f366c14999ca49c1b74b7286) 的 [`musl-sched.patch`](../../third_party/musl-sched.patch) 仅将 `sched_getparam`、`sched_setparam`、`sched_getscheduler`、`sched_setscheduler` 从返回 `ENOSYS` 改为调用对应的 Linux 系统调用，按实际结果设置 `errno`。
+
+该运行库仅供通过 `PT_INTERP` 请求 `/lib64/ld-musl-loongarch-lp64d.so.1` 或其别名 `ld-musl-loongarch64.so.1` 的 LA musl LP64D 动态程序使用。两个入口独立于当前 `/lib`，切换 libc 后仍可用，不替换 glibc 解释器，也不为静态程序加载运行库。
+
 修改依赖时，同步更新对应的 `Cargo.lock`，再在能访问 crates.io 的 Linux 环境运行：
 
 ```sh

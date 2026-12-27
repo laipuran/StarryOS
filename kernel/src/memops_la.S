@@ -450,3 +450,58 @@ __wrap_memcpy:
     .byte 13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28
     .byte 14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29
     .byte 15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30
+
+.p2align 2
+.section .text.mem_is_zero,"ax"
+.global mem_is_zero
+.type mem_is_zero, @function
+mem_is_zero:
+    move $t0, $zero
+    ori $t1, $zero, 64
+.Lz_la_block:
+    bltu $a1, $t1, .Lz_la_words
+    ld.d $t2, $a0, 0
+    ld.d $t3, $a0, 8
+    or $t2, $t2, $t3
+    or $t0, $t0, $t2
+    ld.d $t4, $a0, 16
+    ld.d $t5, $a0, 24
+    or $t4, $t4, $t5
+    or $t0, $t0, $t4
+    ld.d $t6, $a0, 32
+    ld.d $t7, $a0, 40
+    or $t6, $t6, $t7
+    or $t0, $t0, $t6
+    ld.d $t8, $a0, 48
+    ld.d $a2, $a0, 56
+    or $t8, $t8, $a2
+    or $t0, $t0, $t8
+    addi.d $a0, $a0, 64
+    addi.d $a1, $a1, -64
+    bnez $t0, .Lz_la_false
+    b .Lz_la_block
+.Lz_la_words:
+    ori $t1, $zero, 8
+.Lz_la_word:
+    bltu $a1, $t1, .Lz_la_tail
+    ld.d $t2, $a0, 0
+    or $t0, $t0, $t2
+    bnez $t0, .Lz_la_false
+    addi.d $a0, $a0, 8
+    addi.d $a1, $a1, -8
+    b .Lz_la_word
+.Lz_la_tail:
+    beqz $a1, .Lz_la_done
+    ld.bu $t2, $a0, 0
+    or $t0, $t0, $t2
+    bnez $t0, .Lz_la_false
+    addi.d $a0, $a0, 1
+    addi.d $a1, $a1, -1
+    b .Lz_la_tail
+.Lz_la_false:
+    move $a0, $zero
+    ret
+.Lz_la_done:
+    ori $a0, $zero, 1
+    ret
+.size mem_is_zero, .-mem_is_zero

@@ -88,6 +88,7 @@ all-features = true
 
 [patch.crates-io]
 axalloc = { path = "vendor/axalloc-0.3.0-preview.2" }
+memory_set = { path = "vendor/memory_set-0.4.1" }
 axcpu = { path = "vendor/axcpu-0.3.0-preview.8" }
 # Keep the kernel's permission-aware path walk in the VFS package used at build time.
 axfatfs = { path = "vendor/axfatfs-0.1.0-pre.0" }
